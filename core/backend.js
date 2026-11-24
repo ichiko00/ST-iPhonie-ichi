@@ -43,7 +43,7 @@ import { arrangeRows } from './layers.js';
 import { DEFAULT_PROMPT, DEFAULT_FORMAT, promptPlan, validatePreset, parseDialogue, isPlaceholderRole, knownFormats } from './protocol.js';
 import { normalizeMarks, withMarks } from './voice-fx.js';
 import { TTSParameters, FISH_API, tauriTavern } from './parameters.js';
-import { KeyStore, keyTail, validateKey, parseTextKeys, joinTextKeys } from './keys.js';
+import { normalizeKeySync, KeyStore, keyTail, validateKey, parseTextKeys, joinTextKeys } from './keys.js';
 import { Providers, buildRequest } from './providers.js';
 import { AudioCache } from './cache.js';
 import { installDrawSettings, sweepRoleRefs } from './backend-draw.js';
@@ -147,6 +147,8 @@ export class TTSBackend {
         providers = new Providers(), cache, library, keyStore, sink, novelai, chats, indexedDB = globalThis.indexedDB, syncStorage = () => globalThis.localStorage,
         imageFetch = (...args) => globalThis.fetch(...args), songFetch = (...args) => globalThis.fetch(...args), soundPack = '', speech = null, comfyPictures = () => ({}), tavernHeaders = () => globalThis.SillyTavern?.getContext?.()?.getRequestHeaders?.() || {} } = {}) {
         this.settings = normalizeSettings(settings);
+        this.credentialSync = normalizeKeySync(this.settings.keySync);
+        delete this.settings.keySync;
         validateSettings(this.settings);
         this.persist = persist;
         this.notify = notify;
@@ -162,7 +164,7 @@ export class TTSBackend {
         this.budget = createStorageBudget();
         this.cache = cache || new AudioCache(this.settings.scope, notify, indexedDB, { limit: this.budget.voice, keep: this.budget.keep });
         this.library = library || new LocalLibrary(this.settings.scope, { indexedDB, limit: this.budget.library, keep: this.budget.keep });
-        this.keyStore = keyStore || new KeyStore(this.settings.scope, { indexedDB, onError: message => this.notify(message) });
+        this.keyStore = keyStore || new KeyStore(this.settings.scope, { indexedDB, onError: message => this.notify(message), onChange: snapshot => this.persistKeySync(snapshot) });
         this.novelai = novelai || new NovelAIClient();
         this.requestLog = new RequestLog({change: () => this.emit('logs', {}), secrets: () => [
             ...this.keyStore.load().values(), ...(this.textKeys?.values() || []), this.gptKey, this.embedKey, this.novelai.key,
@@ -230,7 +232,7 @@ export class TTSBackend {
     }
     async initialize() {
         this.assertOpen();
-        try { await this.keyStore.open?.(); for (const [engine, key] of this.keyStore.load()) { if (engine === 'nai' || engine === 'gpt') this.imageKeys[engine] = parseTextKeys(key); else if (engine === 'llm') this.textKeys = parseTextKeys(key); else if (engine === 'embed') this.embedKey = String(key).trim(); else if (SONG_KEYS.includes(engine)) this.songKeys[engine] = key; else if (engine === 'custom') this.providers.customKeys = parseTextKeys(key); else this.providers.setKey(engine, key); } this.activateImageKeys(); }
+        try { await this.keyStore.open?.(); this.keyStore.sync?.(this.credentialSync); for (const [engine, key] of this.keyStore.load()) { if (engine === 'nai' || engine === 'gpt') this.imageKeys[engine] = parseTextKeys(key); else if (engine === 'llm') this.textKeys = parseTextKeys(key); else if (engine === 'embed') this.embedKey = String(key).trim(); else if (SONG_KEYS.includes(engine)) this.songKeys[engine] = key; else if (engine === 'custom') this.providers.customKeys = parseTextKeys(key); else this.providers.setKey(engine, key); } this.activateImageKeys(); }
         catch (error) { this.notify(error.message); }
         try {
             const phone = await this.library.getPhone();
@@ -464,6 +466,10 @@ export class TTSBackend {
         return JSON.parse(this.stateJson);
     }
     getSnapshot() { return { state: this.getState(), revision: this.revision }; }
+    persistKeySync(snapshot) {
+        this.credentialSync = normalizeKeySync(snapshot);
+        this.persist({...clone(this.settings), keySync: clone(this.credentialSync)});
+    }
     save(next, expectedRevision) {
         this.assertOpen();
         if (expectedRevision !== undefined && expectedRevision !== this.revision) throw Error('配置已在别处修改，请重新读取后保存');
@@ -471,6 +477,7 @@ export class TTSBackend {
         try {
             if (!next || typeof next !== 'object' || !Array.isArray(next.routes) || !Array.isArray(next.presets)) throw Error('设置缺少角色或预设列表');
             copy = normalizeSettings(next);
+            delete copy.keySync;
             copy.scope = this.settings.scope;
             copy.routes = copy.routes.map(route => ({ ...route, id: route.id || crypto.randomUUID(), name: String(route.name || '').trim() }));
             if (new Set(copy.routes.map(route => route.id)).size !== copy.routes.length) throw Error('角色 ID 不可重复');
@@ -485,7 +492,7 @@ export class TTSBackend {
         const imageChanged = JSON.stringify([copy.draw.connections, copy.draw.engine]) !== JSON.stringify([this.settings.draw.connections, this.settings.draw.engine]);
         if (imageChanged) this.assertImageIdle();
         // The host callback completes before the service acknowledges a new settings revision.
-        this.persist(clone(copy));
+        this.persist({...clone(copy), keySync: clone(this.credentialSync)});
         this.settings = copy;
         if (imageChanged) this.activateImageKeys();
         this.revision++;

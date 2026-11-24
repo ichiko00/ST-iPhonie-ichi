@@ -1,6 +1,6 @@
 // 保存到酒馆: the phone's own data (see SYNC_PARTS) kept as files in the tavern user's folder, so another browser or device
 // of the same tavern account sees the same phone, and clearing a browser loses nothing.
-// Settings already live in the tavern; keys never leave the browser; the voice cache stays local (a voice can be made
+// Settings and the authorized credential-transfer copy live in tavern settings; the voice cache stays local (a voice can be made
 // again). How the phone looks now is each device's own; the themes it can put on (我的主题) are kept here too.
 //
 // Files (in data/<user>/user/files, written with the tavern's /api/files/upload):

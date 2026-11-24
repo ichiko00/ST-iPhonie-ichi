@@ -45,7 +45,7 @@ const KEY_DB='myphone-app-keys',KEY_STORE='keys';
  * A key that could not be written still works until the page is closed; onError says so.
  */
 export class KeyStore{
- constructor(scope,{indexedDB=globalThis.indexedDB,storage=()=>globalThis.localStorage,onError=()=>{}}={}){this.scope=String(scope);this.factory=indexedDB;this.legacy=new LocalKeyStore(scope,storage);this.onError=onError;this.keys=new Map();this.touched=new Set();this.db=null;this.opening=null;this.writing=Promise.resolve();this.fallback=false;}
+ constructor(scope,{indexedDB=globalThis.indexedDB,storage=()=>globalThis.localStorage,onError=()=>{},onChange=()=>{}}={}){this.scope=String(scope);this.factory=indexedDB;this.legacy=new LocalKeyStore(scope,storage);this.onError=onError;this.onChange=onChange;this.versions=new Map();this.keys=new Map();this.touched=new Set();this.db=null;this.opening=null;this.writing=Promise.resolve();this.fallback=false;}
  open(){return this.opening??=this.#open();}
  async #open(){
   // A database of this name without the store (made by something else opening it first) is upgraded once to add it.
@@ -55,7 +55,7 @@ export class KeyStore{
   this.#watch(this.db);
   const rows=await this.#run('readonly',store=>store.getAll()).catch(()=>[]);
   // A key saved before this finished (save() does not wait) is newer than what is stored.
-  for(const row of rows||[])if(row?.scope===this.scope&&engines.includes(row.engine)&&!this.touched.has(row.engine)){try{const key=validateKey(row.engine,row.key);if(key)this.keys.set(row.engine,key);}catch{}}
+  for(const row of rows||[])if(row?.scope===this.scope&&engines.includes(row.engine)&&!this.touched.has(row.engine)){try{const key=validateKey(row.engine,row.key);if(key)this.keys.set(row.engine,key);this.versions.set(row.engine,Number(row.updatedAt)||0);}catch{}}
   // Keys of older versions: moved over, then taken out of localStorage (which frees a little of its room too).
   let old=new Map();try{old=this.legacy.load();}catch{}
   const moving=[...old].filter(([engine])=>!this.keys.has(engine)&&!this.touched.has(engine));
@@ -64,13 +64,24 @@ export class KeyStore{
   return this;
  }
  load(){return new Map(this.keys);}
- save(engine,value){
-  if(this.fallback){const key=this.legacy.save(engine,value);if(key)this.keys.set(engine,key);else this.keys.delete(engine);return key;}
-  const key=validateKey(engine,value);if(key)this.keys.set(engine,key);else this.keys.delete(engine);
-  this.touched.add(engine);
+ /** Only engine keys and deletion timestamps; never passed to the UI or normal backups. */
+ snapshot(){const entries={};for(const engine of new Set([...this.keys.keys(),...this.versions.keys()]))entries[engine]={key:this.keys.get(engine)||'',updatedAt:this.versions.get(engine)||0};return {version:1,entries};}
+ sync(value){
+  const remote=normalizeKeySync(value);
+  for(const [engine,row] of Object.entries(remote.entries))if(row.updatedAt>=(this.versions.get(engine)||0))this.save(engine,row.key,{updatedAt:row.updatedAt,silent:true});
+  // Give legacy device-only keys a timestamp once, without replacing a newer synced value.
+  for(const [engine,key] of this.keys)if(!this.versions.get(engine))this.save(engine,key,{silent:true});
+  this.onChange(this.snapshot());
+ }
+ save(engine,value,{updatedAt,silent=false}={}){
+  const key=validateKey(engine,value),at=updatedAt??Math.max(Date.now(),(this.versions.get(engine)||0)+1);
+  if(this.fallback)this.legacy.save(engine,key);
+  if(key)this.keys.set(engine,key);else this.keys.delete(engine);
+  this.versions.set(engine,at);this.touched.add(engine);
   const id=this.scope+':'+engine;
-  // An old copy left in localStorage (a move that failed) is dropped too, so a cleared key cannot come back.
-  this.writing=this.writing.then(()=>this.open()).then(()=>this.fallback?this.legacy.save(engine,key):this.#run('readwrite',store=>key?store.put({id,scope:this.scope,engine,key}):store.delete(id))).then(()=>{if(!this.fallback)this.legacy.drop(engine);}).catch(error=>{this.onError('密钥这次能用，但没有存进浏览器，刷新以后要重新填。'+storageFailure(error));});
+  // Keep an empty row as a deletion receipt: a second device must not restore a cleared key.
+  this.writing=this.writing.then(()=>this.open()).then(()=>this.fallback?this.legacy.save(engine,key):this.#run('readwrite',store=>store.put({id,scope:this.scope,engine,key,updatedAt:at}))).then(()=>{if(!this.fallback)this.legacy.drop(engine);}).catch(error=>{this.onError('密钥这次能用，但没有存进浏览器，刷新以后要重新填。'+storageFailure(error));});
+  if(!silent)this.onChange(this.snapshot());
   return key;
  }
  /** Resolves when every save so far has been written. */
@@ -85,4 +96,12 @@ export class KeyStore{
  }
  #reconnect(){return new Promise((resolve,reject)=>{const req=this.factory.open(KEY_DB);req.onsuccess=()=>{const db=req.result;if(!db.objectStoreNames.contains(KEY_STORE)){db.close();reject(Error('密钥库没有打开'));return;}this.db=db;this.#watch(db);resolve(db);};req.onerror=()=>reject(req.error);req.onblocked=()=>reject(Error('blocked'));});}
  #once(mode,work){return new Promise((resolve,reject)=>{if(!this.db){reject(Error('密钥库没有打开'));return;}let tx,result;try{tx=this.db.transaction(KEY_STORE,mode);const r=work(tx.objectStore(KEY_STORE));if(r&&'onsuccess' in r)r.onsuccess=()=>{result=r.result;};}catch(error){reject(error);return;}tx.oncomplete=()=>resolve(result);tx.onabort=tx.onerror=()=>reject(tx.error);});}
+}
+
+/** TT settings carry this explicitly authorized device-transfer copy, not a prompt or API log. */
+export function normalizeKeySync(value){
+ const entries={};
+ if(value?.version!==1||!value.entries||typeof value.entries!=='object')return {version:1,entries};
+ for(const engine of engines){const row=value.entries[engine];if(!row||typeof row.key!=='string'||!Number.isFinite(row.updatedAt)||row.updatedAt<1)continue;try{entries[engine]={key:validateKey(engine,row.key),updatedAt:row.updatedAt};}catch{}}
+ return {version:1,entries};
 }
