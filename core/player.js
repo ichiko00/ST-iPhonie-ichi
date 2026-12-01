@@ -372,7 +372,13 @@ export class DialoguePlayer {
   const made=await this.make(line,route,s,signal,found,still);
   if(made&&still()){
    audio.set(id,made);
-   try{const duration=await this.sink.duration?.(made.blob);if(Number.isFinite(duration)&&duration>0)durations.set(id,duration);}catch{}
+   // Measuring a clip is optional. On iOS the metadata probe can time out,
+   // so it must not occupy a synthesis slot or block a ready clip.
+   if (this.sink.duration) {
+    Promise.resolve().then(() => this.sink.duration(made.blob)).then(duration => {
+     if (audio.get(id) === made && Number.isFinite(duration) && duration > 0) durations.set(id, duration);
+    }).catch(() => {});
+   }
   }
   return still()?made:null;
  }
@@ -523,14 +529,16 @@ export class DialoguePlayer {
   const first=this.queue[this.index],entry=this.buffered.get(first);
   if(!entry)return;
   await entry.job;
-  if(!this.canContinue(epoch)||!this.durations.get(this.lineId(first)))return;
+  if(!this.canContinue(epoch)||!this.sink.duration||!this.sessionAudio.has(this.lineId(first)))return;
   const deadline=Date.now()+8000;
   this.buffering=true;
   while(this.canContinue(epoch)&&!this.playNow&&Date.now()<deadline){
    let seconds=0,all=true;
    for(const line of this.queue.slice(this.index,this.index+4)){
     if(systemNarration(line,this.settingsOverride||this.settings()))continue;
-    const duration=this.durations.get(this.lineId(line));if(!duration){all=false;break;}seconds+=duration;
+    const id=this.lineId(line);
+    if(!this.sessionAudio.has(id)){all=false;break;}
+    seconds+=this.durations.get(id)||0;
    }
    this.bufferSeconds=seconds;
    if(seconds>=20||all)break;

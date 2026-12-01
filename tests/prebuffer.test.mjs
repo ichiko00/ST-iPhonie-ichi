@@ -133,3 +133,19 @@ test('both directions can be switched repeatedly without restarting the queue',a
  f.player.setStepwise(true);finish();await tick();assert.equal(f.player.phase,'paused');assert.equal(f.player.index,1);
  await f.player.setStepwise(false);await tick();finish();await job;assert.deepEqual(output(f),['play:one','play:two','play:three']);
 });
+
+test('a stalled duration probe does not hold back ready audio or synthesis slots', async () => {
+ const f = fixture();
+ f.player.sink.duration = () => new Promise(() => {});
+ let timer;
+ try {
+  await Promise.race([
+   f.player.start(lines, () => true, null, {prebuffer:true}),
+   new Promise((_, reject) => { timer = setTimeout(() => reject(Error('metadata blocked playback')), 1500); }),
+  ]);
+  assert.deepEqual(output(f), ['play:one', 'play:two', 'play:three']);
+ } finally {
+  clearTimeout(timer);
+  f.player.stop();
+ }
+});
