@@ -20,11 +20,11 @@ import { normalizeText, activeText, customRequest, listModels, streamText, asMes
 import { normalizeEmbed, embedReady, embedTexts } from './embed.js';
 import { bookId, emptyBook, cleanBook, removeNode, pruneBook } from './memory.js';
 import { normalizeMemoryBooks, normalizeAssistantThreads } from './data-transfer.js';
-import { normalizeSync, runSync, removeSync, joinGone, SYNC_PARTS } from './sync.js';
+import { normalizeSync, runSync, removeSync, joinGone, SYNC_PARTS, photoFile, partFile } from './sync.js';
 import { normalizePool } from './auto-voice.js';
 import { normalizeSounds, soundRow, readPack, missingKey, soundName, packRows, PACK_FORMAT, SOUND_LIMITS, SOUND_KINDS } from './sounds.js';
 import { decodeMono, encodeWav } from './audio-join.js';
-import { BACKUP_PARTS, PART_STORES, ROW_PARTS, fieldsOf, writeBackup, readBackup, rowJSON, withBlobs, sealKeys, openKeys } from './backup.js';
+import { BACKUP_PARTS, PART_STORES, ROW_PARTS, fieldsOf, writeBackup, readBackup, rowJSON, withBlobs, sealKeys, openKeys, backupPhotoRows } from './backup.js';
 import { lookPictures, lookThumb } from './looks.js';
 import { DRAWN_SOURCES, FAVORITES, ALBUM_LIMITS, albumName, albumsInOrder } from './albums.js';
 import { paintStore } from './paint-store.js';
@@ -338,8 +338,29 @@ export class TTSBackend {
         this.assertOpen();
         const want = [...new Set(parts)].filter(part => BACKUP_PARTS[part]);
         if (!want.length) throw Error('请至少选一项要备份的内容');
-        const stores = want.flatMap(part => PART_STORES[part]);
+        const stores = want.flatMap(part => PART_STORES[part]).filter(store => store !== 'photos');
         const library = stores.length ? await this.library.exportRows(stores) : {};
+        if (want.includes('photos')) {
+            const files = this.settings.sync.enabled && this.syncFiles;
+            let manifest;
+            const recover = async row => {
+                if (!files?.read) return null;
+                try {
+                    manifest ??= Promise.resolve(files.read(partFile('photos'))).then(text => JSON.parse(text));
+                    const entries = await manifest;
+                    // Imported IDs can collide after filename sanitization. Accept only a unique, matching revision.
+                    const name = photoFile(row);
+                    const matches = entries.filter(entry => photoFile(entry) === name);
+                    const other = matches[0];
+                    if (matches.length !== 1 || !['id','type','size','createdAt','updatedAt'].every(key => row[key] === other[key])) return null;
+                    const file = await files.read(name, {blob: true});
+                    if (!file || !row.size || file.size !== row.size) return null;
+                    const bytes = new Uint8Array(await file.arrayBuffer());
+                    return bytes.length === row.size ? bytes : null;
+                } catch { return null; }
+            };
+            library.photos = backupPhotoRows(this.library, recover);
+        }
         let settings = null;
         if (want.includes('settings')) { settings = this.getState(); delete settings.scope; delete settings.floating; attachSocialNote(library,settings.chat.social); }
         if(want.includes('chats')) attachStoryNotes(library,await this.chats.exportStoryArchives());

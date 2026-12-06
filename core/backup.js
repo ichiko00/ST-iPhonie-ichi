@@ -60,6 +60,46 @@ const isBlob = value => value && typeof value.arrayBuffer === 'function' && type
 
 const KDF_ROUNDS = 310000;
 const b64 = bytes => { let text = ''; for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000)); return btoa(text); };
+function readFileBytes(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.onabort = () => reject(new DOMException('读取已取消', 'AbortError'));
+    reader.readAsArrayBuffer(blob);
+  });
+}
+
+/** Serialize the original while its individual IDB Blob handle is still fresh. */
+export async function* backupPhotoRows(library, recover) {
+  const ids = await library.backupPhotoIds().catch(error => {
+    throw fail('备份没有完成：无法读取相册照片清单（' + (error.code || error.name) + '）');
+  });
+  for (const [index, id] of ids.entries()) {
+    let row, bytes, stage, reason;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        stage = '读取照片记录';
+        row = await library.getPhoto(id);
+        if (!row) throw new DOMException('照片已变动', 'NotFoundError');
+        stage = '读取原图';
+        const blob = row.blob;
+        if (!blob?.size) throw new DOMException('原图为空', 'NotReadableError');
+        const buffer = attempt && typeof FileReader === 'function'
+          ? await readFileBytes(blob) : await blob.arrayBuffer();
+        if (buffer.byteLength !== (row.size ?? blob.size) || buffer.byteLength !== blob.size)
+          throw new DOMException('原图长度不完整', 'NotReadableError');
+        bytes = new Uint8Array(buffer);
+        break;
+      } catch (error) {
+        reason = error?.code && typeof error.code === 'string' ? error.code : error?.name;
+      }
+    }
+    if (!bytes && row && stage === '读取原图' && recover) bytes = await recover(row);
+    if (!bytes) throw fail(`备份没有完成：第 ${index + 1}/${ids.length} 张照片在「${stage}」时失败（${reason || '读取异常'}）。可先取消勾选相册，备份其他内容。`);
+    yield {...row, blob: {$blob: {type: row.type || row.blob.type, data: b64(bytes)}}};
+  }
+}
 const unb64 = text => Uint8Array.from(atob(String(text)), c => c.charCodeAt(0));
 const NEEDS_SECURE = '带密钥的加密备份要用 localhost 或 HTTPS 地址打开酒馆（局域网 http 地址下浏览器不提供加密功能）；备份里的其他内容不受影响';
 async function passwordKey(password, salt, rounds) {
@@ -127,7 +167,11 @@ export async function writeBackup({version = '', settings = null, library = {}, 
   for (const [store, rows] of [...Object.entries(library), ...(vnFiles ? [['vnFiles', vnFiles]] : []), ...Object.entries(more)]) {
     const parts = ['['];
     // Each as a Blob at once: the browser may keep those on disk, where a heap full of strings would stop a phone.
-    for (let i = 0; i < rows.length; i++) parts.push(i ? ',' : '', new Blob([await rowJSON(rows[i])]));
+    let first = true;
+    for await (const row of rows) {
+      parts.push(first ? '' : ',', new Blob([await rowJSON(row)]));
+      first = false;
+    }
     parts.push(']');
     fields.push([store, parts]);
   }

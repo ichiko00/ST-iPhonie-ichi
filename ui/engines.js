@@ -425,7 +425,7 @@ export function enginesApp(ctx) {
     drafts.set(engine, schema.connection);
     const c = draft(), saved = api.keyStatus(engine), fish = engine === 'fish' ? api.getState().connections.fish : null;
     v.root.dataset.engine = engine;
-    const tags = ['doubao', 'custom'].includes(engine) || engine === 'eleven' && !/^eleven_v[34]/.test(c.model) ? [] : engine === 'fish' && !['s1', 'drama-3'].includes(c.model) ? ['happy', 'whispers sweetly', 'slightly sad'] : schema.tags;
+    const tags = ['doubao', 'custom'].includes(engine) || engine === 'eleven' && !/^eleven_v[34]/.test(c.model) ? [] : engine === 'fish' && !['s1', 'drama-3', 's3-pro', 's3-pro-free'].includes(c.model) ? ['happy', 'whispers sweetly', 'slightly sad'] : schema.tags;
     const unsupported = schema.models.filter(m => !m.supported).map(m => m.id + '：' + m.reason).join('\n');
     v.draw(heading(engines[engine], moreButton(), 'Engine Card')
       + card(engine, 'div')

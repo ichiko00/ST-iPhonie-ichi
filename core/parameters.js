@@ -10,7 +10,7 @@ const t=(key,label,help='',type='text')=>({key,label,type,value:'',help});
 const rows=(key,label,columns,max,help='')=>({key,label,type:'rows',value:[],columns,max,help});
 const group=(id,title,fields)=>({id,title,fields});
 const refs=(key,label,id,version,optional=false)=>rows(key,label,[t(id,'词典 ID'),{...t(version,'版本 ID'),optional}],3,'最多三份，按添加顺序应用。');
-const fish={model:'s2.1-pro',models:['s2.1-pro','s2.1-pro-free','s2-pro','s1','drama-3'],source:'https://docs.fish.audio/api-reference/endpoint/openapi-v1/text-to-speech',groups:[
+const fish={model:'s2.1-pro',models:['s3-pro','s3-pro-free','s2.1-pro','s2.1-pro-free','s2-pro','s1','drama-3'],source:'https://docs.fish.audio/api-reference/endpoint/openapi-v1/text-to-speech',groups:[
  group('common','常用设置',[n('prosody.speed','语速',1,.5,2,.05),n('prosody.volume','音量 · dB',0,undefined,undefined,.5,'0 保持原音量；官网未规定上下限。'),b('prosody.normalize_loudness','统一响度',true,'S2 系列有效；s1 接收但不生效。预览模型尚待核验。'),n('temperature','表现变化',.7,0,1,.05,'数值越高，表现越多变。'),n('top_p','采样多样性',.7,0,1,.05)]),
  group('audio','音频输出',[s('format','音频格式','mp3',['mp3','wav','pcm','opus']),s('sample_rate','采样率',44100,[8000,16000,24000,32000,44100,48000]),s('mp3_bitrate','MP3 码率 · kbps',128,[64,128,192]),s('opus_bitrate','Opus 码率 · bps',-1000,[[-1000,'自动'],24000,32000,48000,64000],'兼容接口文档称 Opus 码率自动选择；原生字段是否覆盖需实测，当前请求省略。')]),
  group('generation','更多生成参数',[s('latency','延迟模式','normal',[['normal','质量优先'],['balanced','均衡'],['low','低延迟']]),n('chunk_length','分段长度',300,100,300,1),n('min_chunk_length','最小分段长度',50,0,100,1),n('max_new_tokens','每段生成上限',1024,undefined,undefined,1,'官网未规定上下限。'),n('repetition_penalty','重复惩罚',1.2,undefined,undefined,.05),n('early_stop_threshold','提前结束阈值',1,0,1,.05),b('normalize','规范数字与文字读法',true),b('condition_on_previous_chunks','沿用前段声音上下文',true),t('features','功能标记','每行一个，例如 quality-guard；是否生效由 Fish 后端决定。','lines')]),
@@ -116,7 +116,7 @@ export const FISH_PROXY_NOTE='这个模型现在只在 Fish 自己的接口上�
 /** TauriTavern (the tavern as a phone and desktop app, Rust instead of Node) has no /proxy/ yet, and gives extensions
 // no other way to reach a page without CORS: a model only on Fish's /v1/tts needs a relay there for now. */
 export const tauriTavern=(host=globalThis)=>!!host?.__TAURITAVERN__;
-export const FISH_TAURI_NOTE='TauriTavern 现在还没有酒馆的转发功能，扩展也没有别的办法调用不让网页访问的接口；drama-3 现在只在 Fish 自己的接口上，所以要在 Fish 引擎的「中转」里填一个 Fish 格式的中转才能用。TauriTavern 以后加上转发，或者 Fish 把 drama-3 放进网页能用的接口，就不用中转了，插件会自动用上。其他 Fish 模型（s2.1-pro 这些）是直连的，不受影响。';
+export const FISH_TAURI_NOTE='TauriTavern 现在还没有酒馆的转发功能，扩展也没有别的办法调用不让网页访问的接口；如果所选模型只在 Fish 自己的接口上，所以要在 Fish 引擎的「中转」里填一个 Fish 格式的中转才能用。TauriTavern 以后加上转发，或者 Fish 把 drama-3 放进网页能用的接口，就不用中转了，插件会自动用上。其他 Fish 模型（s2.1-pro 这些）是直连的，不受影响。';
 /** What the tavern's proxy answered when it is not there (an app tavern's own page, a script, plain text). */
 export const FISH_PROXY_PAGE='酒馆的转发返回的不是声音，而是酒馆自己的网页或代码：这个酒馆没有能用的转发（TauriTavern 这类手机酒馆 App 没有这个功能）。在 Fish 引擎的「中转」里填一个 Fish 格式的中转，drama-3 就能用；其他 Fish 模型不受影响。';
 export const FISH_NATIVE_REFS='这个模型走 Fish 自己的接口，那里不能这样带参考音频：在 Fish 引擎里去掉参考音频，角色的「音色」填 Fish 的音色 ID';
@@ -162,7 +162,7 @@ const elevenTagged=model=>/^eleven_v[34]/.test(model);
 // Drama 3 (https://docs.fish.audio/features/text-to-speech/drama-3.md): a direction in square brackets in plain words, in
 // any language, before the words it is for; sounds and pauses in brackets where they happen; paired tags for some words.
 const FISH_DRAMA_PAIRS=['whisper','emphasis','soft','fast','slow','stress','forceful'],FISH_DRAMA_SOUNDS=['sigh','small laugh','shaky breath','pause','gasp','sniff'];
-const fishDrama=model=>model==='drama-3';
+const fishDrama=model=>['drama-3','s3-pro','s3-pro-free'].includes(model);
 function tags(key,model){if(key==='fish'&&fishDrama(model))return [...FISH_DRAMA_SOUNDS.map(x=>'['+x+']'),...FISH_DRAMA_PAIRS.map(x=>'<'+x+'>…</'+x+'>')];return key==='doubao'?['一整句语音指令，如「用颤抖沙哑、带着哭腔的语气说」']:key==='custom'?[]:key==='mimo'?MIMO_STYLES:key==='mini'?['happy','sad','angry','fearful','disgusted','surprised','calm',...(model.startsWith('speech-2.6')?['fluent','whisper']:[])]:key==='eleven'?(elevenTagged(model)?ELEVEN_TAGS:['通过文字和标点表达情绪']):fishS1(model)?FISH_S1_EMOTIONS:[...FISH_S1_EMOTIONS,...FISH_S2_TONES,...FISH_S2_SOUNDS].map(x=>'['+x+']');}
 // What the 情绪 field of a line may say, in Chinese or English, and the MiniMax emotion it means.
 const MINI_EMOTION_WORDS={happy:['happy','joyful','excited','cheerful','delighted','开心','高兴','快乐','喜悦','兴奋','愉快','欣喜','得意','雀跃','幸福','激动'],sad:['sad','upset','depressed','sorrowful','crying','难过','伤心','悲伤','沮丧','失落','委屈','哭泣','哽咽','低落','心疼'],angry:['angry','furious','annoyed','mad','生气','愤怒','恼火','不满','暴怒','气愤','不耐烦','烦躁'],fearful:['fearful','scared','afraid','nervous','anxious','害怕','恐惧','紧张','担心','不安','惊恐','慌张','焦虑'],disgusted:['disgusted','contemptuous','disdainful','厌恶','嫌弃','恶心','鄙视','轻蔑','不屑'],surprised:['surprised','shocked','astonished','惊讶','吃惊','震惊','意外','诧异','惊喜'],calm:['calm','gentle','neutral','soft','relaxed','平静','冷静','温柔','淡然','冷淡','平淡','轻声','温和','沉稳','认真','严肃'],fluent:['fluent','流畅','生动'],whisper:['whisper','whispering','whispers','低语','耳语','悄悄','小声']};

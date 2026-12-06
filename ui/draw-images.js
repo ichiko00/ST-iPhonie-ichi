@@ -124,6 +124,12 @@ export async function composeGrid(win, {cells, columns, rows, axisX = '', axisY 
  *  may be picked from the device at once, and the answer is a list (one from the album). albumOnly: the album alone
  *  (where the device's files have their own button already). */
 export function pickPicture(ctx, api, title = '选一张图', {multiple = false, albumOnly = false} = {}) {
+  if (!multiple && api.listAlbums) {
+    return import('./replacement-album.js').then(async ({pickReplacement}) => {
+      const selection = await pickReplacement(ctx, api, {title, albumOnly});
+      return typeof selection === 'string' ? (await api.getPhoto(selection))?.blob ?? null : selection;
+    });
+  }
   return new Promise(async resolve => {
     let done = false;
     const finish = value => { if (done) return; done = true; resolve(value); d.close(); };
