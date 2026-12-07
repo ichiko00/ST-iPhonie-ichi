@@ -44,3 +44,10 @@ test('whole reading includes tagged theater outside the body while still skippin
  assert.deepEqual(readingPlan(raw, lines, ['theater','状态栏']), [{narration:'正文。'}, {narration:'雨停了。'}, {line:0}]);
  assert.deepEqual(readingPlan('<正文>开场。</正文>\n<小剧场>尾声。</小剧场>', []), [{narration:'开场。'}, {narration:'尾声。'}]);
 });
+
+test('a phone tag mentioned in foundation reasoning cannot hide the following story', () => {
+ const raw = '<foundation>准备输出 `<phone>`。</foundation>\n<content>他抬起头。\n“早。”<tts>A|calm|早。</tts></content>\n<phone>A：早</phone>\n<snow>小剧场。</snow>';
+ assert.deepEqual(readingPlan(raw, parseDialogue(raw), [], ['content','snow']), [
+  {narration:'他抬起头。'}, {line:0}, {narration:'小剧场。'}
+ ]);
+});

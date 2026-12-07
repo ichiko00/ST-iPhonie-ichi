@@ -83,7 +83,7 @@ export function skippedRanges(raw, skip = NARRATION_SKIP, body = NARRATION_BODY,
   add(/\[([A-Za-z][\w-]*)_START\][\s\S]*?(?:\[\1_END\]|$)/g);
   // Thinking and the listed tags: to their end, or to the end of the reply when it was never closed; 「开头…结尾」
   // from its opening words to its closing ones.
-  for (const tag of ['think', 'thinking', 'style', 'script', ...cleanSkip(skip).filter(tag => !readTheater || !THEATER_TAG.test(tag))]) {
+  for (const tag of ['think', 'thinking', 'foundation', 'style', 'script', ...cleanSkip(skip).filter(tag => !readTheater || !THEATER_TAG.test(tag))]) {
     const marker = /^<!--(.*?)-->$/.exec(tag);
     if (marker) {
       const name = escapeRe(marker[1]), open = new RegExp(`<!--\\s*${name}\\s*-->`, 'gi'), close = new RegExp(`<!--\\s*(?:/\\s*${name}|${name}\\s*(?:结束|END)|(?:结束|END)\\s*${name})\\s*-->`, 'gi'), nextOpen=new RegExp(open.source,'gi');
