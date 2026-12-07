@@ -17,7 +17,7 @@ export async function groupMembersPanel(ctx,id,refresh){
   let html;
   if(mode==='main') html=`<section class="mp-members-section"><div class="mp-member-grid">${person(user,{self:true})}${thread.members.map(n=>person(n)).join('')}${tool('add','添加','＋')}${tool('remove','移除','−')}</div><p class="mp-count">共 ${thread.members.length+1} 位群成员</p></section>
    <section class="mp-info-section"><div class="mp-info-row"><span>群聊名称</span><span class="mp-row-value" title="${esc(thread.name)}">${esc(thread.name)}</span></div><button type="button" class="mp-info-row" data-gm="announcement"><span>群公告</span><span class="mp-row-value">${esc(thread.groupInfo?.announcement||"未设置")} ›</span></button><button type="button" class="mp-info-row" data-gm="add"><span>添加群成员</span><span class="mp-chevron" aria-hidden="true">›</span></button><button type="button" class="mp-info-row" data-gm="remove"><span>移除群成员</span><span class="mp-chevron" aria-hidden="true">›</span></button></section>
-   <section class="mp-info-section"><label class="mp-info-row"><span>同步正文进退群</span><span class="mp-switch"><input type="checkbox" data-gm-auto ${api.socialSnapshot().autoGroups!==false?'checked':''}><i></i></span></label>${api.socialGroupScan?'<button type="button" class="mp-info-row" data-gm="scan"><span>根据最新正文同步</span><span class="mp-chevron" aria-hidden="true">›</span></button>':''}</section><p class="mp-footnote">成员变更会在群里显示提示，并同步本群的其他窗口。正文同步使用文字模型，仅确认已发生的进退群。</p>`;
+   ${api.socialGroupScan?'<section class="mp-info-section"><button type="button" class="mp-info-row" data-gm="scan"><span>刷新群成员</span><span class="mp-chevron" aria-hidden="true">↻</span></button></section>':''}<p class="mp-footnote">成员变更会在群里留痕，并同步本群的其他窗口。点击刷新才会调用文字模型检查最新正文，只更新本群。</p>`;
   else if(mode==='add'||mode==='remove') html=`${back()}<section class="mp-picker-section"><h3>${mode==='add'?'添加群成员':'移除群成员'}</h3><p class="mp-picker-note">${mode==='add'?'选择要邀请的联系人':'勾选要移出的成员，历史消息会保留'}</p><label class="mp-search"><span aria-hidden="true">⌕</span><input type="search" data-gm-search value="${esc(query)}" placeholder="搜索成员" aria-label="搜索成员"></label><div class="mp-member-grid mp-picker-list">${picker()}</div></section><footer class="mp-picker-footer"><span data-gm-count>已选 ${picked.size} 人</span><button type="button" class="mp-done${mode==='remove'?' danger':''}" data-gm="save" ${!picked.size||working?'disabled':''}>${mode==='add'?'添加':'移除'}</button></footer>`;
   else if(mode==='confirm')html=`${back()}<section class="mp-confirm"><h3>移出 ${picked.size} 位成员？</h3><p>${esc([...picked].map(shown).join('、'))}</p><p class="mp-picker-note">聊天记录保留，群里会出现移出提示。</p><button type="button" class="mp-done danger" data-gm="confirm" ${working?'disabled':''}>确认移出</button><button type="button" class="mp-cancel" data-gm="remove">重新选择</button></section>`;
   else if(['announcement','nickname','mute'].includes(mode)){
@@ -32,7 +32,6 @@ export async function groupMembersPanel(ctx,id,refresh){
  }
  paint();
  d.body.addEventListener('input',event=>{if(!event.target.matches?.('[data-gm-search]'))return;query=event.target.value;d.body.querySelector('.mp-picker-list').innerHTML=picker();});
- d.body.addEventListener('change',event=>{if(event.target.matches?.('[data-gm-auto]'))api.socialOptions({autoGroups:event.target.checked});});
  d.body.addEventListener('click',async event=>{
   const el=event.target.closest('button');if(!el||working)return;
   if(el.dataset.pick){const n=el.dataset.pick;picked.has(n)?picked.delete(n):picked.add(n);el.classList.toggle('is-picked',picked.has(n));el.setAttribute('aria-pressed',String(picked.has(n)));const check=el.querySelector('.mp-check');if(check)check.textContent=picked.has(n)?'✓':'';d.body.querySelector('[data-gm-count]').textContent=`已选 ${picked.size} 人`;d.body.querySelector('[data-gm="save"]').disabled=!picked.size;return;}
@@ -46,7 +45,7 @@ export async function groupMembersPanel(ctx,id,refresh){
   if(!['save','confirm','scan','save-info'].includes(action))return;
   working=true;el.disabled=true;const oldText=el.textContent;el.textContent=action==='scan'?'正在核对正文…':'正在保存…';
   try{
-   if(action==='scan'){const r=await api.socialGroupScan();ctx.notify(r.changed?`已同步 ${r.changed} 项成员变化`:'最新正文没有可确认的进退群变化');}
+   if(action==='scan'){const r=await api.socialGroupScan(id);ctx.notify(r.changed?`已同步 ${r.changed} 项成员变化`:'最新正文没有可确认的进退群变化');}
    else if(action==='save-info'){
     const value=d.body.querySelector('[data-gm-value]').value;
     await api.updateGroupInfo(id,mode==='announcement'?{announcement:value}:mode==='nickname'?{nickname:{name:detail,text:value}}:{mute:{name:detail,minutes:Number(value)}});

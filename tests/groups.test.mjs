@@ -31,16 +31,33 @@ test('MyPhone backup round-trips through actual installed original iPhonie reade
  const next=await original.writeBackup({settings:imported.settings,library:imported.library,chats:imported.chats});
  const returned=await readBackup(next);assert.equal(returned.settings.chat.social.entries[0].state,'blocked');assert.equal(returned.settings.chat.social.autoGroups,false);assert.deepEqual(returned.chats,groups);
 });
-function mockHost(text){let s={autoGroups:true,groupEvents:[]},calls=0,changes=0;const ctx={name1:'User',chat:[{mes:text}],getCurrentChatId:()=> 'chat1'};
+function mockHost(text){let s={groupEvents:[]},calls=0,changes=0;const ctx={name1:'User',chat:[{mes:text}],getCurrentChatId:()=> 'chat1'};
  const b={socialData:()=>s,socialScope:()=> 'card:A',cardKey:()=> 'card:A',saveKey:()=>'',threads:async()=>groups.map(g=>({...g,type:'group'})),contacts:()=>[{name:'小满'}],generateText:async()=>{calls++;return event(text)},socialGroupMembers:async()=>{changes++;return{added:['小满'],removed:[]}},socialWrite:f=>f(s)};
  return{ctx,b,host:createGroupHost({context:()=>ctx,backend:b}),calls:()=>calls,changes:()=>changes};}
-test('story scanner updates once and idempotently records processed text',async()=>{const f=mockHost('小满加入了同学群');await f.host.scan(0);await f.host.scan(0);assert.equal(f.calls(),1);assert.equal(f.changes(),1)});
-test('ordinary group conversation does not make an extra membership request',async()=>{const f=mockHost('同学群 小林：今天吃什么？');await f.host.scan(0);assert.equal(f.calls(),0)});
-test('turning group sync off prevents automatic model requests',async()=>{const f=mockHost('小满加入了同学群');f.b.socialData().autoGroups=false;await f.host.scan(0);assert.equal(f.calls(),0)});
-test('disposed group scanner cannot apply late generated membership',async()=>{const f=mockHost('小满加入了同学群');let resolve;f.b.generateText=()=>new Promise(r=>resolve=r);const job=f.host.scan(0);await new Promise(r=>setTimeout(r,0));f.host.dispose();resolve(event('小满加入了同学群'));await job;assert.equal(f.changes(),0)});
+test('story scanner updates once and idempotently records processed text',async()=>{const f=mockHost('小满加入了同学群');await f.host.scan('g1');await f.host.scan('g1');assert.equal(f.calls(),1);assert.equal(f.changes(),1)});
+test('missing or unknown group ID never calls the model',async()=>{
+ const f=mockHost('小满加入了同学群');
+ await f.host.scan();await f.host.scan('missing');assert.equal(f.calls(),0);
+});
+test('refresh scopes the prompt, updates and deduplication to the selected group',async()=>{
+ const text='小满加入了同学群。小林退出了工作群。',f=mockHost(text),calls=[],changes=[];
+ f.ctx.chat.push({is_user:true,mes:'继续'});
+ f.b.threads=async()=>[...groups,{id:'g2',name:'工作群',members:['小林','小陈']},{...groups[0],id:'g3',windowOf:'g1'}].map(g=>({...g,type:'group'}));
+ f.b.generateText=async(_,{prompt})=>{
+  calls.push(JSON.parse(prompt[1].content));
+  return '{"events":[{"group":"同学群","member":"小满","action":"join","evidence":"小满加入了同学群"},{"group":"工作群","member":"小林","action":"leave","evidence":"小林退出了工作群"}]}';
+ };
+ f.b.socialGroupMembers=async(id,patch)=>{changes.push(id);return{added:patch.add,removed:patch.remove};};
+ await f.host.scan('g1');await f.host.scan('g3');await f.host.scan('g2');
+ assert.deepEqual(calls.map(c=>c.groups.map(g=>g.name)),[['同学群'],['工作群']]);
+ assert.ok(calls.every(c=>c.story===text));assert.deepEqual(changes,['g1','g2']);
+});
+test('legacy automatic setting is disabled on import',()=>assert.equal(normalizeSocial({autoGroups:true}).autoGroups,false));
+test('disposed group scanner cannot apply late generated membership',async()=>{const f=mockHost('小满加入了同学群');let resolve;f.b.generateText=()=>new Promise(r=>resolve=r);const job=f.host.scan('g1');await new Promise(r=>setTimeout(r,0));f.host.dispose();resolve(event('小满加入了同学群'));await job;assert.equal(f.changes(),0)});
 
 import {groupMembersPanel} from '../ui/chat-group-members.js';
 test('member info renders compact grid, user and separate management controls',async()=>{
- let html='';const body={set innerHTML(v){html=v},addEventListener(){}};const ctx={api:{getThread:async()=>({id:'G',type:'group',name:'同学群',members:['小林','小陈']}),chatContacts:()=>[{name:'小林'},{name:'小陈'},{name:'小满'}],socialSnapshot:()=>({entries:[]}),socialGroupScan:()=>{},userName:()=> 'User'},dialog:()=>({body,close(){}})};
- await groupMembersPanel(ctx,'G',()=>{});assert.match(html,/User（你）/);assert.match(html,/mp-member-grid/);assert.match(html,/data-person="小林"/);assert.match(html,/data-gm="add"/);assert.match(html,/data-gm="remove"/);assert.doesNotMatch(html,/list-row/);assert.match(html,/根据最新正文同步/);
+ let html='',clicked,scanned;const body={set innerHTML(v){html=v},addEventListener(type,fn){if(type==='click')clicked=fn}};const ctx={api:{getThread:async()=>({id:'G',type:'group',name:'同学群',members:['小林','小陈']}),chatContacts:()=>[{name:'小林'},{name:'小陈'},{name:'小满'}],socialSnapshot:()=>({entries:[]}),socialGroupScan:async id=>{scanned=id;return{changed:1}},userName:()=> 'User'},notify:()=>{},dialog:()=>({body,close(){}})};
+ await groupMembersPanel(ctx,'G',()=>{});assert.match(html,/User（你）/);assert.match(html,/mp-member-grid/);assert.match(html,/data-person="小林"/);assert.match(html,/data-gm="add"/);assert.match(html,/data-gm="remove"/);assert.doesNotMatch(html,/list-row/);assert.match(html,/刷新群成员/);assert.doesNotMatch(html,/data-gm-auto/);
+ await clicked({target:{closest:()=>({dataset:{gm:'scan'},textContent:'刷新群成员'})}});assert.equal(scanned,'G');
 });
