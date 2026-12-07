@@ -2,7 +2,7 @@ import {activeChatPreset} from './core/chat.js';
 import {parseSocialPlan,collectSocialHistory,completeSocialPlan} from './core/social.js';
 import {worldInfoFor, loreOptions} from './host-lore.js';
 export function createSocialHost({context, settings, backend}) {
-  let busy = false, controller = null, ticks = 0, lastTurn = '', nextAuto = 0;
+  let busy = false, controller = null;
   async function generate({mode = 'contacts', history = 80, extra = ''} = {}) {
     if (busy) throw Error('人脉整理正在进行，请稍候');
     busy = true; controller = new AbortController(); const signal = controller.signal;
@@ -51,12 +51,5 @@ export function createSocialHost({context, settings, backend}) {
       plan.cardKey=cardKey; plan.saveKey=saveKey; return plan;
     } finally {busy=false;controller=null;}
   }
-  async function tick(id) {
-    if (!backend.socialData().autoRequests || busy || Date.now()<nextAuto) return;
-    const key=`${backend.cardKey()}|${backend.saveKey()}|${id}`; if(key===lastTurn)return; lastTurn=key;
-    if (++ticks % 4) return;
-    nextAuto=Date.now()+60000;
-    try {await generate({mode:'requests',history:30});} catch(error){backend.reportDiagnostic?.('社交 · 好友申请',error,'warn');}
-  }
-  return {generate,tick,cancel:()=>controller?.abort()};
+  return {generate,cancel:()=>controller?.abort()};
 }

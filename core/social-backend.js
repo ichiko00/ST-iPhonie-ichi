@@ -22,7 +22,7 @@ export const socialMethods = {
     const scope = this.socialScope(); if (!scope) throw Error('请先打开一个酒馆聊天'); name = String(name || '').trim().slice(0, 40); if (!name || name === 'me') throw Error('联系人名字无效');
     return this.socialWrite(data => { let e = data.entries.find(e => e.scope === scope && e.name === name); if (!e) { e = {name, scope, state: 'friend', at: 0, attempts: 0}; data.entries.push(e); } Object.assign(e, patch, {name, scope, at: Date.now()}); });
   },
-  socialOptions(patch) { return this.socialWrite(data => { for (const key of ['autoRequests', 'allowAlts', 'autoGroups']) if (typeof patch?.[key] === 'boolean') data[key] = patch[key]; }); },
+  socialOptions(patch) { return this.socialWrite(data => { for (const key of ['allowAlts', 'autoGroups']) if (typeof patch?.[key] === 'boolean') data[key] = patch[key]; }); },
   socialBlock(name) { return this.socialSet(name, {state: 'blocked', allowAlt: true}); },
   socialUnblock(name) { if (!this.socialBlocked(name)) throw Error('这个人不在黑名单'); return this.socialSet(name, {state: 'friend'}); },
   async socialRequest(value) {

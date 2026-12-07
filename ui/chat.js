@@ -273,12 +273,13 @@ export function chatApp(ctx) {
     const cut = threads.filter(t => t.type === 'dm' && t.friend?.by === 'me'), away = new Set(cut.map(t => t.members[0]));
     const contacts = api.chatContacts().filter(c => !away.has(c.name) && !socialAway(c.name)), stars = starred(), groups = threads.filter(t => t.type === 'group' && currentWindow(threads, t)?.id === t.id);
     const blockedAsks = threads.filter(t => t.type === 'dm' && t.blocked?.requests?.length && t.friend?.by !== 'me');
-    const asks = cut.reduce((n, t) => n + (t.friend.requests?.length || t.blocked?.requests?.length ? 1 : 0), 0) + blockedAsks.length;
+    const pendingCount = api.socialSnapshot().entries.filter(e => e.state === 'pending').length;
+    const asks = pendingCount + cut.reduce((n, t) => n + (t.friend.requests?.length || t.blocked?.requests?.length ? 1 : 0), 0) + blockedAsks.length;
     const row = c => `<button class="list-row" data-action="profile" data-name="${esc(c.name)}">${avatar(c.name, c.engine, 42)}<span><strong>${esc(c.name)}</strong><small>${esc(signatureOf(c))}</small></span>${stars.includes(c.name) ? '<span class="star-mark" aria-label="特别关心">★</span>' : icon('next')}</button>`;
     const special = contacts.filter(c => stars.includes(c.name));
     v.draw(frame(heading('联系人', btn('contact-add', icon('add'), 'round-button', 'aria-label="添加联系人"'), 'Contacts')
       + `<div class="group"><button class="list-row" data-action="social-open"><span><strong>好友申请与黑名单</strong><small>待处理 ${api.socialSnapshot().entries.filter(e=>e.state==='pending').length} · 已拉黑 ${api.socialSnapshot().entries.filter(e=>e.state==='blocked').length}</small></span></button><button class="list-row" data-action="social-plan"><span><strong>AI 整理好友和群聊</strong><small>根据正文、世界观和角色设定生成</small></span></button></div>`
-      + (cut.length || blockedAsks.length ? `<div class="group"><button class="list-row" data-action="new-friends"><i class="friend-ico" aria-hidden="true">${icon('person')}</i><span><strong>新的朋友</strong><small>${asks ? `${asks} 个好友申请` : `删掉的好友（${cut.length}）可以在这里加回来`}</small></span>${asks ? `<b class="badge friend-badge">${asks}</b>` : icon('next')}</button></div>` : '')
+      + `<div class="group"><button class="list-row" data-action="new-friends"><i class="friend-ico" aria-hidden="true">${icon('person')}</i><span><strong>新的朋友</strong><small>${asks ? `${asks} 个好友申请` : '查看和刷新好友申请'}</small></span>${asks ? `<b class="badge friend-badge">${asks}</b>` : icon('next')}</button></div>`
       + (special.length ? groupTitle('特别关心') + `<div class="group">${special.map(row).join('')}</div>` : '')
       + groupTitle(`好友 · ${contacts.length}`, help('角色 App 里的角色会自动出现在这里。开了「按角色卡分开」时，只有这张卡的角色、在这张卡的剧情里说过话或被提到的角色，以及在这张卡里加的联系人；别的角色点右上角的「＋」加进来。剧情之外的人（同学、店员、网友……）也在「＋」里手动添加，写上人设就能聊。'))
       + (contacts.length ? `<div class="group">${contacts.map(row).join('')}</div>` : '<p class="hint">还没有好友。</p>')
@@ -326,7 +327,7 @@ export function chatApp(ctx) {
     const threads = await api.listThreads();
     if (v.disposed || ticket !== epoch) return;
     const cut = threads.filter(t => t.type === 'dm' && t.friend?.by === 'me'), blocked = threads.filter(t => t.type === 'dm' && t.blocked?.requests?.length && t.friend?.by !== 'me');
-    if (!cut.length && !blocked.length) { mode = 'list'; tab = 'contacts'; return render(); }
+    const pending = api.socialSnapshot().entries.filter(e => e.state === 'pending');
     const row = t => {
       const name = t.members[0], asks = [...(t.friend?.requests || []), ...(t.blocked?.requests || [])], last = asks.at(-1), state = t.blocked ? '已拉黑' : '已删除';
       const tools = asks.length ? btn('friend-no', '拒绝', 'chip-button', `data-id="${esc(t.id)}" aria-label="拒绝 ${esc(name)} 的好友申请"`) + btn('friend-yes', '通过', 'chip-button', `data-id="${esc(t.id)}" aria-label="通过 ${esc(name)} 的好友申请"`)
@@ -334,9 +335,10 @@ export function chatApp(ctx) {
       // The 验证消息 on a line of its own under the row: next to two buttons it had room for a word or two.
       return `<div class="list-row friend-row">${avatar(name, engine(name), 42)}<span><strong>${esc(shown(name))}</strong><small>${state} · ${asks.length > 1 ? `${asks.length} 条好友申请` : asks.length ? '好友申请' : '还没有发来申请'}</small></span>${tools}${last ? `<p class="friend-ask">「${esc(last.text)}」</p>` : ''}</div>`;
     };
-    v.draw(heading('新的朋友', '', 'New Friends')
+    const requestRow = e => `<div class="list-row friend-row">${avatar(e.name, engine(e.name), 42)}<span><strong>${esc(e.name)}</strong><small>${e.owner ? '小号 · ' + esc(e.owner) : '好友申请'}</small></span>${btn('social-friend-reject','拒绝','chip-button',`data-name="${esc(e.name)}"`)}${btn('social-friend-accept','通过','chip-button',`data-name="${esc(e.name)}"`)}${e.message ? `<p class="friend-ask">${esc(e.message)}</p>` : ''}</div>`;
+    v.draw(heading('新的朋友', api.socialGenerate ? btn('refresh-friend-requests', icon('refresh'), 'round-button', 'aria-label="刷新好友申请" title="刷新好友申请"') : '', 'New Friends')
       + `<p class="hint">删掉的好友和拉黑的人发来的好友申请在这里。「通过」就加回来（也移出黑名单），申请里的话会放进聊天；「拒绝」了 TA 会知道。删掉的好友没发申请也能直接「添加」。</p>`
-      + `<div class="group">${[...cut, ...blocked].map(row).join('')}</div>`);
+      + `<div class="group">${pending.map(requestRow).join('')}${[...cut, ...blocked].map(row).join('') || (pending.length ? '' : '<p class="hint">暂无好友申请。点右上角刷新，可根据近期正文检查。</p>')}</div>`);
   }
   /** 最近在听: the last song this contact shared in your private chat. */
   async function listeningOf(name) {
@@ -1703,6 +1705,25 @@ export function chatApp(ctx) {
       case 'social-plan': social.planner(); break;
       case 'social-block': { if(await ctx.confirm(`拉黑「${profileOf}」？`,'所有私聊窗口和电话都会拒收，聊天记录保留；共同群聊不受影响。')) {await api.socialBlock(profileOf); mode='list'; tab='contacts'; render();} break; }
       case 'new-friends': mode = 'friends'; render(); break;
+      case 'refresh-friend-requests':
+        await v.busy(el, async () => {
+          try {
+            const result = await api.socialGenerate({mode:'requests', history:60});
+            if (v.disposed) return;
+            ctx.notify(result.added ? `收到 ${result.added} 条好友申请` : '没有新的好友申请');
+            if (mode === 'friends') render();
+          } catch (error) { if (!v.disposed) ctx.notify(error.message, {error:true}); }
+        });
+        break;
+      case 'social-friend-accept':
+      case 'social-friend-reject':
+        await v.busy(el, async () => {
+          try {
+            await api.socialDecide(el.dataset.name, action === 'social-friend-accept' ? 'accept' : 'reject');
+            if (!v.disposed && mode === 'friends') render();
+          } catch (error) { if (!v.disposed) ctx.notify(error.message, {error:true}); }
+        });
+        break;
       case 'remark': {
         const name = profileOf, d = ctx.dialog('设置备注', `<div class="group pad">${field('备注', input('remark', remarks()[ownKey(name)] || '', 'text', `maxlength="20" placeholder="${esc(name)}"`), '只改你这边显示的名字（聊天列表、聊天、联系人）；角色那边还是用 TA 的名字，不会知道你给 TA 起了什么备注。空着就是不用备注。')}
           <div class="actions">${btn('remark-save', '保存', 'primary')}</div></div>`);

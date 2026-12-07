@@ -11,7 +11,7 @@ export function normalizeSocial(value = {}) {
       message: line(e.message, 300), reason: line(e.reason, 500), at: Number.isFinite(e.at) ? e.at : 0,
       allowAlt: e.allowAlt !== false, attempts: Math.max(0, Math.min(20, Number(e.attempts) || 0))});
   }
-  return {autoGroups: value?.autoGroups !== false, groupEvents: [...new Set((Array.isArray(value?.groupEvents)?value.groupEvents:[]).filter(x=>typeof x==='string').map(x=>x.slice(0,300)))].slice(-300), entries, autoRequests: value?.autoRequests === true, allowAlts: value?.allowAlts !== false};
+  return {autoGroups: value?.autoGroups !== false, groupEvents: [...new Set((Array.isArray(value?.groupEvents)?value.groupEvents:[]).filter(x=>typeof x==='string').map(x=>x.slice(0,300)))].slice(-300), entries, allowAlts: value?.allowAlts !== false};
 }
 export function parseSocialPlan(raw, {user = '', scope = '', requireRelationship=false} = {}) {
   let s = String(raw ?? '').trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
