@@ -9,7 +9,20 @@ import {pictureInputs, photoPicture} from './core/draw.js';
 export function createMomentsHost({context, settings, backend, notice, memory = null, enabled = () => true}) {
   // 记忆: what each of them talked about with the user in private (written-up layers only).
   const remembered = names => memory ? memory.aboutPeople(names).catch(() => '') : Promise.resolve('');
-  let busy = null, controller = null, since = 0, countedSave = '';
+  let busy = null, controller = null;
+  const counters = new Map();
+  const isReply = message => message && !message.is_user && !message.is_system;
+
+  function openChat() {
+    const save = backend.saveKey();
+    if (!save) return;
+    const chat = context()?.chat || [];
+    let floor = chat.length - 1;
+    while (floor >= 0 && !isReply(chat[floor])) floor--;
+    const counter = counters.get(save);
+    if (counter) counter.floor = Math.max(counter.floor, floor);
+    else counters.set(save, {floor, since: 0});
+  }
 
   const userName = () => context()?.name1 || '我';
   const userPersona = () => String(context()?.powerUserSettings?.persona_description || '').slice(0, 1500);
@@ -125,22 +138,25 @@ export function createMomentsHost({context, settings, backend, notice, memory = 
     }
   }
 
-  /** Counts finished story replies; every `every` of them the characters may post, up to `dailyMax` a day. */
-  async function storyReplied() {
+  /** Count each new assistant floor once, regardless of swipes or repeated events. */
+  async function storyReplied(floor) {
     const save = backend.saveKey();
-    if (countedSave !== save) { countedSave = save; since = 0; }
-    if (!save || !enabled()) return;
+    if (!save || !Number.isInteger(floor) || !isReply(context()?.chat?.[floor])) return;
+    const counter = counters.get(save) || {floor: -1, since: 0};
+    counters.set(save, counter);
+    if (floor <= counter.floor) return;
+    counter.floor = floor;
     const m = settings().moments;
-    if (!m.auto) { since = 0; return; }
-    if (++since < m.every || busy) return;
-    since = 0;
+    if (!enabled() || !m.auto) { counter.since = 0; return; }
+    if (++counter.since < m.every || busy) return;
+    counter.since = 0;
     try {
       const here = backend.here();
-      if (await backend.moments.autoToday(post => inSpace(post, here)) >= m.dailyMax || backend.saveKey() !== save) return;
+      if (await backend.moments.autoToday(post => inSpace(post, here)) >= m.dailyMax || backend.saveKey() !== save || busy) return;
       const posts = await refresh({auto: true});
       if (posts?.length) notice(`${posts.map(p => p.author).join('、')} 发了朋友圈`);
     } catch { /* A failed automatic post is not worth interrupting the story. */ }
   }
 
-  return {refresh, react, reply, drawImage, drawNew, storyReplied, cancel: () => { controller?.abort(); since = 0; }, busy: () => !!busy};
+  return {refresh, react, reply, drawImage, drawNew, openChat, storyReplied, cancel: () => { controller?.abort(); const counter = counters.get(backend.saveKey()); if (counter) counter.since = 0; }, busy: () => !!busy};
 }

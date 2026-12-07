@@ -161,8 +161,8 @@ export function momentsPanel(ctx, {v, frame, me, visible}) {
   }
   function options() {
     const m = api.getState().moments;
-    const d = sheet('动态设置', `<div class="group">${toggle('auto', '角色自己发动态', m.auto, '打开后，每隔几条正文回复，角色们会自己发一次动态（会调用一次酒馆当前的模型，花费和一次聊天回复差不多）。')}
-        ${field('每几条正文回复发一次', input('every', m.every, 'number', 'min="1" max="100" step="1"'))}
+    const d = sheet('动态设置', `<div class="group">${toggle('auto', '角色自己发动态', m.auto, '每累计指定数量的新正文回复楼层，角色会尝试发动态。同一楼层重生成不计数。会调用朋友圈使用的文字模型。')}
+        ${field('每几个新正文回复楼层发一次', input('every', m.every, 'number', 'min="1" max="100" step="1"'))}
         ${field('每天最多自动发几次', input('dailyMax', m.dailyMax, 'number', 'min="1" max="30" step="1"'))}
         ${toggle('images', '动态配图', m.images, '有画面感的动态会用绘图 App 里选的引擎画一张配图。只自动画不花钱的（NovelAI 免费档内、ComfyUI）；会扣 Anlas 或 GPT 要花钱的图，要你点一下确认。引擎没配好时只显示文字。')}
         ${toggle('replyToMe', '角色回复我', m.replyToMe, '你发动态或评论后，角色会点赞、评论和回复（每次调用一次模型）。')}</div>

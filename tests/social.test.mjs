@@ -107,14 +107,46 @@ test('voice-only mode skips automatic Moments requests and blocks manual refresh
   generateText: async () => { requests++; return ''; }
  };
  const host = createMomentsHost({
-  context: () => ({chat: []}), settings: () => ({moments:{auto:true, every:1, dailyMax:10}}),
+  context: () => ({chat: [{mes:'正文'}, {mes:'新正文'}]}), settings: () => ({moments:{auto:true, every:1, dailyMax:10}}),
   backend, enabled: () => enabled
  });
- for (let i = 0; i < 5; i++) await host.storyReplied();
+ for (let i = 0; i < 5; i++) await host.storyReplied(0);
  await assert.rejects(host.refresh(), /仅语音/);
  assert.equal(reads, 0);
  assert.equal(requests, 0);
  enabled = true;
- await host.storyReplied();
+ await host.storyReplied(1);
  assert.equal(reads, 1);
+});
+
+test('automatic Moments only counts new assistant floors per chat', async () => {
+ let save = 'card:a#story', checks = 0;
+ const story = [{mes:'旧正文'}], other = [{mes:'另一则旧正文'}];
+ let chat = story;
+ const host = createMomentsHost({
+  context: () => ({chat}), settings: () => ({moments:{auto:true, every:2, dailyMax:1}}),
+  backend: {
+   saveKey: () => save, here: () => ({}),
+   moments: {autoToday: async () => { checks++; return 1; }}
+  }
+ });
+ host.openChat();
+ story[0].mes = '打开已有聊天后重生成';
+ await host.storyReplied(0);
+ story.push({is_user:true,mes:'用户消息'},{mes:'第一条新正文'});
+ await host.storyReplied(1);
+ await host.storyReplied(2);
+ story[2].mes = '重生成的新正文';
+ await host.storyReplied(2);
+ save = 'card:a#other'; chat = other; host.openChat();
+ other.push({mes:'另一个聊天的新正文'});
+ await host.storyReplied(1);
+ save = 'card:a#story'; chat = story; host.openChat();
+ await host.storyReplied(2);
+ assert.equal(checks, 0);
+ story.push({is_system:true,mes:'系统消息'},{mes:'第二条新正文'});
+ await host.storyReplied(3);
+ await host.storyReplied(4);
+ await host.storyReplied(4);
+ assert.equal(checks, 1);
 });
