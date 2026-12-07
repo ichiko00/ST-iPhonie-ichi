@@ -51,3 +51,67 @@ test('streaming retry passes AbortSignal to fetch',async()=>{
  const fake={textFetch:async(url,options)=>{received=options.signal;return {ok:true,body:new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n\n'));c.close();}})}}};
  const result=await TTSBackend.prototype.streamTavern.call(fake,{getRequestHeaders:()=>({})},{},controller.signal);assert.equal(received,controller.signal);assert.equal(result,'ok');
 });
+
+import {customRequest} from '../core/llm.js';
+import {RequestLog} from '../core/request-log.js';
+const arkPlan = 'https://ark.cn-beijing.volces.com/api/plan/v3';
+const arkText = {url:arkPlan, model:'ark-code-latest', stream:false};
+
+test('TT relays Ark Agent Plan with the MyPhone key and does not use the main model', async () => {
+ const prior = globalThis.__TAURITAVERN__;
+ globalThis.__TAURITAVERN__ = {};
+ try {
+  const fake = {
+   settings:{text:{source:'custom',presets:[{id:'default',...arkText}]}},
+   textKeys:new Map([['default','myphone-test-secret']]),
+   textFetch:async (url, init) => {
+    assert.equal(url,'/api/backends/chat-completions/generate');
+    assert.equal(init.headers['X-CSRF-Token'],'tt-token');
+    assert.equal(init.headers.Authorization,undefined);
+    const body = JSON.parse(init.body);
+    assert.equal(body.reverse_proxy,arkPlan);
+    assert.equal(body.proxy_password,'myphone-test-secret');
+    assert.equal(body.model,'ark-code-latest');
+    assert.equal(body.messages[0].content,'hello');
+    assert.equal(new RequestLog().clean(body).proxy_password,'[已隐藏]');
+    return Response.json({choices:[{message:{content:'ok'}}]});
+   },
+  };
+  const ctx = {getRequestHeaders:() => ({'X-CSRF-Token':'tt-token'}), generateRaw:() => assert.fail('used the main API')};
+  assert.equal(await TTSBackend.prototype.generateTextRaw.call(fake,ctx,{prompt:'hello'}),'ok');
+ } finally {
+  if (prior === undefined) delete globalThis.__TAURITAVERN__;
+  else globalThis.__TAURITAVERN__ = prior;
+ }
+});
+
+test('Ark relay preserves the thinking setting and surfaces upstream errors without retry', async () => {
+ let calls=0;
+ const key='myphone-test-secret';
+ await assert.rejects(customRequest({
+  text:{...arkText,thinking:'off'}, key, prompt:'hello', tavernHeaders:() => ({}),
+  fetch:async (_,init) => {
+   calls++;
+   const body=JSON.parse(init.body);
+   assert.equal(body.custom_url,arkPlan);
+   assert.deepEqual(JSON.parse(body.custom_include_body),{thinking:{type:'disabled'}});
+   assert.equal(JSON.parse(body.custom_include_headers).Authorization,'Bearer '+key);
+   return Response.json({error:{status:403,message:'Model not allowed for '+key}});
+  },
+ }), error => error.message.includes('Model not allowed') && !error.message.includes(key));
+ assert.equal(calls,1);
+});
+
+test('ordinary Ark usage remains on its explicitly configured direct endpoint', async () => {
+ const url='https://ark.cn-beijing.volces.com/api/v3';
+ const result=await customRequest({
+  text:{...arkText,url,model:'ordinary-model'},key:'test-key',prompt:'hello',
+  tavernHeaders:() => assert.fail('ordinary endpoint should stay direct'),
+  fetch:async (target,init) => {
+   assert.equal(target,url+'/chat/completions');
+   assert.equal(init.headers.Authorization,'Bearer test-key');
+   return Response.json({choices:[{message:{content:'ok'}}]});
+  },
+ });
+ assert.equal(result,'ok');
+});

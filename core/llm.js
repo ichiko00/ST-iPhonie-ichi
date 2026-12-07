@@ -152,7 +152,7 @@ export async function streamText(response, info = {}) {
 export function failure(status, body, key = '') {
   if (status === 403 && /CORS proxy is disabled/i.test(typeof body === 'string' ? body : JSON.stringify(body))) return Error('酒馆的跨域代理未开启：在 config.yaml 里把 enableCorsProxy 改成 true，然后重启酒馆');
   let detail = '';
-  try { const json = typeof body === 'string' ? JSON.parse(body) : body; detail = json?.error?.message || json?.message || json?.detail || ''; } catch { detail = String(body || '').slice(0, 200); }
+  try { const json = typeof body === 'string' ? JSON.parse(body) : body; detail = json?.error?.message || (typeof json?.error === 'string' ? json.error : '') || json?.message || json?.detail || ''; } catch { detail = String(body || '').slice(0, 200); }
   detail = String(detail).slice(0, 300);
   if (key) detail = detail.split(key).join('••••');
   const reason = {401: '密钥无效或已过期', 403: '这个密钥没有权限', 404: '地址或模型名不对', 408: '接口超时了', 413: '请求内容太长', 429: '请求太频繁或额度用完了', 500: '接口服务出错了', 502: '接口服务暂时不可用', 503: '接口服务暂时不可用'}[status] || `接口返回错误 ${status}`;
@@ -183,10 +183,22 @@ const thoughtOnly = finish => Error(finish === 'length'
 // 火山方舟 (checked 2026-10-06): no list of models (the browser's check for /models gets 404, so it cannot even ask),
 // and its error answers (a wrong key or model) carry no CORS header, so the browser cannot read them either: both look
 // like "cannot connect". Chatting itself is allowed from web pages.
+const ARK_PLAN = /^https:\/\/ark\.[a-z\d-]+\.volces\.com\/api\/(?:plan|coding)\/v3$/i;
 const ARK = /volces\.com|volcengine/i;
 const ARK_MODEL = '火山方舟没有模型列表：在「模型」里直接填推理接入点 ID（ep- 开头）或模型名（比如 doubao-seed-1-6-250615），在火山方舟控制台的「在线推理」或「开通管理」里能看到';
-export async function customRequest({text, key, prompt, responseLength, fetch: send = globalThis.fetch, signal, details = false, onProgress}) {
+export async function customRequest({text, key, prompt, responseLength, fetch: send = globalThis.fetch, signal, details = false, onProgress, tavernHeaders}) {
   const base = apiBase(text.url), body = chatBody(text, prompt, responseLength);
+  const relay = !!tavernHeaders && ARK_PLAN.test(base);
+  const endpoint = relay ? '/api/backends/chat-completions/generate' : base + '/chat/completions';
+  const headers = relay ? {...tavernHeaders(), 'Content-Type': 'application/json'} : {'Content-Type': 'application/json', ...(key ? {Authorization: 'Bearer ' + key} : {})};
+  const payload = relay ? {
+    model: body.model, messages: body.messages, temperature: body.temperature, max_tokens: body.max_tokens,
+    ...(text.thinking === 'off' ? {
+      chat_completion_source: 'custom', custom_url: base,
+      custom_include_headers: JSON.stringify(key ? {Authorization: 'Bearer ' + key} : {}),
+      custom_include_body: JSON.stringify({thinking: {type: 'disabled'}}),
+    } : {chat_completion_source: 'openai', reverse_proxy: base, proxy_password: key}),
+  } : body;
   const meta = {requestedModel: text.model};
   const finish = answer => details ? {text: answer, meta} : answer;
   const post = async stream => {
@@ -200,11 +212,12 @@ export async function customRequest({text, key, prompt, responseLength, fetch: s
     const late = () => signal?.aborted ? Object.assign(Error('已停止'), {name: 'AbortError'}) : tooSlow(stream, !!whole?.aborted);
     let response;
     try {
-      response = await send(base + '/chat/completions', {method: 'POST', headers: {'Content-Type': 'application/json', ...(key ? {Authorization: 'Bearer ' + key} : {})}, body: JSON.stringify({...body, stream}),
+      response = await send(endpoint, {method: 'POST', headers, body: JSON.stringify({...payload, stream}),
         signal: signals.length > 1 && AbortSignal.any ? AbortSignal.any(signals) : idle.signal});
     } catch (error) {
       clearTimeout(timer);
       if (error?.name === 'AbortError' || error?.name === 'TimeoutError') throw late();
+      if (relay) throw Error('文字模型：无法连接 TT 后端转发，请检查 TT 服务是否正常');
       if (ARK.test(base)) throw Error('文字模型：火山方舟没有回答。它在密钥不对、模型名不对、没开通这个模型时返回的错误浏览器读不到，看起来就像连不上：请检查密钥，以及「模型」填的是不是推理接入点 ID（ep- 开头）或开通了的模型名');
       throw Error('文字模型：连不上这个接口。可能是地址写错了，或者这个接口不允许网页直接访问（CORS）');
     }
@@ -220,6 +233,10 @@ export async function customRequest({text, key, prompt, responseLength, fetch: s
   const fromJson = raw => {
     let json;
     try { json = JSON.parse(raw); } catch { throw Error('文字模型：接口返回的不是 JSON，地址可能填错了'); }
+    if (json?.error) {
+      const status = Number(json.status ?? json.error.status);
+      throw failure(status >= 400 && status <= 599 ? status : 502, json, key);
+    }
     if (details) responseMetadata(json, meta);
     let reply = '';
     try { reply = replyText(json); } catch { /* no text */ }
