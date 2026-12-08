@@ -52,7 +52,7 @@ test('streaming retry passes AbortSignal to fetch',async()=>{
  const result=await TTSBackend.prototype.streamTavern.call(fake,{getRequestHeaders:()=>({})},{},controller.signal);assert.equal(received,controller.signal);assert.equal(result,'ok');
 });
 
-import {customRequest} from '../core/llm.js';
+import {activeText, customRequest, normalizeText} from '../core/llm.js';
 import {RequestLog} from '../core/request-log.js';
 const arkPlan = 'https://ark.cn-beijing.volces.com/api/plan/v3';
 const arkText = {url:arkPlan, model:'ark-code-latest', stream:false};
@@ -114,4 +114,45 @@ test('ordinary Ark usage remains on its explicitly configured direct endpoint', 
   },
  });
  assert.equal(result,'ok');
+});
+
+test('WeChat requests use their selected connection without changing other MyPhone defaults', async () => {
+ const settings={source:'tavern',active:'main',chatPreset:'wechat',presets:[
+  {id:'main',name:'Default',url:'https://main.example/v1',model:'main-model'},
+  {id:'wechat',name:'WeChat',url:'https://chat.example/v1',model:'chat-model',stream:false}
+ ]};
+ const routed=[];
+ const fake={settings:{text:settings}, textKeys:new Map([['wechat','chat-key']]),
+  requestLog:{run:(_kind,data,run)=>{routed.push(data.source);return run();}},
+  ledger:{text(){}}, generateTextRaw:TTSBackend.prototype.generateTextRaw,
+  textFetch:async (url,init) => {
+   assert.equal(url,'https://chat.example/v1/chat/completions');
+   assert.equal(init.headers.Authorization,'Bearer chat-key');
+   assert.equal(JSON.parse(init.body).model,'chat-model');
+   return Response.json({choices:[{message:{content:'chat'}}]});
+  }
+ };
+ const ctx={generateRaw:async ()=>'default'};
+ assert.equal(await TTSBackend.prototype.generateText.call(fake,ctx,{use:'chat',prompt:'hi'}),'chat');
+ assert.equal(await TTSBackend.prototype.generateText.call(fake,ctx,{use:'moments',prompt:'hi'}),'default');
+ assert.deepEqual(routed,['custom','tavern']);
+ assert.equal(normalizeText({...settings,presets:settings.presets.slice(0,1)}).chatPreset,'');
+ assert.equal(activeText(normalizeText({...settings,chatPreset:''}),'chat').source,'tavern');
+});
+
+test('saving a new text preset preserves the active preset and isolates its key', () => {
+ const original={id:'main',name:'Main',url:'https://main.example/v1',model:'main-model'};
+ const fake={settings:{text:normalizeText({source:'custom',active:'main',presets:[original]})},
+  textWith:TTSBackend.prototype.textWith, saveText:TTSBackend.prototype.saveText,
+  getState(){return structuredClone(this.settings);},save(next){this.settings=next;return next;},
+  textKeys:new Map([['main','old-key']]),setTextKey(id,key){this.textKeys.set(id,key);}
+ };
+ const save=TTSBackend.prototype.saveTextPreset.bind(fake);
+ const copy=save({...original,name:'Copy',model:'chat-model'},'new-key');
+ assert.equal(fake.settings.text.active,'main');
+ assert.equal(fake.settings.text.presets[0].model,'main-model');
+ assert.equal(fake.textKeys.get('main'),'old-key');
+ assert.equal(fake.textKeys.get(copy.id),'new-key');
+ assert.equal(fake.textKeys.get(save({...original,name:'Same provider'}).id),'old-key');
+ assert.equal(fake.textKeys.has(save({...original,name:'New provider',url:'https://elsewhere.example/v1'}).id),false);
 });

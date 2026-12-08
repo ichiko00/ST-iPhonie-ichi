@@ -1122,7 +1122,7 @@ export class TTSBackend {
     /** The text settings with a change applied: presets, active and source as given; url, model, temperature, maxTokens and name edit the preset in use. */
     textWith(patch) {
         const p = patch && typeof patch === 'object' ? patch : {};
-        const text = normalizeText({ ...this.settings.text, ...Object.fromEntries(['source', 'active', 'presets'].filter(key => key in p).map(key => [key, clone(p[key])])) });
+        const text = normalizeText({ ...this.settings.text, ...Object.fromEntries(['source', 'active', 'presets', 'chatPreset'].filter(key => key in p).map(key => [key, clone(p[key])])) });
         const active = text.presets.find(x => x.id === text.active);
         for (const key of ['name', 'url', 'model', 'temperature', 'maxTokens', 'thinking']) if (key in p) active[key] = p[key];
         return normalizeText(text);
@@ -1136,18 +1136,30 @@ export class TTSBackend {
         if (kept.size !== this.textKeys.size) this.storeTextKeys(kept);
         return saved;
     }
+    saveTextPreset(draft, typedKey = '') {
+        const {presets} = this.settings.text;
+        if (presets.length >= 30) throw Error('最多保存 30 套文字模型预设');
+        const name = String(draft?.name || '').trim();
+        if (!name || !String(draft?.url || '').trim() || !String(draft?.model || '').trim()) throw Error('请填写预设名、接口地址和模型');
+        const id = crypto.randomUUID();
+        const saved = this.saveText({presets: [...presets, {...draft, name, id}]});
+        const original = presets.find(p => p.id === draft.id);
+        const key = String(typedKey || '').trim() || (original?.url === draft.url ? this.textKeys.get(draft.id) : '');
+        if (key) this.setTextKey(id, key);
+        return saved.presets.find(p => p.id === id);
+    }
     /**
      * Writes phone text (chat, 朋友圈, calls, picture plans) with the chosen model. context: the tavern context, used
      * when the source is the tavern's model. request: {prompt, responseLength?, ...} as for generateRaw.
      */
     /** signal: the request is let go (停止回复). Kept out of the request log, which keeps copies of the request. */
     async generateText(context, { use = 'other', signal, ...request }) {
-        const answer = await this.requestLog.run('文字模型', {source: this.settings.text.source, model: activeText(this.settings.text).model, ...request}, () => this.generateTextRaw(context, request, signal));
+        const text = activeText(this.settings.text, use);
+        const answer = await this.requestLog.run('文字模型', {source: text.source, model: text.model, ...request}, () => this.generateTextRaw(context, request, signal, text));
         this.ledger.text(use, request.prompt, answer);
         return answer;
     }
-    async generateTextRaw(context, request, signal) {
-        const text = activeText(this.settings.text);
+    async generateTextRaw(context, request, signal, text = activeText(this.settings.text)) {
         if (text.source === 'custom') return customRequest({ text, key: this.textKeys.get(text.id) || '', prompt: request.prompt, responseLength: request.responseLength, fetch: this.textFetch, signal, tavernHeaders: tauriTavern() && context?.getRequestHeaders ? () => context.getRequestHeaders() : undefined });
         if (!context?.generateRaw) throw Error('当前酒馆版本不支持后台生成');
         // The chat-completion request the tavern builds is kept, so an empty answer can be asked again as a stream:
@@ -1288,7 +1300,7 @@ export class TTSBackend {
         this.emit('memory', { threadId, reset: true, persisted: true });
     }
     /** Model ids of the custom API (also a free connection check). `draft`: options not saved yet. */
-    textModels(draft) { const text = activeText(this.textWith(draft)); return listModels({ text, key: this.textKeys.get(text.id) || '' }); }
+    textModels(draft, key) { const text = activeText(this.textWith(draft)); return listModels({ text, key: key || this.textKeys.get(text.id) || '' }); }
 
     // ---------- Drawing ----------
     assertImageIdle() { this.assertOpen(); if (this.drawQueue.pending) throw Error('还有图片正在生成或排队，请等完成或取消队列后再换生图引擎或账号连接'); }
@@ -3633,7 +3645,7 @@ export class TTSBackend {
             addToPlaylist: (id, ids) => this.addToPlaylist(String(id), [...(ids || [])]), removeFromPlaylist: (id, ids) => this.removeFromPlaylist(String(id), [...(ids || [])]),
             saveSounds: patch => this.saveSounds(clone(patch)), listSounds: () => this.listSounds(), soundBlob: id => this.soundBlob(id), addSounds: list => this.addSounds(list), updateSound: (id, patch) => this.updateSound(id, clone(patch || {})), deleteSounds: ids => this.deleteSounds([...(ids || [])]),
             packInfo: () => this.packInfo(), soundMissing: () => this.soundMissing(), dismissMissing: (type, name) => this.dismissMissing(type, name), generateSound: input => this.generateSound(clone(input || {})), exportSounds: (ids, name) => this.exportSounds(ids ? [...ids] : null, name), importSounds: (file, options) => this.importSounds(file, clone(options || {})),
-            saveText: patch => this.saveText(clone(patch)), setTextKey: (id, key) => this.setTextKey(id, key), clearTextKey: id => this.clearTextKey(id), textKeyHint: id => this.textKeyHint(id), textModels: draft => this.textModels(clone(draft || {})),
+            saveText: patch => this.saveText(clone(patch)), saveTextPreset: (draft, key) => this.saveTextPreset(clone(draft), key), setTextKey: (id, key) => this.setTextKey(id, key), clearTextKey: id => this.clearTextKey(id), textKeyHint: id => this.textKeyHint(id), textModels: (draft, key) => this.textModels(clone(draft || {}), key),
             syncStatus: () => this.syncStatus(), saveSync: patch => this.saveSync(clone(patch)), syncNow: () => this.syncNow().then(() => this.syncStatus()), clearSyncFiles: () => this.clearSyncFiles(),
             listMoments: async () => { return (await this.moments.list()).filter(p => inSpace(p, this.here())); }, getMoment: async id => this.scopedRecord(await this.moments.get(id)),
             postMoment: ({ text, photoId } = {}) => this.momentsMutate(async () => (await this.moments.add([{ author: 'me', source: 'me', text, photoId, ...this.spaceTag() }]))[0]),

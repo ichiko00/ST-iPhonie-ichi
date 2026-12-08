@@ -254,7 +254,7 @@ export function chatApp(ctx) {
     const bring = pendingBring();
     listEmpty = !rows.length && !people.length;
     const known = hits?.q === q;
-    v.draw(frame(`<header class="qq-top"><button type="button" class="qq-me" data-action="me" aria-label="我的资料和个性装扮">${myAvatar(42)}<span class="qq-me-text"><strong>${esc(me)}</strong><small>${statusLine()}</small></span></button>${btn('plus-menu', icon('add'), 'round-button', 'aria-label="发起聊天、添加联系人"')}</header>
+    v.draw(frame(`<header class="qq-top"><button type="button" class="qq-me" data-action="me" aria-label="我的资料和个性装扮">${myAvatar(42)}<span class="qq-me-text"><strong>${esc(me)}</strong><small>${statusLine()}</small></span></button>${btn('chat-text-model', icon('settings'), 'round-button', 'aria-label="微信文字模型" title="微信文字模型"')}${btn('plus-menu', icon('add'), 'round-button', 'aria-label="发起聊天、添加联系人"')}</header>
       <label class="qq-search">${icon('search')}<input data-field="chat-search" type="search" value="${esc(search)}" placeholder="搜索聊天和联系人" aria-label="搜索" autocomplete="off"></label>`
       + (bring ? `<div class="banner bring-banner">${icon('book')}<span>和${esc(bring.name)}的 ${bring.count} 条消息会带进下一次正文</span>${btn('cancel-bring', '取消', 'chip-button')}</div>` : '')
       + (live ? '' : '<div class="banner">' + icon('alert') + '<span>在酒馆里打开小手机时，联系人才会回复。</span></div>')
@@ -1383,6 +1383,23 @@ export function chatApp(ctx) {
     });
   }
   /** 来电 options: characters calling by themselves (off by default), and how long a call rings. */
+  function chatTextModelSheet() {
+    const {chatPreset, presets} = api.getState().text;
+    const pick = (id, name, model) => `<button type="button" class="list-row" data-chat-model="${esc(id)}" aria-pressed="${id === chatPreset}"><span><strong>${esc(name)}</strong><small>${esc(model)}</small></span>${id === chatPreset ? icon('check') : icon('next')}</button>`;
+    const ready = presets.filter(p => p.url && p.model);
+    const d = ctx.dialog('微信文字模型', `<p class="help-copy">用于微信私聊、群聊和联系人相关生成。可在「引擎 → 文字模型」里存入更多渠道。</p><div class="group">${pick('', '跟随文字模型设置', '使用 MyPhone 当前默认渠道')}${ready.map(p => pick(p.id, p.name, p.model)).join('')}</div>`);
+    d.body.addEventListener('click', event => {
+      const selected = event.target.closest('[data-chat-model]');
+      if (!selected) return;
+      const id = selected.dataset.chatModel;
+      try {
+        const saved = api.saveText({chatPreset: id});
+        if (saved.chatPreset !== id) throw Error('这套渠道已删除或设置不完整');
+        d.close();
+        ctx.notify(id ? '微信文字模型已切换' : '微信已跟随默认文字模型');
+      } catch (error) { ctx.notify(error.message, {error: true}); }
+    });
+  }
   function callsSheet() {
     const o = () => api.getState().calls;
     const draw = () => `<div class="setting-row"><span>同步正文里的电话${help('识别正文来电、已接通及挂断，导入已有台词，不自动替你接听；识别及结束后的摘要使用文字模型。')}</span><input class="switch" type="checkbox" data-field="call-story" aria-label="同步正文里的电话" ${o().story!==false?'checked':''}></div><div class="setting-row"><span>角色自己打来${help('角色可以给你打语音电话：接通后用 TA 的音色说话，你打字回。打开这里后，每隔几条正文回复，角色可能会自己打来；不打开时，聊天里角色偶尔也会直接打过来（聊天预设的「打电话」规则）。每句话都要调用一次模型并生成语音。')}</span><input class="switch" type="checkbox" data-field="call-auto" aria-label="角色自己打来" ${o().auto ? 'checked' : ''}></div>
@@ -1665,6 +1682,7 @@ export function chatApp(ctx) {
         break;
       }
       case 'new-chat': newChat(); break;
+      case 'chat-text-model': chatTextModelSheet(); break;
       case 'plus-menu': plusMenu(); break;
       case 'me': mode = 'me'; render(); break;
       case 'me-set': api.saveChatOptions({profile: {[el.dataset.key]: el.dataset.value}}); render(); break;

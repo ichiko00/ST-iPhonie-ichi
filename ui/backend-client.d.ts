@@ -350,7 +350,7 @@ export interface SyncSettings { enabled: boolean; }
 export interface SyncStatus { enabled: boolean; available: boolean; parts: Record<string, string>; busy: boolean; pending: boolean; error: string; lastAt: number; memoryAt: number;
     remote: { savedAt: number; deviceName: string; device: string } | null; lastResult?: { pulled: string[]; pushed: string[]; merged: string[] }; }
 export interface TextPreset { id: string; name: string; url: string; model: string; temperature: number; maxTokens: number; /** 关掉思考 sends enable_thinking: false and thinking: disabled */ thinking?: 'auto' | 'off'; }
-export interface TextSettings { source: 'tavern' | 'custom'; active: string; presets: TextPreset[]; }
+export interface TextSettings { source: 'tavern' | 'custom'; active: string; chatPreset: string; presets: TextPreset[]; }
 /** 向量模型: an OpenAI-compatible Embeddings API; off = 记忆 searches locally. */
 export interface EmbedSettings { enabled: boolean; url: string; model: string; }
 /** 记忆: batch = messages per 聊天摘要, stage = 摘要 per 阶段总结, epic = nodes per higher merge, recall = old pieces brought back, story = also into the story. */
@@ -1012,6 +1012,7 @@ export interface BackendFacade {
     exportSounds(ids?: string[] | null, name?: string): Promise<Blob>;
     importSounds(file: Blob | string, options?: { source?: 'pack' | 'mine' | 'eleven' }): Promise<{ added: number; skipped: number; name: string }>;
     saveText(patch: TextPatch): TextSettings;
+    saveTextPreset(draft: TextPreset, key?: string): TextPreset;
     saveEmbed(patch: Partial<EmbedSettings>): EmbedSettings;
     embedReady(): boolean;
     embedModels(draft?: Partial<EmbedSettings>): Promise<string[]>;
@@ -1029,7 +1030,7 @@ export interface BackendFacade {
     /** Deletes the phone's copy in the tavern; resolves to how many files went (0: there was none). */
     clearSyncFiles(): Promise<number>;
     /** Model ids the custom text API lists (a free connection check); `draft` are options not saved yet. */
-    textModels(draft?: TextPatch): Promise<string[]>;
+    textModels(draft?: TextPatch, key?: string): Promise<string[]>;
     /** Checks NovelAI or the relay: the drawing route (an empty request, nothing drawn, no Anlas) and the subscription. */
     /** Checks the Fish relay (or Fish itself): the speech path and the voice list; status 0 = no answer (address, CORS, HTTPS). */
     fishCatalog(): Promise<boolean>;

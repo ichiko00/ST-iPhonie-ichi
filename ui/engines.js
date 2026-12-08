@@ -60,6 +60,7 @@ export function enginesApp(ctx) {
     return `<div class="key-list">${list.map((k, i) => `<div class="key-row${k.current ? ' current' : ''}"><span class="key-no" aria-label="第 ${i + 1} 个">${i + 1}</span><span class="mono">•••• ${esc(k.tail)}</span>${k.current ? plate('正在用') : ''}${k.refused ? '<small class="error-copy">这次被拒</small>' : ''}${!k.current && list.length > 1 ? `<button class="text-button" data-action="use-key" data-index="${i}" aria-label="改用第 ${i + 1} 个密钥">用这个</button>` : ''}<button class="text-button" data-action="remove-key" data-index="${i}" aria-label="删除第 ${i + 1} 个密钥">删除</button></div>`).join('')}</div>`;
   };
   /** The text model preset being edited (the draft's active one). */
+  const draftTextKeys = new Map();
   const textPreset = () => textDraft.presets.find(p => p.id === textDraft.active) || textDraft.presets[0];
   const song = id => SONG_KEYS.includes(id);
   const nameOf = id => song(id) ? SING_NAMES[id] : id === 'nai' ? 'NovelAI' : id === 'gpt' ? 'GPT 生图' : id === 'comfy' ? 'ComfyUI' : id === 'llm' ? '文字模型' : id === 'embed' ? '向量模型' : engines[id];
@@ -560,7 +561,7 @@ export function enginesApp(ctx) {
   }
   /** 文字模型: the tavern's model, or an OpenAI-compatible API of the user's own. */
   function renderText() {
-    const all = textDraft, t = textPreset(), hint = api.textKeyHint?.(t.id) || '', saved = !!hint, custom = all.source === 'custom';
+    const all = textDraft, t = textPreset(), hint = draftTextKeys.has(t.id) ? '待保存' : api.textKeyHint?.(t.id) || '', saved = !!hint, custom = all.source === 'custom';
     v.root.dataset.engine = 'llm';
     v.draw(heading('文字模型', custom && (saved || all.presets.length > 1) ? moreButton() : '', 'Text Card')
       + card('llm', 'div')
@@ -571,7 +572,7 @@ export function enginesApp(ctx) {
         + `<div class="group pad"><div class="text-presets">${all.presets.map(p => `<button type="button" class="combo-chip" data-action="text-preset" data-id="${esc(p.id)}" aria-pressed="${p.id === all.active}">${esc(p.name)}</button>`).join('')}${btn('text-new', icon('add'), 'chip-button', 'aria-label="新建一套接口"')}</div>
           ${field('名字', input('text-name', t.name, 'text', 'maxlength="40" autocomplete="off"'))}
           ${field('接口地址', input('text-url', t.url, 'url', 'autocomplete="off" placeholder="https://api.openai.com/v1"'), '填到 /v1 为止，后面的 /chat/completions 不用写。OpenAI 格式的服务都可以：OpenAI、DeepSeek、OpenRouter、硅基流动、各种中转站。接口要允许网页直接访问（CORS），不然浏览器会拦下请求。')}
-          ${keyBox('API Key', saved && hint, '这个接口的密钥（本地模型可以不填）', '填完点一下别处就保存了。密钥只保存在当前浏览器和酒馆地址，不会写进设置或备份。')}
+          ${keyBox('API Key', saved && hint, '这个接口的密钥（本地模型可以不填）', '密钥随「保存」或「存为预设」生效。')}
           ${field('模型', /volces\.com|volcengine/i.test(t.url || '') ? input('text-model', t.model, 'text', 'autocomplete="off" placeholder="推理接入点 ID（ep- 开头）或模型名"') : `<div class="music-selfhost">${input('text-model', t.model, 'text', 'autocomplete="off" placeholder="例如 gpt-4o-mini、deepseek-chat"')}${btn('text-models', icon('refresh') + '读取', 'secondary small')}</div>`, /volces\.com|volcengine/i.test(t.url || '') ? '火山方舟没有模型列表：直接填推理接入点 ID（ep- 开头）或开通了的模型名，在火山方舟控制台的「在线推理」或「开通管理」里能看到。' : '「读取」列出这个接口有哪些模型，点一个就选上。')}
           <div class="combo-menu model-list" data-model-list ${models.length ? '' : 'hidden'}>${models.map(m => `<button type="button" class="combo-chip" data-action="text-pick" data-model="${esc(m)}" aria-pressed="${m === t.model}">${esc(m)}</button>`).join('')}</div>
           <p class="hint" data-text-status></p>
@@ -580,7 +581,7 @@ export function enginesApp(ctx) {
           ${field('思考', select('text-thinking', t.thinking || 'auto', [['auto', '按模型默认'], ['off', '关掉思考']]), '会先思考的模型（GLM、Qwen3、豆包、DeepSeek 思考版……）写手机里的字时可以关掉思考：快很多，也省钱，长度不会被思考用光。插件会发 enable_thinking: false 和 thinking: disabled，大多数接口认其中一个；接口报错不认识这些参数时改回「按模型默认」。')}
           ${field('最长回复（tokens）', input('text-maxTokens', t.maxTokens, 'number', 'min="64" max="128000" step="1"'), '一次回复最多写多少（最多 128000），所有用到文字模型的地方都至少给这么多。配音、配图规划这些要重写整段正文的，正文很长时会自动给到更多，不会比这里少。会先思考的模型，思考也算在里面。')}
         </div>` : '')
-      + `<div class="savebar"><span class="save-state" data-save-state>${dirty ? '未保存' : '已保存'}</span>${btn('save-text', '保存', 'primary')}</div>`);
+      + `<div class="savebar"><span class="save-state" data-save-state>${dirty ? '未保存' : '已保存'}</span>${custom ? btn('save-text-preset', '存为预设', 'secondary') : ''}${btn('save-text', '保存', 'primary')}</div>`);
   }
 
   /** A card for singing: its key, and which model where there is a choice. Songs are made in 音乐 App's 写歌. */
@@ -606,7 +607,7 @@ export function enginesApp(ctx) {
     resetGptModels();
     engine = id;
     if (!order.length || order.at(-1) !== id) order = [...order.filter(x => x !== id), id];
-    if (id === 'llm') { textDraft = structuredClone(api.getState().text); dirty = false; render(); v.root.scrollTop = 0; return; }
+    if (id === 'llm') { draftTextKeys.clear(); textDraft = structuredClone(api.getState().text); dirty = false; render(); v.root.scrollTop = 0; return; }
     if (id === 'embed') { embedDraft = structuredClone(api.getState().embed); embedModels = []; dirty = false; render(); v.root.scrollTop = 0; return; }
     if (song(id)) { render(); v.root.scrollTop = 0; return; }
     if (id === 'nai') { render(); v.root.scrollTop = 0; loadSubscription(false); return; }
@@ -641,6 +642,12 @@ export function enginesApp(ctx) {
   if (api.keyStatus('nai')) loadSubscription(false);
 
   v.on('input', '[data-field]', el => {
+    if (engine === 'llm' && el.dataset.field === 'key') {
+      if (el.value.trim()) draftTextKeys.set(textDraft.active, el.value.trim());
+      else draftTextKeys.delete(textDraft.active);
+      changed();
+      return;
+    }
     if (engine !== 'gpt' || !['key', 'gpt-url'].includes(el.dataset.field)) return;
     resetGptModels(); updateGptModels();
   });
@@ -652,7 +659,7 @@ export function enginesApp(ctx) {
   }, 0));
   v.on('pointerdown', '[data-action=reveal-key]', (el, event) => event.preventDefault());
   v.on('change', '[data-field]', el => {
-    if (el.dataset.field === 'key') { saveTypedKey(el); return; }
+    if (el.dataset.field === 'key') { if (engine !== 'llm') saveTypedKey(el); return; }
     if (song(engine)) {
       const key = el.dataset.field.replace(/^song-/, '');
       if (!['lyriaModel', 'lyriaUrl', 'replicateModel'].includes(key)) return;
@@ -691,7 +698,6 @@ export function enginesApp(ctx) {
     try {
       if (engine === 'nai' || engine === 'gpt') { saveImageField({key: typed}, '密钥已保存'); return; }
       if (engine === 'embed' || song(engine)) api.setKey(engine, typed);
-      else if (engine === 'llm') api.setTextKey(textDraft.active, typed);
       else { const added = api.addKeys(engine, typed); balances.delete(engine); ctx.notify(added > 1 ? `已添加 ${added} 个密钥` : '密钥已保存'); later(render); loadBalance(engine, true); if (engine === 'custom') later(findVoices); return; }
     } catch (error) { ctx.notify(error.message, {error: true}); return; }
     later(render); ctx.notify('密钥已保存');
@@ -795,7 +801,37 @@ export function enginesApp(ctx) {
         textDraft.presets = textDraft.presets.filter(p => p.id !== gone.id); textDraft.active = textDraft.presets[0].id; models = []; changed(); dirty = true; render();
         break;
       }
-      case 'save-text': { const typed = v.root.querySelector('[data-field=key]')?.value.trim(); if (typed) api.setTextKey(textDraft.active, typed); } api.saveText(textDraft); textDraft = structuredClone(api.getState().text); dirty = false; render(); ctx.notify('文字模型已保存'); break;
+      case 'save-text-preset': {
+        const current = {...textPreset()}, key = draftTextKeys.get(current.id);
+        const d = ctx.dialog('存为文字模型预设', `${field('预设名称', input('preset-name', current.name + ' 副本', 'text', 'maxlength="40"'))}<p class="hint">保存后可以在微信右上角选择这个渠道。</p><div class="actions">${btn('confirm-text-preset', '存为预设', 'primary')}</div>`);
+        d.body.addEventListener('click', event => {
+          if (!event.target.closest('[data-action=confirm-text-preset]')) return;
+          try {
+            const name = d.body.querySelector('[data-field=preset-name]').value;
+            const saved = api.saveTextPreset({...current, name}, key);
+            const live = api.getState().text;
+            textDraft.presets = textDraft.presets.flatMap(p => p.id !== current.id ? [p] : live.presets.filter(x => x.id === p.id));
+            textDraft.presets.push(saved);
+            if (textDraft.active === current.id && !textDraft.presets.some(p => p.id === current.id)) textDraft.active = live.active;
+            draftTextKeys.delete(current.id);
+            models = [];
+            dirty = textDraft.source !== live.source || textDraft.active !== live.active
+              || JSON.stringify(textDraft.presets) !== JSON.stringify(live.presets) || draftTextKeys.size > 0;
+            d.close();
+            render();
+            ctx.notify('已存为「' + saved.name + '」');
+          } catch (error) { ctx.notify(error.message, {error:true}); }
+        });
+        break;
+      }
+      case 'save-text': {
+        const {source, active, presets} = textDraft;
+        const saved = api.saveText({source, active, presets});
+        for (const p of saved.presets) if (draftTextKeys.has(p.id)) api.setTextKey(p.id, draftTextKeys.get(p.id));
+        draftTextKeys.clear();
+        textDraft = structuredClone(api.getState().text);
+        dirty = false; render(); ctx.notify('文字模型已保存'); break;
+      }
       case 'save-embed': {
         const typed = v.root.querySelector('[data-field=key]')?.value || '';
         if (typed.trim()) api.setKey('embed', typed);
@@ -867,7 +903,7 @@ export function enginesApp(ctx) {
         const status = () => v.root.querySelector('[data-text-status]');
         await v.busy(el, async () => {
           try {
-            models = await api.textModels(textDraft);
+            models = await api.textModels(textDraft, draftTextKeys.get(textDraft.active));
             render();
             if (status()) status().textContent = models.length ? `连接成功，读到 ${models.length} 个模型，点一个就能选上` : '连接成功，但这个接口没有列出模型，直接填写模型名就好';
           } catch (error) { if (status()) status().textContent = error.message; }
@@ -907,7 +943,7 @@ export function enginesApp(ctx) {
         break;
       }
       case 'clear-key': if (engine === 'embed') { if (await ctx.confirm('清除向量模型的密钥？', '之后用向量模型需要重新填写。')) { api.clearKey('embed'); render(); } break; }
-        if (engine === 'llm') { if (await ctx.confirm('清除这套接口的密钥？', '其他接口预设的密钥不受影响。')) { api.clearTextKey(textDraft.active); render(); } break; }
+        if (engine === 'llm') { if (await ctx.confirm('清除这套接口的密钥？', '其他接口预设的密钥不受影响。')) { draftTextKeys.delete(textDraft.active); api.clearTextKey(textDraft.active); render(); } break; }
         if (engine === 'custom') { if (await ctx.confirm('清除这套接口的密钥？', '其他几套的密钥保留。')) { api.clearKey('custom'); render(); } break; }
         if (engine === 'nai' || engine === 'gpt') { if (await ctx.confirm('清除这组连接的密钥？', '其他连接的密钥保留，这组之后需要重新填写。')) { api.clearKey(engine); imageSaved(); } break; }
         if (await ctx.confirm(['nai', 'gpt'].includes(engine) ? '清除密钥？' : '清除全部密钥？', '之后使用这个引擎需要重新填写。')) { api.clearKey(engine); if (engine === 'nai') subscription = null; balances.delete(engine); render(); } break;
