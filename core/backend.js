@@ -16,7 +16,7 @@ import { buildPeekRequest, cleanPeek, peekId } from './peek.js';
 import { languageCode } from './languages.js';
 import { normalizeMoments, buildMomentsRequest } from './moments.js';
 import { normalizeCalls, buildCallRequest } from './call.js';
-import { normalizeText, activeText, customRequest, listModels, streamText, asMessages, tavernTextRequest, answerRoom, TEXT_PRESET_ID } from './llm.js';
+import { normalizeText, defaultTextPreset, activeText, customRequest, listModels, streamText, asMessages, tavernTextRequest, answerRoom, TEXT_PRESET_ID } from './llm.js';
 import { normalizeEmbed, embedReady, embedTexts } from './embed.js';
 import { bookId, emptyBook, cleanBook, removeNode, pruneBook } from './memory.js';
 import { normalizeMemoryBooks, normalizeAssistantThreads } from './data-transfer.js';
@@ -1135,6 +1135,19 @@ export class TTSBackend {
         const saved = this.save(next).text;
         if (kept.size !== this.textKeys.size) this.storeTextKeys(kept);
         return saved;
+    }
+    renameTextPreset(id, name) {
+        const {presets} = this.settings.text;
+        if (!presets.some(p => p.id === id)) throw Error('这套文字模型预设已删除');
+        const title = String(name ?? '').trim().slice(0, 40);
+        if (!title) throw Error('请输入预设名称');
+        return this.saveText({presets: presets.map(p => p.id === id ? {...p, name: title} : p)});
+    }
+    deleteTextPreset(id) {
+        const {presets} = this.settings.text;
+        const remaining = presets.filter(p => p.id !== id);
+        if (remaining.length === presets.length) throw Error('这套文字模型预设已删除');
+        return this.saveText({presets: remaining.length ? remaining : [defaultTextPreset(crypto.randomUUID())]});
     }
     saveTextPreset(draft, typedKey = '') {
         const {presets} = this.settings.text;
@@ -3645,7 +3658,7 @@ export class TTSBackend {
             addToPlaylist: (id, ids) => this.addToPlaylist(String(id), [...(ids || [])]), removeFromPlaylist: (id, ids) => this.removeFromPlaylist(String(id), [...(ids || [])]),
             saveSounds: patch => this.saveSounds(clone(patch)), listSounds: () => this.listSounds(), soundBlob: id => this.soundBlob(id), addSounds: list => this.addSounds(list), updateSound: (id, patch) => this.updateSound(id, clone(patch || {})), deleteSounds: ids => this.deleteSounds([...(ids || [])]),
             packInfo: () => this.packInfo(), soundMissing: () => this.soundMissing(), dismissMissing: (type, name) => this.dismissMissing(type, name), generateSound: input => this.generateSound(clone(input || {})), exportSounds: (ids, name) => this.exportSounds(ids ? [...ids] : null, name), importSounds: (file, options) => this.importSounds(file, clone(options || {})),
-            saveText: patch => this.saveText(clone(patch)), saveTextPreset: (draft, key) => this.saveTextPreset(clone(draft), key), setTextKey: (id, key) => this.setTextKey(id, key), clearTextKey: id => this.clearTextKey(id), textKeyHint: id => this.textKeyHint(id), textModels: (draft, key) => this.textModels(clone(draft || {}), key),
+            saveText: patch => this.saveText(clone(patch)), saveTextPreset: (draft, key) => this.saveTextPreset(clone(draft), key), renameTextPreset: (id, name) => this.renameTextPreset(id, name), deleteTextPreset: id => this.deleteTextPreset(id), setTextKey: (id, key) => this.setTextKey(id, key), clearTextKey: id => this.clearTextKey(id), textKeyHint: id => this.textKeyHint(id), textModels: (draft, key) => this.textModels(clone(draft || {}), key),
             syncStatus: () => this.syncStatus(), saveSync: patch => this.saveSync(clone(patch)), syncNow: () => this.syncNow().then(() => this.syncStatus()), clearSyncFiles: () => this.clearSyncFiles(),
             listMoments: async () => { return (await this.moments.list()).filter(p => inSpace(p, this.here())); }, getMoment: async id => this.scopedRecord(await this.moments.get(id)),
             postMoment: ({ text, photoId } = {}) => this.momentsMutate(async () => (await this.moments.add([{ author: 'me', source: 'me', text, photoId, ...this.spaceTag() }]))[0]),

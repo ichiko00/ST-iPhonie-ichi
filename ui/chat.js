@@ -1,6 +1,7 @@
 import {installAvatarThoughts} from './avatar-thought.js';
 import {bilingualHTML} from './bilingual.js';
 import {splitBilingual} from '../core/bilingual.js';
+import {CHAT_TAVERN} from '../core/llm.js';
 import {storyClockLabel} from '../core/story-clock.js';
 import {voiceDisplay,unheardQueue} from '../core/voice-display.js';
 import {groupMembersPanel} from './chat-group-members.js';
@@ -1382,12 +1383,11 @@ export function chatApp(ctx) {
       api.addPhoto({name: file.name, blob: file}).then(photo => choose({kind: 'photo', photoId: photo.id})).catch(error => ctx.notify(error.message));
     });
   }
-  /** 来电 options: characters calling by themselves (off by default), and how long a call rings. */
   function chatTextModelSheet() {
     const {chatPreset, presets} = api.getState().text;
     const pick = (id, name, model) => `<button type="button" class="list-row" data-chat-model="${esc(id)}" aria-pressed="${id === chatPreset}"><span><strong>${esc(name)}</strong><small>${esc(model)}</small></span>${id === chatPreset ? icon('check') : icon('next')}</button>`;
     const ready = presets.filter(p => p.url && p.model);
-    const d = ctx.dialog('微信文字模型', `<p class="help-copy">用于微信私聊、群聊和联系人相关生成。可在「引擎 → 文字模型」里存入更多渠道。</p><div class="group">${pick('', '跟随文字模型设置', '使用 MyPhone 当前默认渠道')}${ready.map(p => pick(p.id, p.name, p.model)).join('')}</div>`);
+    const d = ctx.dialog('微信文字模型', `<p class="help-copy">用于微信私聊、群聊和联系人相关生成。可在「引擎 → 文字模型」里存入更多渠道。</p><div class="group">${pick('', '跟随文字模型设置', '使用 MyPhone 当前默认渠道')}${pick(CHAT_TAVERN, '酒馆主 API', '使用酒馆当前连接的主模型')}${ready.map(p => pick(p.id, p.name, p.model)).join('')}</div>`);
     d.body.addEventListener('click', event => {
       const selected = event.target.closest('[data-chat-model]');
       if (!selected) return;
@@ -1396,10 +1396,11 @@ export function chatApp(ctx) {
         const saved = api.saveText({chatPreset: id});
         if (saved.chatPreset !== id) throw Error('这套渠道已删除或设置不完整');
         d.close();
-        ctx.notify(id ? '微信文字模型已切换' : '微信已跟随默认文字模型');
+        ctx.notify(id === CHAT_TAVERN ? '微信已切换到酒馆主 API' : id ? '微信文字模型已切换' : '微信已跟随默认文字模型');
       } catch (error) { ctx.notify(error.message, {error: true}); }
     });
   }
+  /** 来电 options: characters calling by themselves (off by default), and how long a call rings. */
   function callsSheet() {
     const o = () => api.getState().calls;
     const draw = () => `<div class="setting-row"><span>同步正文里的电话${help('识别正文来电、已接通及挂断，导入已有台词，不自动替你接听；识别及结束后的摘要使用文字模型。')}</span><input class="switch" type="checkbox" data-field="call-story" aria-label="同步正文里的电话" ${o().story!==false?'checked':''}></div><div class="setting-row"><span>角色自己打来${help('角色可以给你打语音电话：接通后用 TA 的音色说话，你打字回。打开这里后，每隔几条正文回复，角色可能会自己打来；不打开时，聊天里角色偶尔也会直接打过来（聊天预设的「打电话」规则）。每句话都要调用一次模型并生成语音。')}</span><input class="switch" type="checkbox" data-field="call-auto" aria-label="角色自己打来" ${o().auto ? 'checked' : ''}></div>

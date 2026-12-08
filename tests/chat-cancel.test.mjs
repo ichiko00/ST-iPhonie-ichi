@@ -52,7 +52,7 @@ test('streaming retry passes AbortSignal to fetch',async()=>{
  const result=await TTSBackend.prototype.streamTavern.call(fake,{getRequestHeaders:()=>({})},{},controller.signal);assert.equal(received,controller.signal);assert.equal(result,'ok');
 });
 
-import {activeText, customRequest, normalizeText} from '../core/llm.js';
+import {activeText, CHAT_TAVERN, customRequest, normalizeText} from '../core/llm.js';
 import {RequestLog} from '../core/request-log.js';
 const arkPlan = 'https://ark.cn-beijing.volces.com/api/plan/v3';
 const arkText = {url:arkPlan, model:'ark-code-latest', stream:false};
@@ -155,4 +155,55 @@ test('saving a new text preset preserves the active preset and isolates its key'
  assert.equal(fake.textKeys.get(copy.id),'new-key');
  assert.equal(fake.textKeys.get(save({...original,name:'Same provider'}).id),'old-key');
  assert.equal(fake.textKeys.has(save({...original,name:'New provider',url:'https://elsewhere.example/v1'}).id),false);
+});
+
+
+test('WeChat can explicitly use the tavern main API with a custom MyPhone default', async () => {
+ const text = normalizeText({source:'custom',active:'mine',chatPreset:CHAT_TAVERN,presets:[
+  {id:'mine',url:'https://custom.example/v1',model:'custom-model',stream:false}
+ ]});
+ assert.equal(text.chatPreset,CHAT_TAVERN);
+ const fake = {
+  settings:{text}, textKeys:new Map(),
+  requestLog:{run:(_kind,_data,run)=>run()}, ledger:{text(){}},
+  generateTextRaw:TTSBackend.prototype.generateTextRaw,
+  textFetch:async (url) => {
+   assert.equal(url,'https://custom.example/v1/chat/completions');
+   return Response.json({choices:[{message:{content:'from-custom'}}]});
+  }
+ };
+ const ctx={generateRaw:async ()=>'from-tavern'};
+ const send=use=>TTSBackend.prototype.generateText.call(fake,ctx,{use,prompt:'hello'});
+ assert.equal(await send('chat'),'from-tavern');
+ assert.equal(await send('moments'),'from-custom');
+ fake.settings.text = normalizeText({...text,chatPreset:''});
+ assert.equal(await send('chat'),'from-custom');
+});
+
+test('renaming keeps the selected preset and key, and deleting clears only its key', () => {
+ const main={id:'main',name:'Main',url:'https://main.example/v1',model:'main-model'};
+ const other={id:'chat',name:'Chat',url:'https://chat.example/v1',model:'chat-model'};
+ const fake={settings:{text:normalizeText({source:'custom',active:'main',chatPreset:'chat',presets:[main,other]})},
+  textWith:TTSBackend.prototype.textWith, saveText:TTSBackend.prototype.saveText,
+  getState(){return structuredClone(this.settings);}, save(next){return this.settings=next;},
+  textKeys:new Map([['main','main-key'],['chat','chat-key']]),storeTextKeys(keys){this.textKeys=keys;}
+ };
+ const rename=TTSBackend.prototype.renameTextPreset.bind(fake);
+ const remove=TTSBackend.prototype.deleteTextPreset.bind(fake);
+ assert.throws(()=>rename('chat','   '),/预设名称/);
+ const renamed=rename('chat','  人物聊天  ');
+ assert.equal(renamed.chatPreset,'chat');
+ assert.equal(renamed.presets[1].name,'人物聊天');
+ assert.equal(renamed.presets[1].model,'chat-model');
+ assert.equal(fake.textKeys.get('chat'),'chat-key');
+ const deleted=remove('chat');
+ assert.equal(deleted.chatPreset,'');
+ assert.equal(deleted.active,'main');
+ assert.deepEqual([...fake.textKeys],[['main','main-key']]);
+ const empty=remove('main');
+ assert.equal(empty.source,'custom');
+ assert.equal(empty.presets.length,1);
+ assert.notEqual(empty.active,'main');
+ assert.equal(empty.presets[0].url,'');
+ assert.equal(fake.textKeys.size,0);
 });

@@ -1013,6 +1013,8 @@ export interface BackendFacade {
     importSounds(file: Blob | string, options?: { source?: 'pack' | 'mine' | 'eleven' }): Promise<{ added: number; skipped: number; name: string }>;
     saveText(patch: TextPatch): TextSettings;
     saveTextPreset(draft: TextPreset, key?: string): TextPreset;
+    renameTextPreset(id: string, name: string): TextSettings;
+    deleteTextPreset(id: string): TextSettings;
     saveEmbed(patch: Partial<EmbedSettings>): EmbedSettings;
     embedReady(): boolean;
     embedModels(draft?: Partial<EmbedSettings>): Promise<string[]>;

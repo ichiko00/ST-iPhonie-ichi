@@ -18,6 +18,7 @@ export function defaultTextPreset(id = 'default', name = '自定义接口') {
 export function defaultText() {
   return {source: 'tavern', active: 'default', chatPreset: '', presets: [defaultTextPreset()]};
 }
+export const CHAT_TAVERN = '@tavern';
 export const TEXT_PRESET_ID = /^[\w-]{1,64}$/;
 const count = (value, [min, max], fallback, round = true) => { const n = round ? Math.round(Number(value)) : Number(value); return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback; };
 function normalizePreset(value, index) {
@@ -36,12 +37,14 @@ export function normalizeText(value) {
   const list = Array.isArray(value.presets) && value.presets.length ? value.presets : [{...value, id: 'default', name: '自定义接口'}];
   const presets = [];
   for (const [i, p] of list.slice(0, 30).entries()) { const preset = normalizePreset(p, i); if (presets.some(x => x.id === preset.id)) preset.id = crypto.randomUUID(); presets.push(preset); }
-  return {source: value.source === 'custom' ? 'custom' : 'tavern', active: presets.some(p => p.id === value.active) ? value.active : presets[0].id, chatPreset: presets.some(p => p.id === value.chatPreset && p.url && p.model) ? value.chatPreset : '', presets};
+  const chatPreset = value.chatPreset === CHAT_TAVERN || presets.some(p => p.id === value.chatPreset && p.url && p.model) ? value.chatPreset : '';
+  return {source: value.source === 'custom' ? 'custom' : 'tavern', active: presets.some(p => p.id === value.active) ? value.active : presets[0].id, chatPreset, presets};
 }
 /** The connection in use: the source plus the active preset's address, model, temperature and length. */
 export function activeText(value, use) {
   const text = normalizeText(value);
-  const override = use === 'chat' && text.chatPreset;
+  const override = use === 'chat' ? text.chatPreset : '';
+  if (override === CHAT_TAVERN) return {source: 'tavern', ...defaultTextPreset()};
   return {source: override ? 'custom' : text.source, ...text.presets.find(p => p.id === (override || text.active))};
 }
 

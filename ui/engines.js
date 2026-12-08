@@ -563,12 +563,12 @@ export function enginesApp(ctx) {
   function renderText() {
     const all = textDraft, t = textPreset(), hint = draftTextKeys.has(t.id) ? '待保存' : api.textKeyHint?.(t.id) || '', saved = !!hint, custom = all.source === 'custom';
     v.root.dataset.engine = 'llm';
-    v.draw(heading('文字模型', custom && (saved || all.presets.length > 1) ? moreButton() : '', 'Text Card')
+    v.draw(heading('文字模型', custom && saved ? moreButton() : '', 'Text Card')
       + card('llm', 'div')
       + groupTitle('谁来写手机里的字', help('手机里的字：聊天回复、朋友圈、来电，以及正文配图时挑画面。正文本身始终用酒馆的模型。\n酒馆主模型：和正文一样，用酒馆当前连接的模型，换了酒馆的模型手机也跟着换。\n自定义接口：用你自己的 OpenAI 兼容接口，不占用酒馆正在用的模型，正文和手机可以用不同的模型。插件直接从浏览器连接这个接口，不经过酒馆。'))
       + `<div class="group pad"><div class="segmented" style="margin:0">${[['tavern', '酒馆主模型'], ['custom', '自定义接口']].map(([k, l]) => `<button type="button" data-action="text-source" data-source="${k}" aria-pressed="${all.source === k}">${l}</button>`).join('')}</div>
-</div>`
-      + (custom ? groupTitle('接口', help('可以存好几套自定义接口：地址、模型、密钥、温度、长度各一份，点一下切换正在用的那套。每套的密钥分开保存；删掉一套（右上角「⋯」），它的密钥也一起删掉。切换、新建、删除和改名都要点下面的「保存」才生效。'))
+<div class="setting-row"><span>文字模型预设</span>${btn('text-manage', '管理预设', 'chip-button')}</div></div>`
+      + (custom ? groupTitle('接口', help('每套接口单独保存地址、模型、密钥、温度和长度。切换默认接口后点「保存」。用「存为预设」另存一套，在「管理预设」里重命名或删除。'))
         + `<div class="group pad"><div class="text-presets">${all.presets.map(p => `<button type="button" class="combo-chip" data-action="text-preset" data-id="${esc(p.id)}" aria-pressed="${p.id === all.active}">${esc(p.name)}</button>`).join('')}${btn('text-new', icon('add'), 'chip-button', 'aria-label="新建一套接口"')}</div>
           ${field('名字', input('text-name', t.name, 'text', 'maxlength="40" autocomplete="off"'))}
           ${field('接口地址', input('text-url', t.url, 'url', 'autocomplete="off" placeholder="https://api.openai.com/v1"'), '填到 /v1 为止，后面的 /chat/completions 不用写。OpenAI 格式的服务都可以：OpenAI、DeepSeek、OpenRouter、硅基流动、各种中转站。接口要允许网页直接访问（CORS），不然浏览器会拦下请求。')}
@@ -582,6 +582,68 @@ export function enginesApp(ctx) {
           ${field('最长回复（tokens）', input('text-maxTokens', t.maxTokens, 'number', 'min="64" max="128000" step="1"'), '一次回复最多写多少（最多 128000），所有用到文字模型的地方都至少给这么多。配音、配图规划这些要重写整段正文的，正文很长时会自动给到更多，不会比这里少。会先思考的模型，思考也算在里面。')}
         </div>` : '')
       + `<div class="savebar"><span class="save-state" data-save-state>${dirty ? '未保存' : '已保存'}</span>${custom ? btn('save-text-preset', '存为预设', 'secondary') : ''}${btn('save-text', '保存', 'primary')}</div>`);
+  }
+
+  function updateTextDraftStatus(live) {
+    dirty = textDraft.source !== live.source || textDraft.active !== live.active
+      || JSON.stringify(textDraft.presets) !== JSON.stringify(live.presets) || draftTextKeys.size > 0;
+  }
+
+  function textPresetManager() {
+    const d = ctx.dialog('管理文字模型预设', '');
+    const paint = () => {
+      const {presets} = api.getState().text;
+      const rows = presets.filter(p => p.url || p.model || api.textKeyHint(p.id));
+      d.body.innerHTML = rows.length ? `<div class="pick-list">${rows.map(p => {
+        const id = `data-preset="${esc(p.id)}"`;
+        return `<div class="list-row text-preset-manage"><span><strong>${esc(p.name)}</strong><small>${esc(p.model || '未填写模型')}</small></span>
+          ${btn('rename', '重命名', 'text-button', id + ` aria-label="重命名 ${esc(p.name)}"`)}
+          ${btn('delete', '删除', 'text-button error-copy', id + ` aria-label="删除 ${esc(p.name)}"`)}</div>`;
+      }).join('')}</div>` : '<p class="hint">还没有已保存的接口。填好渠道后，点「存为预设」。</p>';
+    };
+    paint();
+    d.body.addEventListener('click', async event => {
+      const action = event.target.closest('[data-preset]');
+      if (!action) return;
+      const {source, active, chatPreset, presets} = api.getState().text;
+      const preset = presets.find(p => p.id === action.dataset.preset);
+      if (!preset) { paint(); return; }
+      const {id, name} = preset;
+      if (action.dataset.action === 'rename') {
+        const r = ctx.dialog('重命名预设', `${field('预设名称', input('text-preset-name', name, 'text', 'maxlength="40"'))}<div class="actions">${btn('rename-save', '保存', 'primary')}</div>`, {over:true});
+        const nameField = r.body.querySelector('[data-field=text-preset-name]');
+        r.body.addEventListener('click', e => { if (e.target.closest('[data-action=rename-save]')) saveName(); });
+        nameField.addEventListener('keydown', e => { if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); saveName(); } });
+        function saveName() {
+          try {
+            const live = api.renameTextPreset(id, nameField.value);
+            const draft = textDraft.presets.find(p => p.id === id);
+            if (draft) draft.name = live.presets.find(p => p.id === id).name;
+            updateTextDraftStatus(live);
+            r.close(); paint(); render();
+            ctx.notify('预设已重命名');
+          } catch (error) { ctx.notify(error.message, {error:true}); }
+        }
+        return;
+      }
+      const next = presets.find(p => p.id !== id);
+      const defaultNote = source === 'custom' && active === id
+        ? (next?.url && next.model ? `默认渠道将切换到「${next.name}」。` : '默认文字模型需要重新配置。') : '';
+      const chatNote = chatPreset === id ? `微信将恢复跟随默认文字模型${source === 'tavern' ? '（酒馆主 API）' : ''}。` : '';
+      if (await ctx.confirm('删除文字模型预设？', `「${name}」及它的密钥会一起删除。${defaultNote}${chatNote}`)) {
+        try {
+          const live = api.deleteTextPreset(id);
+          textDraft.presets = textDraft.presets.filter(p => p.id !== id);
+          if (!textDraft.presets.length) textDraft.presets = structuredClone(live.presets);
+          if (textDraft.active === id) textDraft.active = textDraft.presets.some(p => p.id === live.active) ? live.active : textDraft.presets[0].id;
+          draftTextKeys.delete(id);
+          models = [];
+          updateTextDraftStatus(live);
+          render(); ctx.notify('预设已删除');
+        } catch (error) { ctx.notify(error.message, {error:true}); }
+      }
+      if (!v.disposed && engine === 'llm') textPresetManager();
+    });
   }
 
   /** A card for singing: its key, and which model where there is a choice. Songs are made in 音乐 App's 写歌. */
@@ -713,7 +775,7 @@ export function enginesApp(ctx) {
   }
   /** The 「⋯」 of an engine page: what is not needed every time. */
   async function engineMore(el) {
-    const saved = engine === 'llm' ? !!api.textKeyHint?.(textDraft.active) : engine === 'embed' ? !!api.keyHint('embed') : api.keyStatus(engine), image = engine === 'nai' || engine === 'gpt';
+    const saved = engine === 'llm' ? draftTextKeys.has(textDraft.active) || !!api.textKeyHint?.(textDraft.active) : engine === 'embed' ? !!api.keyHint('embed') : api.keyStatus(engine), image = engine === 'nai' || engine === 'gpt';
     const voice = !image && !['comfy', 'embed', 'llm'].includes(engine) && !song(engine);
     const picked = await menu(ctx, nameOf(engine), [
       image && {key: 'image-connections', icon: 'swap', label: '连接', note: '新建、切换、改名、删除保存的几组连接'},
@@ -723,7 +785,6 @@ export function enginesApp(ctx) {
       engine === 'fish' && api.getState().connections.fish.relay && saved && {key: 'test-fish-relay', icon: 'refresh', label: '测试中转', note: '看中转转发了哪些接口，格式不对会自动切换'},
       engine === 'fish' && {key: 'references', icon: 'wave', label: '管理参考音频'},
       voice && {key: 'request-preview', icon: 'eye', label: '请求预览', note: '看看发给服务的请求长什么样'},
-      engine === 'llm' && textDraft.presets.length > 1 && {key: 'text-delete', icon: 'trash', label: `删除「${textPreset().name}」这套接口`, danger: true},
       saved && {key: 'clear-key', icon: 'trash', label: engine === 'custom' || engine === 'llm' ? '清除这套接口的密钥' : voice ? '清除全部密钥' : '清除密钥', danger: true}]);
     if (picked) await act(picked, el);
   }
@@ -795,12 +856,7 @@ export function enginesApp(ctx) {
         v.root.querySelector('[data-field=text-name]')?.focus();
         break;
       }
-      case 'text-delete': {
-        const gone = textPreset();
-        if (textDraft.presets.length < 2 || !await ctx.confirm('删除这套接口？', `「${gone.name}」和它的密钥会被删掉（点「保存」后生效），其他的保留。`)) break;
-        textDraft.presets = textDraft.presets.filter(p => p.id !== gone.id); textDraft.active = textDraft.presets[0].id; models = []; changed(); dirty = true; render();
-        break;
-      }
+      case 'text-manage': textPresetManager(); break;
       case 'save-text-preset': {
         const current = {...textPreset()}, key = draftTextKeys.get(current.id);
         const d = ctx.dialog('存为文字模型预设', `${field('预设名称', input('preset-name', current.name + ' 副本', 'text', 'maxlength="40"'))}<p class="hint">保存后可以在微信右上角选择这个渠道。</p><div class="actions">${btn('confirm-text-preset', '存为预设', 'primary')}</div>`);
@@ -815,8 +871,7 @@ export function enginesApp(ctx) {
             if (textDraft.active === current.id && !textDraft.presets.some(p => p.id === current.id)) textDraft.active = live.active;
             draftTextKeys.delete(current.id);
             models = [];
-            dirty = textDraft.source !== live.source || textDraft.active !== live.active
-              || JSON.stringify(textDraft.presets) !== JSON.stringify(live.presets) || draftTextKeys.size > 0;
+            updateTextDraftStatus(live);
             d.close();
             render();
             ctx.notify('已存为「' + saved.name + '」');
