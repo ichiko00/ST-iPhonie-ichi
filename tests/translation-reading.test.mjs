@@ -80,3 +80,43 @@ test('a genuine missing closing tag still reports its original floor offset', ()
  assert.equal(problems[0].role,'方');
  assert.match(problems[0].reason,/少了 <\/tts>/);
 });
+
+
+test('a Cantonese tl pair renders and reads each language once, with engine cues preserved', () => {
+ const cantonese='Daddy，企喺嗰度做咩呀，过嚟啦。', chinese='Daddy，站在那里干什么呀，过来啦。';
+ const tagged='<tl>「'+cantonese+'」|「'+chinese+'」</tl>';
+ const spoken='Daddy，企喺嗰度做咩呀，[laughing] 过嚟啦。';
+ const raw='他招了招手。\n'+tagged+'<tts>A|活泼|'+spoken+'</tts>\n风停了。';
+ for (const format of [DEFAULT_FORMAT,FREE_FORMAT]) {
+  const lines=parseDialogue(raw,format);
+  assert.equal(lines.length,1);
+  assert.equal(lines[0].text,spoken);
+  assert.equal(lines[0].translation,chinese);
+  const plan=readingPlan(raw,lines,[],[]);
+  assert.deepEqual(plan,[{narration:'他招了招手。'},{line:0},{narration:'风停了。'}]);
+  for (const html of [renderDialogue(raw,format,'x'),waveMarks(markDialogue(raw,format),'x',['A'])]) {
+   assert.ok(html.includes(tagged));
+   assert.equal(html.split(cantonese).length-1,1);
+   assert.equal(html.split(chinese).length-1,1);
+   assert.equal(html.split('data-myphone-action="line"').length-1,1);
+  }
+  const queue=withReadTranslations(lines);
+  assert.deepEqual(queue.map(l=>[l.role,l.text]),[['A',spoken],['旁白',chinese]]);
+  assert.equal(withReadTranslations(lines,{enabled:false}).length,1);
+  const island=islandDialogueText(lines[0]);
+  assert.equal(island.primary,chinese);
+  assert.equal(island.secondary.replace(/\s+/g,''),cantonese.replace(/\s+/g,''));
+ }
+});
+
+test('a tl pair only overrides the audio when the tag matches one of its two texts', () => {
+ const pair='<tl>「我返嚟啦。」｜「我回来了。」</tl>';
+ const corrected=parseDialogue(pair+'<tts>A|warm|[soft tone] 我回来了。</tts>');
+ assert.equal(corrected[0].text,'[soft tone] 我返嚟啦。');
+ assert.equal(corrected[0].translation,'我回来了。');
+ const unrelated=parseDialogue(pair+'<tts>A|warm|今晚吃饭吗？</tts>');
+ assert.equal(unrelated[0].text,'今晚吃饭吗？');
+ assert.equal(unrelated[0].explicitTranslation,undefined);
+ const identical=parseDialogue('<tl>晚安。|晚安！</tl><tts>A|calm|晚安。</tts>');
+ assert.equal(withReadTranslations(identical).length,1);
+});

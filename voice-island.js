@@ -2,7 +2,7 @@ import {voiceDisplay} from './core/voice-display.js';
 import {splitBilingual} from './core/bilingual.js';
 // The story player docks independently of the phone launcher.
 
-export function islandDialogueText(line){const original=voiceDisplay(line.text),translation=voiceDisplay(line.translation),pair=splitBilingual(original,translation);return{primary:pair.translation||translation||original,secondary:pair.translation?pair.original:''};}
+export function islandDialogueText(line){const original=voiceDisplay(line.text),translation=voiceDisplay(line.translation),pair=line.explicitTranslation?{original,translation}:splitBilingual(original,translation);return{primary:pair.translation||translation||original,secondary:pair.translation?pair.original:''};}
 const KEY = 'myphone.voiceIsland';
 const HEIGHT_KEY = KEY + '.height';
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));

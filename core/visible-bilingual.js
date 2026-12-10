@@ -16,8 +16,27 @@ function repeatedChineseQuote(prefix, text) {
  }
  return index === last.index ? null : { index, display: last[0].trimEnd(), translation: spoken };
 }
+// The card already supplies visible text in <tl>original | translation</tl>.
+const TL_PAIR = /<tl\b[^<>]*>([^<>]{1,4000})<\/tl\s*>[ \t\r\n]*$/i;
+function taggedBilingual(prefix, line, start, floor) {
+ const match = TL_PAIR.exec(prefix);
+ if (!match) return null;
+ const parts = match[1].split(/[|｜]/);
+ if (parts.length !== 2) return null;
+ const [original, translation] = parts.map(unquote);
+ const spoken = comparable(line.text), source = comparable(original), translated = comparable(translation);
+ if (!source || !translated || (spoken !== source && spoken !== translated)) return null;
+ const directives = String(line.text).match(/^\s*(?:\[[^\]]+\]\s*)+/)?.[0] || '';
+ return {
+  ...line, start, displayStart:floor + match.index, tagOnly:true,
+  text:spoken === source ? line.text : directives + original,
+  translation, visibleBilingual:true, explicitTranslation:source !== translated,
+ };
+}
 // Only repair a tag when its adjacent, visible bilingual quote proves which language belongs in each field.
 export function alignVisibleBilingual(raw,lines){let previousEnd=0;return lines.map(line=>{const floor=previousEnd;previousEnd=line.end;const relative=String(raw).slice(line.start,line.end).search(/<tts\b/i),start=relative<0?-1:line.start+relative;if(start<line.start||start>=line.end)return line;const prefix=String(raw).slice(floor,start);
+ const tagged=taggedBilingual(prefix,line,start,floor);
+ if(tagged)return tagged;
  const repeated=repeatedChineseQuote(prefix,line.text);
  if(repeated)return {...line,start,displayStart:floor+repeated.index,visibleText:repeated.display,tagOnly:true,translation:repeated.translation};
  const match=prefix.match(/([「『“"])([^「」『』“”"\n]+)([」』”"])\s*([（(])([^\n]*?)([）)])(?:\s*([「『“"])([^「」『』“”"\n]+)([」』”"]))?\s*$/u);if(!match)return line;
