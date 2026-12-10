@@ -8,7 +8,7 @@ test('stepwise mode pauses after the translation, never between original and tra
 
 test('translation falls back to system narration when narrator engine has no voice binding',async()=>{const f=fixture();const original=f.player.settings;f.player.settings=()=>({...original(),narration:{...original().narration,voice:'role'}});try{await f.player.start(withReadTranslations([{role:'A',text:'ありがとう',translation:'谢谢'}]));assert.deepEqual(f.said,['A:ありがとう','旁白:谢谢']);}finally{f.player.stop()}});
 
-import {parseDialogue,DEFAULT_FORMAT,FREE_FORMAT,renderDialogue} from '../core/protocol.js';import {readingPlan} from '../core/narration.js';
+import {parseDialogue,DEFAULT_FORMAT,FREE_FORMAT,renderDialogue,dialogueProblems} from '../core/protocol.js';import {readingPlan} from '../core/narration.js';
 const bilingualQuote='「会議が終わっただけです。」 (“只是会议结束了而已。”)<tts>A|embarrassed|[clear throat] 只是会议结束了而已。</tts>';
 test('visible Japanese plus Chinese quote corrects Chinese-filled tts and reads each language once',()=>{for(const format of [DEFAULT_FORMAT,FREE_FORMAT]){const lines=parseDialogue(bilingualQuote,format);assert.equal(lines.length,1);assert.equal(lines[0].text,'[clear throat] 会議が終わっただけです。');assert.equal(lines[0].translation,'只是会议结束了而已。');const plan=readingPlan(bilingualQuote,lines,[],[]);assert.deepEqual(plan,[{line:0}]);const queue=withReadTranslations(plan.map(p=>lines[p.line]));assert.deepEqual(queue.map(x=>x.role),['A','旁白']);assert.deepEqual(queue.map(x=>x.text),['[clear throat] 会議が終わっただけです。','只是会议结束了而已。']);const rendered=renderDialogue(bilingualQuote,format,'test');assert.equal(rendered.split('只是会议结束了而已。').length-1,1);}});
 test('real prose around the bilingual quote remains narration without consuming the quote again',()=>{const raw='他收起文件。\n'+bilingualQuote+'\n窗外下起雨。',lines=parseDialogue(raw),plan=readingPlan(raw,lines,[],[]);assert.deepEqual(plan,[{narration:'他收起文件。'},{line:0},{narration:'窗外下起雨。'}]);});
@@ -50,4 +50,33 @@ test('a phone tag mentioned in foundation reasoning cannot hide the following st
  assert.deepEqual(readingPlan(raw, parseDialogue(raw), [], ['content','snow']), [
   {narration:'他抬起头。'}, {line:0}, {narration:'小剧场。'}
  ]);
+});
+
+
+test('reasoning and examples never produce a missing-voice warning or a wave', () => {
+ const example = '标签融合：谢谢哥请使用<tts>这个标签。<tts>标签：规则。\n“示例。”<tts>示例|calm|这不是台词。</tts>';
+ const hidden = [
+  '<foundation>'+example+'</foundation>', '<THINK>'+example+'</THINK>',
+  '<blend>'+example+'</blend>', '<!-- '+example+' -->',
+  '```html\n'+example+'\n```', '<script>'+example+'</script>',
+ ].join('\n');
+ const actual = '“我回来了。”<tts>方|calm|我回来了。</tts>';
+ for (const format of [DEFAULT_FORMAT,FREE_FORMAT]) {
+  const raw = hidden+'\n<content>'+actual+'</content>';
+  const lines = parseDialogue(raw,format);
+  assert.deepEqual(lines.map(l=>l.role),['方']);
+  assert.equal(lines[0].start >= hidden.length,true);
+  assert.deepEqual(dialogueProblems(raw,lines),[]);
+ }
+});
+
+test('a genuine missing closing tag still reports its original floor offset', () => {
+ const sample = '<foundation>举例：<tts>格式说明</foundation>\n';
+ const actual = '<content>“我回来了。”<tts>方|calm|我回来了。</content>';
+ const raw = sample+actual;
+ const problems = dialogueProblems(raw,parseDialogue(raw,DEFAULT_FORMAT));
+ assert.equal(problems.length,1);
+ assert.equal(problems[0].at,sample.length+actual.indexOf('<tts>'));
+ assert.equal(problems[0].role,'方');
+ assert.match(problems[0].reason,/少了 <\/tts>/);
 });

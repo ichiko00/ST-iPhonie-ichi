@@ -15,8 +15,10 @@ const fields=['译文','角色','情绪','文本'];
 export const escapeHTML=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 export function decodeText(s){return s.replace(/&(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);/gi,m=>{const names={'&amp;':'&','&lt;':'<','&gt;':'>','&quot;':'"','&apos;':"'"};if(names[m.toLowerCase()])return names[m.toLowerCase()];const hex=m[2].toLowerCase()==='x',n=parseInt(m.slice(hex?3:2,-1),hex?16:10);return n>0&&n<=0x10ffff?String.fromCodePoint(n):m;});}
 export function compileFormat(format){if(typeof format!=='string'||format.length>2000)throw Error('台词格式无效');const required=format===FREE_FORMAT?fields.filter(f=>f!=='译文'):fields;const tokens=[...format.matchAll(/\{(译文|角色|情绪|文本)\}/g)];if(tokens.length!==required.length||required.some(f=>tokens.filter(t=>t[1]===f).length!==1))throw Error('台词格式需各保留一次 {译文}、{角色}、{情绪}、{文本}');const literals=[],names=[];let at=0;for(const t of tokens){literals.push(format.slice(at,t.index));names.push(t[1]);at=t.index+t[0].length;}literals.push(format.slice(at));if(literals.some(x=>!x.length))throw Error('台词格式的字段之间、开头和结尾需要固定分隔文字');return {literals,names};}
-/** Code blocks and inline code: voice tags inside them are examples, not lines. */
-function codeSpans(message){return [...message.matchAll(/```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`/g)].map(m=>[m.index,m.index+m[0].length]);}
+/** Examples in code, comments and hidden reasoning never supply narration or lint warnings. */
+function protectedSpans(message) {
+ return [...message.matchAll(/<!--[\s\S]*?(?:-->|$)|<(foundation|think|thinking|analysis|blend|script|style)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)|```[\s\S]*?(?:```|$)|~~~[\s\S]*?(?:~~~|$)|`[^`\n]*`/gi)].map(m=>[m.index,m.index+m[0].length]);
+}
 /** The “{译文}”<tts>{角色}|{情绪}|{文本}</tts> shape, whose common slips can still be read. */
 const tagFamily=format=>format.replace(/\s+/g,'')==='“{译文}”<tts>{角色}|{情绪}|{文本}</tts>';
 // Repairs that keep every character in place, so positions found in the repaired text hold in the original:
@@ -54,7 +56,7 @@ if(x.includes(t))return {...line,translation:voiceOnly(line.text).trim()};
 return line;}
 /** Valid paired tags are independent of the preceding prose in free mode. */
 function freeLines(message) {
- const excluded=codeSpans(message), out=[];
+ const excluded=protectedSpans(message), out=[];
  for(const m of message.matchAll(/<tts>([\s\S]{1,6000}?)<\/tts>/gi)) {
   if(out.length>=500)break;
   const start=m.index,end=start+m[0].length;
@@ -73,11 +75,11 @@ export function parseDialogue(message,format=DEFAULT_FORMAT){const {literals,nam
 // A straight quote right outside a curly one ("“你好”"<tts>…) counts as a second curly quote. Same length, so positions hold.
 if(literals[0]==='“')message=message.replace(/"(?=“)/g,'“').replace(/”"/g,'””');
 const family=tagFamily(format);if(family)message=repaired(message);
-const excluded=codeSpans(message),found=exactLines(message,literals,names,excluded);
+const excluded=protectedSpans(message),found=exactLines(message,literals,names,excluded);
 return alignVisibleBilingual(message,(family?[...found,...looseLines(message,found,excluded)].sort((a,b)=>a.start-b.start):found)).map(l=>l.visibleBilingual?l:mendLine(l));}
 /** Voice tags in a reply that were not read as lines (lines: what was read), each with why, for the hint under the
  *  reply and the self-check. */
-export function dialogueProblems(message,lines=[]){const text=String(message);if(!/<tts\b/i.test(text)||text.length>500000)return [];const fixed=repaired(text.replace(/"(?=“)/g,'“').replace(/”"/g,'””')),excluded=codeSpans(fixed),problems=[];
+export function dialogueProblems(message,lines=[]){const text=String(message);if(!/<tts\b/i.test(text)||text.length>500000)return [];const fixed=repaired(text.replace(/"(?=“)/g,'“').replace(/”"/g,'””')),excluded=protectedSpans(fixed),problems=[];
 for(const m of fixed.matchAll(/<tts\b[^>]*>/g)){const at=m.index;if(lines.some(l=>at>=l.start&&at<l.end)||excluded.some(([a,b])=>at>=a&&at<b))continue;
 const close=fixed.indexOf('</tts>',at),next=fixed.indexOf('<tts',at+4),open=close<0||(next>=0&&next<close);
 const inner=open?'':fixed.slice(at+m[0].length,close),parts=inner.split('|'),role=decodeText(open?fixed.slice(at+m[0].length).split(/[|<\n]/)[0]:parts[0]).trim();
