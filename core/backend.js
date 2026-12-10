@@ -735,7 +735,8 @@ export class TTSBackend {
     parse(text) {
         // 心声 and 电话 written the story's own way (*…* and the like, as the 配音预设 says) play as such.
         const formats = knownFormats(this.settings), marks = this.settings.presets.find(p => p.id === this.settings.activePreset)?.marks;
-        for (const format of formats) { const lines = parseDialogue(text, format); if (lines.length) return { format, lines: withRoles(this.seen.routes, withMarks(text, lines, marks)) }; }
+        const state = this.seen;
+        for (const format of formats) { const lines = parseDialogue(text, format, state); if (lines.length) return { format, lines: withRoles(state.routes, withMarks(text, lines, marks)) }; }
         return { format: formats[0], lines: [] };
     }
     setKey(engine, key) {

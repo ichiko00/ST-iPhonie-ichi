@@ -173,12 +173,12 @@ const soundsOn=()=>settings?.sounds?.enabled===true;
 let lastRoles=[],lastInner=[];const hidePhoneBlocks=text=>replacePhoneBlocks(text,()=> '');function transform(text,marks=false,id){const hidden=settings?.general?.hideStoryWaves===true;const out=renderBgm(renderSounds(renderPictures(hidePhoneBlocks(withoutOutfits(text)),marker,{passive:hidden,pictures:context()?.chat?.[id]?.extra?.myphone_pics||{}}),marker,!hidden&&soundsOn()),marker,!hidden&&settings?.music?.bgm&&settings.music.bgm!=='off');const p=parsed(out);lastRoles=p.lines.map(l=>l.role);
  // 心声 (its emotion says so, or the preset's marks wrap it) is shown in the story's italics, not as a quoted line.
  lastInner=withMarks(out,p.lines,settings.presets.find(x=>x.id===settings.activePreset)?.marks).map(l=>lineEffect(l)==='inner');
- return p.lines.length?(storyWavesOn()?(marks?markDialogue(out,p.format,lastInner):renderDialogue(out,p.format,marker,lastInner)):plainDialogue(out,p.format)):out;}
+ return p.lines.length?(storyWavesOn()?(marks?markDialogue(out,p.format,lastInner,p.lines):renderDialogue(out,p.format,marker,lastInner,p.lines)):plainDialogue(out,p.format,p.lines)):out;}
 // Remembered by text: every redraw of the chat reads each reply again, and long replies (HTML 小剧场) are slow to read.
 const readings=new Map();function remembered(key,kind,fn){const list=formats().join('|'),hit=readings.get(key);if(hit&&hit.list===list&&kind in hit){readings.delete(key);readings.set(key,hit);return hit[kind];}const entry=hit&&hit.list===list?hit:{list};entry[kind]=fn();readings.delete(key);readings.set(key,entry);if(readings.size>60)readings.delete(readings.keys().next().value);return entry[kind];}
-// 别名: a line's speaker is the role it means (夏尔·凡多姆海恩 is 夏尔's), so one role has one voice. The roles' names are part of the key.
-const roleKey=()=>(seen()?.routes||[]).map(r=>r.name+'='+(r.aliases||[]).join(',')).join('|');
-function parsed(message){return remembered(String(message)+'\u0001'+roleKey(),'parsed',()=>{for(const format of formats()){try{const lines=withRoles(seen()?.routes,parseDialogue(message,format));if(lines.length)return {format,lines};}catch{}}return {format:formats()[0],lines:[]};});}
+// Names, aliases and languages affect how a reply is parsed and displayed.
+const roleKey=state=>JSON.stringify([state?.general?.defaultLanguage,(state?.routes||[]).map(r=>[r.name,r.aliases,r.language])]);
+function parsed(message){const state=seen();return remembered(String(message)+'\u0001'+roleKey(state),'parsed',()=>{for(const format of formats()){try{const lines=withRoles(state?.routes,parseDialogue(message,format,state));if(lines.length)return {format,lines};}catch{}}return {format:formats()[0],lines:[]};});}
 function clearPrompts(){const ctx=context();if(!ctx)return;for(const key of Object.keys(ctx.extensionPrompts||{})){if(key.startsWith('myphone.entry.'))ctx.setExtensionPrompt(key,'',-1,0);}prompts.clear();}
 // Who may speak in this reply: the chat's character (all members in a group), anyone who spoke with a voice tag in the
 // last 8 messages, and anyone named in the last 3. Reading rules and the language line are written only for them.

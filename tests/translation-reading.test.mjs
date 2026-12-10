@@ -8,7 +8,7 @@ test('stepwise mode pauses after the translation, never between original and tra
 
 test('translation falls back to system narration when narrator engine has no voice binding',async()=>{const f=fixture();const original=f.player.settings;f.player.settings=()=>({...original(),narration:{...original().narration,voice:'role'}});try{await f.player.start(withReadTranslations([{role:'A',text:'ありがとう',translation:'谢谢'}]));assert.deepEqual(f.said,['A:ありがとう','旁白:谢谢']);}finally{f.player.stop()}});
 
-import {parseDialogue,DEFAULT_FORMAT,FREE_FORMAT,renderDialogue,dialogueProblems} from '../core/protocol.js';import {readingPlan} from '../core/narration.js';
+import {parseDialogue,DEFAULT_FORMAT,FREE_FORMAT,renderDialogue,dialogueProblems,promptPlan} from '../core/protocol.js';import {readingPlan} from '../core/narration.js';
 const bilingualQuote='「会議が終わっただけです。」 (“只是会议结束了而已。”)<tts>A|embarrassed|[clear throat] 只是会议结束了而已。</tts>';
 test('visible Japanese plus Chinese quote corrects Chinese-filled tts and reads each language once',()=>{for(const format of [DEFAULT_FORMAT,FREE_FORMAT]){const lines=parseDialogue(bilingualQuote,format);assert.equal(lines.length,1);assert.equal(lines[0].text,'[clear throat] 会議が終わっただけです。');assert.equal(lines[0].translation,'只是会议结束了而已。');const plan=readingPlan(bilingualQuote,lines,[],[]);assert.deepEqual(plan,[{line:0}]);const queue=withReadTranslations(plan.map(p=>lines[p.line]));assert.deepEqual(queue.map(x=>x.role),['A','旁白']);assert.deepEqual(queue.map(x=>x.text),['[clear throat] 会議が終わっただけです。','只是会议结束了而已。']);const rendered=renderDialogue(bilingualQuote,format,'test');assert.equal(rendered.split('只是会议结束了而已。').length-1,1);}});
 test('real prose around the bilingual quote remains narration without consuming the quote again',()=>{const raw='他收起文件。\n'+bilingualQuote+'\n窗外下起雨。',lines=parseDialogue(raw),plan=readingPlan(raw,lines,[],[]);assert.deepEqual(plan,[{narration:'他收起文件。'},{line:0},{narration:'窗外下起雨。'}]);});
@@ -119,4 +119,52 @@ test('a tl pair only overrides the audio when the tag matches one of its two tex
  assert.equal(unrelated[0].explicitTranslation,undefined);
  const identical=parseDialogue('<tl>晚安。|晚安！</tl><tts>A|calm|晚安。</tts>');
  assert.equal(withReadTranslations(identical).length,1);
+});
+
+test('saved Cantonese dialogue in the regular format shows both texts and reads Mandarin once', () => {
+ const settings = freshState();
+ settings.routes = [{name:'阿朗', aliases:['朗哥'], language:'粤语'}];
+ const original = '你喺度做乜嘢呀？', translation = '你在这里做什么？';
+ const raw = `他回头。 “${translation}”<tts>朗哥|好奇|[soft tone] ${original}</tts> 门关上了。`;
+ const lines = parseDialogue(raw, DEFAULT_FORMAT, settings);
+ assert.deepEqual(readingPlan(raw, lines, [], []), [{narration:'他回头。'},{line:0},{narration:'门关上了。'}]);
+ assert.deepEqual(withReadTranslations(lines).map(l=>[l.role,l.text]), [['朗哥','[soft tone] '+original],['旁白',translation]]);
+ assert.deepEqual(islandDialogueText(lines[0]), {primary:translation, secondary:original});
+ for (const html of [renderDialogue(raw,DEFAULT_FORMAT,'x',[],lines), waveMarks(markDialogue(raw,DEFAULT_FORMAT,[],lines),'x',['朗哥'])]) {
+  assert.equal(html.split(original).length-1,1);
+  assert.equal(html.split(translation).length-1,1);
+  assert.ok(!html.includes('[soft tone]'));
+ }
+ assert.equal(withReadTranslations(parseDialogue(raw)).length,1);
+ assert.equal(withReadTranslations(lines,{enabled:false}).length,1);
+});
+
+test('a Cantonese speaker can switch to Mandarin without repeating the line', () => {
+ const settings = freshState();
+ settings.routes = [{name:'阿朗', language:'yue-HK'}];
+ const raws = [
+  '「我先回家啦。」<tts>阿朗|calm|我先回家啦。</tts>',
+  '「谢谢。」（谢谢！）<tts>阿朗|calm|谢谢。</tts>',
+  '“我冇办法。”<tts>阿朗|calm|[soft tone] 我冇办法。</tts>',
+  '“这像什么样子？”<tts>阿朗|calm|这样成何体统？</tts>',
+  '“这是两回事。”<tts>阿朗|calm|這兩件事沒有關係。</tts>',
+ ];
+ for (const raw of raws) {
+  assert.deepEqual(withReadTranslations(parseDialogue(raw,DEFAULT_FORMAT,settings)).map(l=>l.role), ['阿朗']);
+ }
+ const parenthetical = '「我返嚟喇。」（我回来了。）<tts>阿朗|calm|我返嚟喇。</tts>';
+ assert.deepEqual(withReadTranslations(parseDialogue(parenthetical,FREE_FORMAT,settings)).map(l=>l.text), ['我返嚟喇。','我回来了。']);
+ const quoted = '“他是你爸爸。”<tts>阿朗|calm|他係你老窦。</tts>';
+ for (const format of [FREE_FORMAT,DEFAULT_FORMAT]){
+  assert.deepEqual(withReadTranslations(parseDialogue(quoted,format,settings)).map(l=>l.text), ['他係你老窦。','他是你爸爸。']);
+ }
+});
+
+test('story prompt explicitly requests a Mandarin translation when Cantonese is configured', () => {
+ const settings = freshState();
+ settings.routes = [{name:'阿朗', language:'粤语'},{name:'小林', language:'zh'}];
+ const withCantonese = promptPlan(settings,'', ['阿朗']).map(entry=>entry.text).join('\n');
+ assert.match(withCantonese, /阿朗设为粤语/);
+ assert.match(withCantonese, /<tl>「你喺度做乜嘢呀？」\|「你在这里做什么？」<\/tl><tts>阿朗\|好奇\|你喺度做乜嘢呀？<\/tts>/);
+ assert.doesNotMatch(promptPlan(settings,'', ['小林']).map(entry=>entry.text).join('\n'), /【粤语对白】/);
 });
