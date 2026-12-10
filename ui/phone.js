@@ -21,6 +21,7 @@ import {thumbBlob} from './thumbs.js';
 // (preloadApps), so opening the phone loads only its shell (about 20 modules, not 125).
 const LOADERS = {
   bookshelf: () => import('./bookshelf.js').then(m => m.bookshelfApp),
+  journal: () => import('./journal.js').then(m => m.journalApp),
   roles: () => import('./roles.js').then(m => m.rolesApp), engines: () => import('./engines.js').then(m => m.enginesApp),
   presets: () => import('./presets.js').then(m => m.presetsApp), library: () => import('./media-apps.js').then(m => m.libraryApp),
   gallery: () => import('./gallery.js').then(m => m.galleryApp), notes: () => import('./media-apps.js').then(m => m.notesApp),
@@ -294,9 +295,9 @@ export function createPhoneApp({window: win, api, mount = win.document.getElemen
     head.addEventListener('pointerup', end);
     head.addEventListener('pointercancel', end);
   }
-  function confirm(title, text = '') {
+  function confirm(title, text = '', options) {
     return new Promise(resolve => {
-      const d = dialog(title, `<p class="help-copy" data-keep-hint>${esc(text)}</p><div class="actions"><button type="button" class="secondary" data-action="cancel">取消</button><button type="button" class="primary" data-action="confirm">确认</button></div>`);
+      const d = dialog(title, `<p class="help-copy" data-keep-hint>${esc(text)}</p><div class="actions"><button type="button" class="secondary" data-action="cancel">取消</button><button type="button" class="primary" data-action="confirm">确认</button></div>`, options);
       d.onClose(value => resolve(value === true));
       d.body.addEventListener('click', e => {
         const action = e.target.closest('button')?.dataset.action;
@@ -316,7 +317,7 @@ export function createPhoneApp({window: win, api, mount = win.document.getElemen
   };
   const routeFor = name => findRoute(roleList(), name);
   const engineOf = name => { const r = routeFor(name); return r?.voice ? r.engine : 'none'; };
-  const ctx = {api, doc, win, notify, dialog, confirm, help, lock, open, routeFor, engineOf, previewSide: side => previewSide(side), openPendingRole: name => openPendingRole(name), visible: name => active === name && !locked,
+  const ctx = {api, doc, win, notify, dialog, confirm, help, lock, open, routeFor, engineOf, previewSide: side => previewSide(side), openPendingRole: name => openPendingRole(name), visible: name => active === name && !locked, openThread: id => { open('chat'); withView('chat', v => v.openThread?.(id)); },
     editEngine: id => withView('engines', v => v.edit?.(id)), showSongDraft: id => { open('music'); withView('music', v => v.showDraft?.(id)); }, showPresetKind: kind => withView('presets', v => v.showKind?.(kind)), openDraw: request => { open('draw'); withView('draw', v => v.load?.(request)); }, momentsSeen: () => { if (fresh) { fresh = 0; renderHome(); } }};
   installMotion(win, mount, signal);
   // On a computer the phone is a floating window: its top bar moves it.
@@ -348,12 +349,12 @@ export function createPhoneApp({window: win, api, mount = win.document.getElemen
   // An app grows out of what opened it (its icon, the island) and shrinks back into it, or into its icon, on the way
   // home, as on an iPhone (ui/carry.js launch); the home screen zooms past behind it. Turning round halfway (home
   // while it opens, or the icon again while it closes) carries on from where the window is. Without motion it just shows.
-  let carrying = [], openedFrom = null, launching = null;
+  let carrying = [], openedFrom = null, launching = null, backToGuide = false;
   function stopCarry() { const o = launching ? {at: launching.openness(), speed: launching.speed()} : null; for (const a of carrying) a?.cancel(); carrying = []; launching = null; delete screen.dataset.carrying; return o; }
   const iconOf = name => home.querySelector(`.app-icon[data-app="${name}"] .icon-tile`);
   const socialApps = new Set(['chat', 'forum', 'peek']);
   const voiceOnly = () => api.voiceOnly?.() === true;
-  function open(name, roleId, from = null) {
+  function open(name, roleId, from = null, {fromGuide = false} = {}) {
     if (voiceOnly() && socialApps.has(name)) return;
     if (!LOADERS[name]) return;
     if (!FACTORIES[name]) {
@@ -362,7 +363,7 @@ export function createPhoneApp({window: win, api, mount = win.document.getElemen
       wanted = name;
       const mark = from || iconOf(name);
       mark?.setAttribute?.('data-loading', '');
-      loadApp(name).then(() => { mark?.removeAttribute?.('data-loading'); if (wanted !== name || disposed) return; wanted = null; open(name, roleId, from); },
+      loadApp(name).then(() => { mark?.removeAttribute?.('data-loading'); if (wanted !== name || disposed) return; wanted = null; open(name, roleId, from, {fromGuide}); },
         error => { mark?.removeAttribute?.('data-loading'); if (wanted !== name || disposed) return; wanted = null; notify('这个 App 没有打开：' + (error?.message || '加载失败'), {error: true}); });
       return;
     }
@@ -374,6 +375,7 @@ export function createPhoneApp({window: win, api, mount = win.document.getElemen
     const was = stopCarry();
     if (active && active !== name) views.get(active)?.leave?.();
     active = name;
+    backToGuide = fromGuide;
     let v = views.get(name);
     if (!v) { v = FACTORIES[name](ctx); views.set(name, v); content.append(v.root); }
     else run(() => v.refresh());
@@ -457,6 +459,7 @@ export function createPhoneApp({window: win, api, mount = win.document.getElemen
     if (sheet) { sheet.close(null); return; }
     if (locked) { unlock(); return; }
     if (active && views.get(active)?.back?.()) return;
+    if (active && backToGuide) { open('settings', 'guide'); return; }
     showHome();
   }
   function lock() {
@@ -1028,7 +1031,7 @@ export function createPhoneApp({window: win, api, mount = win.document.getElemen
     }
   }, {signal});
   doc.addEventListener('pointerdown', () => delete doc.documentElement.dataset.keyboard, {signal});
-  doc.addEventListener('visibilitychange', () => { if (doc.hidden && active) views.get(active)?.leave?.(); else if (active && !locked && panelVisible) run(() => views.get(active)?.resume?.()); animate(); }, {signal});
+  doc.addEventListener('visibilitychange', () => { if (doc.hidden && active) { const view = views.get(active); (view?.suspend || view?.leave)?.(); } else if (active && !locked && panelVisible) run(() => views.get(active)?.resume?.()); animate(); }, {signal});
   media.addEventListener('change', theme, {signal});
   motion.addEventListener('change', animate, {signal});
 
@@ -1044,6 +1047,7 @@ export function createPhoneApp({window: win, api, mount = win.document.getElemen
       if (event.on && active && socialApps.has(active)) showHome(true);
       renderHome();
     }
+    if (['journal','partition'].includes(event.type)) { today?.clearJournal(); todayLater(); }
     if (event.type === 'settings') { theme(); renderWidgets(); today?.paint(['cast', 'wallet']); animate(); wallMotion(); quietly(refreshAvatars); }
     if (event.type === 'phone') run(() => appearance(event.preferences));
     if (['chat', 'library', 'space'].includes(event.type)) todayLater();

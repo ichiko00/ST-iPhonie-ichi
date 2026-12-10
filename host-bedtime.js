@@ -7,6 +7,7 @@ import {createSoundHost} from './host-sounds.js';
 import {createMusicHost} from './host-music.js';
 
 export function createBedtimeHost({context, settings, backend, doc = globalThis.document, soundFactory = createSoundHost, musicFactory = createMusicHost}) {
+  let playTurn = 0;
   let busy = false, sound = null, music = null, level = 1, voiceVolume = 1, closed = false, playbackRole = null;
   const lowSettings = () => ({...settings(), sounds: {...settings().sounds, enabled: true, generate: false, ambienceVolume: .12 * level, sfxVolume: .25 * level}, music: {...settings().music, volume: .12 * level, mode: 'one'}});
   const emit = status => backend.emit('bedtime', status);
@@ -60,8 +61,17 @@ export function createBedtimeHost({context, settings, backend, doc = globalThis.
       backend.emit('library', {collection: 'books'}); return book;
     } finally { busy = false; emit({busy: false}); }
   }
+  function stop() {
+    playTurn++;
+    if (player.status().playing) player.stop();
+  }
   async function play(id, {timer = 0, song = ''} = {}) {
+    const turn = ++playTurn;
+    // Prime MyPhone's persistent iOS audio sink in the tap, before the story loads from storage.
+    const unlocked = Promise.resolve(backend.player.sink.unlock?.()).catch(() => {});
     const book = await backend.library.getBook(id);
+    await unlocked;
+    if (closed || turn !== playTurn) return;
     if (!book?.bedtime?.steps.length) throw Error('这个故事没有可播放的台词');
     const role = narrator(book);
     if (!player.status().playing) voiceVolume = backend.player.sink.getVolume?.() ?? 1;
@@ -91,5 +101,5 @@ export function createBedtimeHost({context, settings, backend, doc = globalThis.
     }
     return clips;
   }
-  return {create, roles, source, play, audio, stop: player.stop, status: () => ({...player.status(), busy}), close() { closed = true; player.stop(); }};
+  return {create, roles, source, play, audio, stop, status: () => ({...player.status(), busy}), close() { closed = true; stop(); }};
 }

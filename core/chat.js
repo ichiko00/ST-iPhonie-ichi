@@ -1,4 +1,4 @@
-import {phoneMatches} from './phone-blocks.js';
+import {cleanPhoneLine, phoneMatches} from './phone-blocks.js';
 import {PHONE_SCENE_RULE,sceneStops} from './phone-scene.js';
 import {HEART_RULE,extractHearts} from './heart.js';
 // Chat app logic without DOM or network: chat presets, manual contacts, the reply prompt, the reply parser,
@@ -10,7 +10,7 @@ import {promptText} from './prompt-rules.js';
 import {songOf, listeningNote} from './music.js';
 import {normalizeWallet, defaultWallet, PREMIUM, guessEmoji, yuan} from './wallet.js';
 import {parseDialogue, isPlaceholderRole} from './protocol.js';
-import {money} from './chats.js';
+import {money, messageWords} from './chats.js';
 import {callSummary} from './call.js';
 import {languageName} from './languages.js';
 import {normalizeMemory} from './memory.js';
@@ -253,12 +253,12 @@ export const PHONE_TAG = /<phone\b([^>]*)>([\s\S]*?)<\/phone\s*>/gi;
  */
 export const phoneParts = text => phoneMatches(text).map(m => ({group: (m[1].match(/group\s*=\s*["'“”「『]?([^"'“”」』>]+)/)?.[1] || '').trim(), text: m[2].trim()})).filter(p => p.text);
 // The model must address each private message explicitly. Never infer a recipient from a sender.
-export function addressedPhoneLines(text, user, known) {
+export function addressedPhoneLines(text, user, known, resolve = name => name) {
   return String(text).split(/\r?\n/).flatMap(raw => {
-    const match = /^\s*([^→:：\n]{1,80})→([^→:：\n]{1,80})[:：]\s*(\S.*)$/.exec(raw);
+    const match = /^\s*([^→:：\n]{1,80})→([^→:：\n]{1,80})[:：]\s*(\S.*)$/.exec(cleanPhoneLine(raw));
     if (!match) return [];
     const [, sender, recipient, content] = match;
-    const name = sender.trim();
+    const name = sender.trim() === user ? user : resolve(sender.trim());
     return recipient.trim() === user && name !== user && known.has(name) ? [name + '：' + content] : [];
   });
 }
@@ -478,7 +478,7 @@ export function buildChatRequest({prompts = {}, preset, thread, members, story =
 
 const NAME_LINE = /^\s*(?:\*\*)?[[【]?([^\]】:：\n]{1,40}?)[\]】]?(?:\*\*)?\s*[:：]\s*(.*)$/;
 const unquote = s => s.trim().replace(/^[「“"『](.*)[」”"』]$/s, '$1').trim();
-const SPECIAL = /^\s*[[【]\s*(表情包|表情|收下礼物|退还礼物|礼物|送礼|图片|照片|位置|定位|红包|转账|拍一拍|领取红包|领取|收下|收款|退还|退回|朋友圈|发朋友圈|动态|配图|打电话|语音通话|来电|分享歌曲|分享音乐|分享歌|歌曲|音乐|私聊|私信|悄悄话|私发|删除好友|删好友|拉黑|通过好友申请|通过好友|同意好友|接受好友|拒绝好友申请|拒绝好友|发送好友申请|好友申请|申请好友|加好友)\s*([^\]】]*)[\]】]\s*(.*)$/;
+const SPECIAL = /^\s*[[【]\s*(引用|回复|表情包|表情|收下礼物|退还礼物|礼物|送礼|图片|照片|位置|定位|红包|转账|拍一拍|领取红包|领取|收下|收款|退还|退回|朋友圈|发朋友圈|动态|配图|打电话|语音通话|来电|分享歌曲|分享音乐|分享歌|歌曲|音乐|私聊|私信|悄悄话|私发|删除好友|删好友|拉黑|通过好友申请|通过好友|同意好友|接受好友|拒绝好友申请|拒绝好友|发送好友申请|好友申请|申请好友|加好友)\s*([^\]】]*)[\]】]\s*(.*)$/;
 const LUCKY = ['6.66', '8.88', '5.20', '13.14', '16.80', '1.88'];
 // Drawing tags from what the model wrote: the English words (Chinese in them is left out), comma separated.
 const tagsOf = s => String(s).replace(/[一-鿿]+/g, ' ').split(/[,，]/).map(t => t.replace(/\s+/g, ' ').trim()).filter(Boolean).join(', ').slice(0, 600);
@@ -494,11 +494,40 @@ function postPicture(text) {
  * A phone-feature line (「[红包 ¥8.88] 祝福」 and the like) as a message; {kind:'claim', action} for taking or returning
  * the user's red packet or transfer. null when the line is ordinary text.
  */
+const QUOTE_PREFIX = /^\s*(?:「(?:回复|引用)\s+([^」]{1,200})」|『(?:回复|引用)\s+([^』]{1,200})』)\s*[:：]?\s*(.+)$/;
+const quoteNeedle = text => unquote(String(text || '')).replace(/[.…]+$/, '').trim().slice(0, 200);
+
+export function resolveChatQuote(messages, value, user, nicknames = {}) {
+  const find = quoteNeedle(value);
+  const allowed = messages.filter(m => !['system', 'notice', 'recall', 'pat'].includes(m.kind));
+  if (!find) return allowed.findLast(m => m.from === 'me');
+  const prefix = find.match(/^([^:：]{1,40})[:：]\s*(.*)$/);
+  const compact = text => text.replace(/\s+/g, '');
+  const contains = (m, text) => !!text && compact(messageWords(m)).includes(compact(text));
+  if (prefix) {
+    const [, speaker, words] = prefix;
+    const who = [user, '我', '你'].includes(speaker.trim()) ? 'me' : speaker.trim();
+    const candidates = new Set(allowed.filter(m => m.from === who || nicknames[m.from] === who).map(m => m.from));
+    if (candidates.size === 1) return allowed.findLast(m => candidates.has(m.from) && contains(m, words));
+    if (candidates.size > 1) return undefined;
+  }
+  return allowed.findLast(m => contains(m, find));
+}
+
 function special(from, content, {names, user, stickers = []}) {
   const m = content.match(SPECIAL);
-  if (!m) return null;
+  if (!m) {
+    const q = content.match(QUOTE_PREFIX);
+    const text = q && unquote(q[3]).replace(/<[^>]*>/g, '').trim();
+    return text ? {from, kind:'text', text:text.slice(0, 4000), quoteFind:quoteNeedle(q[1] || q[2])} : null;
+  }
   const [, what, arg, rest] = m, text = unquote(rest || '').replace(/<[^>]+>/g, '');
   switch (what) {
+    case '引用': case '回复': {
+      const [first, ...rest] = text.split(/[|｜]/);
+      const reply = (arg.trim() ? text : rest.join('｜')).trim();
+      return reply ? {from, kind:'text', text:reply.slice(0, 4000), quoteFind:quoteNeedle(arg.trim() || first)} : null;
+    }
     // A 朋友圈 post made while chatting: it goes to 朋友圈, not into the chat.
     case '朋友圈': case '发朋友圈': case '动态': {
       const {text: said, imageTags} = postPicture(text || arg.trim());

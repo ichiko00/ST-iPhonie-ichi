@@ -169,6 +169,7 @@ export function settingsApp(ctx) {
       if (b.dataset.action === 'nar-role') { d.close(); ctx.openPendingRole(NARRATOR); }
     });
   }
+  let guide = null;
   let appearance = null, check = null, backup = null, restore = null, storage = false, epoch = 0, subPage = null;
   const themes = themeEditor({ctx, v});
   let looks = null;
@@ -448,9 +449,19 @@ export function settingsApp(ctx) {
           <button class="list-row" data-action="storage"><span><strong>存储空间</strong><small>${used ? '用了 ' + used + ' · ' : ''}语音缓存、清理</small></span>${icon('next')}</button></div>`
       + groupTitle('帮助')
       + `<div class="group"><button class="list-row" data-action="self-check"><span><strong>自检</strong><small>出问题时看看是哪里不对，可以把报告发给帮你的人</small></span>${icon('next')}</button>
-          <button class="list-row" data-action="about"><span><strong>关于 ST-iPhonie</strong></span>${icon('next')}</button></div>`);
+          <button class="list-row" data-action="guide"><span><strong>使用指南与教程</strong></span>${icon('next')}</button><button class="list-row" data-action="about"><span><strong>关于 ST-iPhonie</strong></span>${icon('next')}</button></div>`);
   }
 
+  async function openGuide() {
+    if (!guide) {
+      const {guidePage} = await import('./guide.js');
+      if (v.disposed) return;
+      guide = guidePage({ctx, v, onSelfCheck: () => { subPage?.leave(); subPage = null; runCheck().catch(e => ctx.notify(e.message, {error:true})); }});
+    }
+    subPage = guide;
+    await guide.start();
+  }
+  v.edit = target => { if (target === 'guide') return openGuide(); };
   v.back = () => { if (!appearance && !check && !backup && !restore && !storage && !subPage) return false; subPage?.leave(); subPage = null; appearance = check = backup = restore = null; storage = false; render().catch(e => ctx.notify(e.message)); return true; };
   v.refresh = () => { if (!appearance && !subPage) return render(); };
   v.on('input', '[data-field=volume]', el => { el.previousElementSibling.querySelector('output').textContent = el.value + '%'; });
@@ -625,6 +636,7 @@ export function settingsApp(ctx) {
       case 'clear-cache':
         if (await ctx.confirm('清理语音缓存？', '正在播放的音频会停止，收藏和其他资料会保留。')) { await v.busy(el, () => api.clearCache()); await render(); ctx.notify('语音缓存已清理'); }
         break;
+      case 'guide': await openGuide(); break;
       case 'about': ctx.help('ST-iPhonie\n酒馆里的小手机：聊天、角色配音、听取、绘图（NovelAI、GPT 生图、ComfyUI）、收藏、相册和备忘录。\n\n密钥在当前浏览器保存，并随 TT 扩展设置迁移。含密钥的 TT 存档不要公开分享；普通 MyPhone 备份的密钥须勾选并设置密码。本地资料可通过保存到酒馆或备份迁移。状态栏的信号和电量是装饰。语音只在你点击播放或试听后生成。'); break;
     }
   });

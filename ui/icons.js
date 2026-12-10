@@ -46,7 +46,7 @@ const GLYPHS = {
 };
 
 // Glyph keys the backend accepts for custom icons that are drawn as another app's picture.
-const GLYPH_ALIASES = {book: 'presets', camera: 'gallery', note: 'notes', person: 'roles', microphone: 'engines', headphones: 'listen'};
+const GLYPH_ALIASES = {journal:'notes', book: 'presets', camera: 'gallery', note: 'notes', person: 'roles', microphone: 'engines', headphones: 'listen'};
 
 export const GLYPH_NAMES = {default: '默认', wave: '声波', book: '书本', music: '音符', camera: '相册', sliders: '滑块', note: '便签', person: '人物', microphone: '麦克风', star: '星星', headphones: '耳机'};
 

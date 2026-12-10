@@ -4,8 +4,9 @@ import {sceneStops,phoneSceneStamp} from './core/phone-scene.js';
 // (generateRaw): the prompt carries the chat preset, each contact's persona or character card, the user's persona,
 // recent story messages and the chat history. Nothing is written into the story unless the user brings a chat
 // into it; that text is injected once, into the next story reply.
-import {currentDm, currentWindow, lastRound, groupCanSpeak} from './core/chats.js';
-import {buildChatRequest, parseChatReply, bringText, activeChatPreset, messageLine, cleanTagged, chatContacts, storyTextRule, phoneAfterRule, phoneParts, addressedPhoneLines, inSpace} from './core/chat.js';
+import {currentDm, currentWindow, lastRound, groupCanSpeak, messageWords} from './core/chats.js';
+import {cleanPhoneLine} from './core/phone-blocks.js';
+import {buildChatRequest, parseChatReply, bringText, activeChatPreset, messageLine, cleanTagged, chatContacts, storyTextRule, phoneAfterRule, phoneParts, addressedPhoneLines, inSpace, resolveChatQuote} from './core/chat.js';
 import {worldInfoFor, loreOptions} from './host-lore.js';
 import {pictureInputs, photoPicture, tagTextRequest, tagTextAnswer} from './core/draw.js';
 import {storyLines} from './core/moments.js';
@@ -203,6 +204,13 @@ export function createChatHost({context, settings, backend, enabled = () => true
     const whispers = [];
     let latest = thread;
     for (const item of items) {
+      if (typeof item.quoteFind === 'string') {
+        const {quoteFind, ...message} = item;
+        const target = resolveChatQuote([...latest.messages, ...out], quoteFind, userName(), latest.groupInfo?.nicknames);
+        if (target) message.quote = {from: target.from, text: messageWords(target).slice(0, 200)};
+        out.push(message);
+        continue;
+      }
       // 「[删除好友]」: the contact deletes the user (private chats only; the user finds out on their next message).
       if (item.kind === 'unfriend') { if (thread.type === 'dm') cutting = true; continue; }
       // Answers to a 好友申请 (handled where it was asked), and a 好友申请 between friends: not messages.
@@ -522,7 +530,22 @@ export function createChatHost({context, settings, backend, enabled = () => true
         const contacts = backend.contacts(), people = contacts.map(c => ({name: c.name, voice: false}));
         // A line from someone who is not in the phone (a passer-by, the user) is left out, not given to the one before.
         const known = new Set(contacts.map(c => c.name)), named = line => line.match(/^\s*(?:\*\*)?[[【]?([^\]】:：\n]{1,40}?)[\]】]?(?:\*\*)?\s*[:：]/)?.[1]?.trim();
-        const kept = (b, only = known) => b.split(/\r?\n/).filter(line => { const who = named(line); return !!who && only.has(who); }).join('\n');
+        const aliases = new Map();
+        function alias(label, name) {
+          if (!label || label === userName() || known.has(label)) return;
+          aliases.set(label, !aliases.has(label) || aliases.get(label) === name ? name : '');
+        }
+        for (const route of s.routes || []) {
+          if (!known.has(route.name)) continue;
+          for (const label of route.aliases || []) alias(label, route.name);
+          alias(s.chat.remarks?.[route.ownKey || route.name], route.name);
+        }
+        for (const name of known) alias(s.chat.remarks?.[name], name);
+        const resolve = name => known.has(name) ? name : aliases.get(name);
+        const kept = (b, only) => b.split(/\r?\n/).map(cleanPhoneLine).flatMap(line => {
+          const label = named(line), who = resolve(label);
+          return who && only.has(who) ? [who + line.slice(line.search(/[:：]/))] : [];
+        }).join('\n');
         // A group's part goes to the group (the window in use), from its members.
         if (grouped.length) {
           const threads = await backend.threads();
@@ -534,7 +557,7 @@ export function createChatHost({context, settings, backend, enabled = () => true
             try { const n = items.length ? await arrive(thread.id, items.filter(item => item.kind !== 'dm'), from) : 0; if (n) { sent += n; notice(`群「${thread.name}」有 ${n} 条新消息`); } } catch { /* not worth interrupting the story */ }
           }
         }
-        const items = blocks.flatMap(b => addressedPhoneLines(b, userName(), known).flatMap(line => parseChatReply(line, {members: people, user: userName(), voiceFormat: '', voiceNames: [], stickers: s.chat.stickers || []})));
+        const items = blocks.flatMap(b => addressedPhoneLines(b, userName(), known, resolve).flatMap(line => parseChatReply(line, {members: people, user: userName(), voiceFormat: '', voiceNames: [], stickers: s.chat.stickers || []})));
         const byName = new Map();
         for (const item of items) if (contacts.some(c => c.name === item.from)) byName.set(item.from, [...(byName.get(item.from) || []), item]);
         for (const [name, list] of byName) {

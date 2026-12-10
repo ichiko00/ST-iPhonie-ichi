@@ -59,7 +59,7 @@ let stopDiagnostics=null;
 let active=false,hooked=false,settings,player,panel,frame,observer,renderTimer,floating,lineRaf,lineMedia,playbackMessage,selectedMessage,backend,enabling;
 let songHost=null,musicHost=null,musicIsland=null,voiceIsland=null,pendingApp=null,renderEpoch=0,pictures=null,chats=null,momentsHost=null,wardrobeHost=null,generatorHost=null,appsHost=null,assistantHost=null,callHost=null,callIsland=null,msgIsland=null,pendingThread=null,memoryHost=null,voiceHost=null,soundHost=null,pendingDraw=null,legacy=false;
 let voiceWindowMessage=null,voiceWindowTail=null;
-let dialogueMessage=null,dialogueRevision=0,speech=null,noteIsland=null,momentsWatch=null,vnHost=null,bookHost=null,storyTools=null;
+let dialogueMessage=null,dialogueRevision=0,speech=null,noteIsland=null,momentsWatch=null,vnHost=null,bookHost=null,storyTools=null,journalHost=null,journalLoading=null;
 const listeners=[],prompts=new Set();
 // Every copy of the plugin that loads adds its folder here, so the self-check can tell when it is installed twice.
 (globalThis.__myPhoneAppCopies??=new Set()).add(decodeURIComponent(base.pathname.replace(/\/$/,'').split('/').pop()));
@@ -131,7 +131,7 @@ function saidBy(name){const out=[];for(const m of (context()?.chat||[]).slice(-4
 // Without voice tags a role is still met when the story names it (names of 2+ characters), also one met in other cards.
 function tagSpeakers(messages){if(!active)return;const open=openSpace();if(!open)return;const key=`${open.key}#${open.save}`,names=new Set();if(!key)return;const unmet=(seen().routes||[]).filter(r=>!(Array.isArray(r.cards)&&r.cards.includes(key))&&r.name?.length>=2&&!isPlaceholderRole(r.name)).map(r=>r.name);for(const m of messages){if(!m||m.is_user||m.is_system)continue;const text=String(m.mes||'');for(const line of parsed(text)?.lines||[])if(line.role)names.add(line.role);for(const name of unmet)if(text.includes(name))names.add(name);}try{backend.tagRoles([...names],key);}catch{}}
 /** A chat was opened: the phone follows the card, and the card's story speakers become its contacts. */
-function spaceChanged(){if(!active||!backend)return;memoryHost?.refreshStory();try{backend.setSpace(openSpace());momentsHost?.openChat();tagSpeakers((context()?.chat||[]).slice(-200));}catch{}}
+function spaceChanged(){if(!active||!backend)return;memoryHost?.refreshStory();try{backend.setSpace(openSpace());momentsHost?.openChat();journalHost?.notifyStoryChanged();tagSpeakers((context()?.chat||[]).slice(-200));}catch{}}
 function tavernAvatars(){const ctx=context(),thumb=(type,file)=>typeof ctx?.getThumbnailUrl==='function'?ctx.getThumbnailUrl(type,file):`/thumbnail?type=${type}&file=${encodeURIComponent(file)}`,characters={};
  for(const c of ctx?.characters||[])if(c?.name&&c.avatar&&c.avatar!=='none'&&!characters[c.name])characters[c.name]=thumb('avatar',c.avatar);
  const open=ctx?.characters?.[ctx?.characterId];if(open?.name&&open.avatar&&open.avatar!=='none')characters[open.name]=thumb('avatar',open.avatar);
@@ -186,12 +186,24 @@ function speakers(){const ctx=context(),names=new Set(),add=n=>{if(n&&String(n).
  if(ctx.groupId){const group=ctx.groups?.find(g=>g.id===ctx.groupId);for(const member of group?.members||[])add(ctx.characters?.find(c=>c.avatar===member)?.name);}
  const recent=(ctx.chat||[]).filter(m=>m&&!m.is_system).slice(-8);for(const m of recent){if(!m.is_user)add(m.name);for(const line of parsed(m.mes||'').lines)add(line.role);}
  const text=recent.slice(-3).map(m=>m.mes||'').join('\n');for(const r of seen().routes)if(r.name&&text.includes(r.name))add(r.name);return [...names];}
+async function useJournal(method, args = [], owner) {
+ const currentBackend = backend;
+ if (!journalHost) {
+  journalLoading ||= import('./host-journal.js').then(({createJournalHost}) => {
+   if (!active || backend !== currentBackend) throw Error('MyPhone 已关闭');
+   return journalHost = createJournalHost({context,settings:seen,backend,vnHost:()=>vnHost,notice});
+  }).finally(() => { journalLoading = null; });
+  await journalLoading;
+ }
+ if (owner !== undefined) journalHost.assertOwner(owner);
+ return journalHost[method](...args);
+}
 function inject(type,options,dryRun){
  clearPrompts();
  if(!active)return;
  const only=speakers(), speech=voiceOn()&&settings.general.voiceMode!=='separate'?promptPlan(seen(),modelRules(seen(),only),only):[];
  const social=voiceOnly()?[]:[...(chats?.bringPlan(typeof type==='string'?type:'',dryRun===true)||[]),...(chats?.storyPlan()||[])];
- const extras=[...drawPromptPlan(seen(),undefined,backend.drawCast(only)),...social,...(wardrobeHost?.storyPlan(typeof type==='string'?type:'',dryRun===true)||[]),...(generatorHost?.storyPlan(typeof type==='string'?type:'',dryRun===true)||[]),...(voiceOnly()?[]:memoryHost?.storyPlan()||[]),...(soundHost?.promptPlan()||[]),...(musicHost?.promptPlan()||[])];
+ const extras=[...drawPromptPlan(seen(),undefined,backend.drawCast(only)),...social,...(voiceOnly()?[]:journalHost?.storyPlan(typeof type==='string'?type:'',dryRun===true)||[]),...(wardrobeHost?.storyPlan(typeof type==='string'?type:'',dryRun===true)||[]),...(generatorHost?.storyPlan(typeof type==='string'?type:'',dryRun===true)||[]),...(voiceOnly()?[]:memoryHost?.storyPlan()||[]),...(soundHost?.promptPlan()||[]),...(musicHost?.promptPlan()||[])];
  for(const p of [...speech,...extras]){context().setExtensionPrompt(p.key,p.text,p.position,p.depth,false,p.role);prompts.add(p.key);}
  // Last of all: the rules add to the reply and never cut it down (a card's thinking, 状态栏 and 选项 stay).
  if(prompts.size){context().setExtensionPrompt(KEEP_KEY,KEEP_REPLY,1,0,false,0);prompts.add(KEEP_KEY);}}
@@ -605,6 +617,14 @@ function connect(source){
   bedtimeSource:(id,chapter)=>{check();return bedtimeHost.source(id,chapter);},
   bedtimeRoles:()=>{check();return bedtimeHost.roles();},
   bedtimeStatus:()=>{check();return bedtimeHost.status();},
+  journalSnapshot:()=>{check();return useJournal('snapshot');},
+  journalSetAction:(action,key)=>{check();return useJournal('setAction',[action],key||'');},
+  journalClearActions:key=>{check();return useJournal('clearActions',[],key||'');},
+  journalSaveManual:(payload,key)=>{check();return useJournal('saveManual',[payload],key||'');},
+  journalDeleteManual:(kind,id,key)=>{check();return useJournal('deleteManual',[kind,id],key||'');},
+  journalSetItemPhoto:(name,id,key)=>{check();return useJournal('setItemPhoto',[name,id],key||'');},
+  journalExtractFromStory:()=>{check();return useJournal('extractFromStory');},
+  journalJumpFloor:floor=>{check();return useJournal('jumpFloor',[floor]);},
   bedtimePlay:(id,options)=>{check();return bedtimeHost.play(id,options);},
   bedtimeStop:()=>{check();return bedtimeHost.stop();},
   bedtimeAudio:id=>{check();return bedtimeHost.audio(id);},
@@ -656,6 +676,6 @@ async function enableInternal(){if(active)return;const ctx=context();// generate
  dialogue:openVoiceWindow,draw:id=>pictures.drawMessage(id),vn:id=>vnHost.open(id),playing:id=>playbackMessage?.id===id&&['playing','generating','paused','waiting'].includes(player.phase),stop:()=>player.stop(),play:id=>{if(!voiceOn())throw Error('请先打开正文语音');if(!messageLines(currentMessage(id)).length)throw Error('这层楼还没有配音台词');return playMessage(id);}}});
  document.addEventListener('click',click,true);document.addEventListener('keydown',keyUnlock,true);mountEntry();mountWand();syncFloating();observer=new MutationObserver(chatChanged);const chat=document.querySelector('#chat');if(chat)observer.observe(chat,{childList:true,subtree:true});inject();rerender();}
 export function enable(){if(enabling)return enabling;enabling=enableInternal().finally(()=>{enabling=null;});return enabling;}
-export async function disable(){storyFinalizer?.dispose();storyFinalizer=null;storyCalls?.dispose();storySync?.dispose();groupHost?.dispose();socialHost?.cancel();if(enabling)await enabling;stopDiagnostics?.();stopDiagnostics=null;if(!active)return;active=false;bedtimeHost?.close();bedtimeHost=null;closeGame();renderEpoch++;cancelAnimationFrame(lineRaf);lineMedia?.removeEventListener('change',animateLines);document.removeEventListener('visibilitychange',animateLines);voiceWindowMessage=voiceWindowTail=null;playbackMessage=selectedMessage=dialogueMessage=null;dialogueRevision++;dialogueChoices.clear();healed.clear();player.stop();clearPrompts();for(const [source,event,fn] of listeners)source.removeListener(event,fn);listeners.length=0;observer?.disconnect();clearTimeout(renderTimer);renderTimer=0;document.removeEventListener('click',click,true);document.removeEventListener('keydown',keyUnlock,true);document.removeEventListener('visibilitychange',flushSync);watchPanelLayout(false);document.querySelector('#myphone-extension-entry')?.remove();document.querySelector('#myphone-wand-entry')?.remove();floating?.destroy();floating=null;document.querySelectorAll('[data-myphone-owned="toolbar"]').forEach(el=>el.remove());panel?.remove();panel=frame=null;delete globalThis.__myPhoneAppPanelBridge;storyTools?.dispose();storyTools=null;vnHost?.dispose();vnHost=null;pictures=null;delete globalThis.myPhoneApp;chats=null;momentsHost=null;wardrobeHost=null;generatorHost=null;appsHost=null;assistantHost?.close();assistantHost=null;songHost=null;musicHost?.close();musicHost=null;musicIsland?.dispose();musicIsland=null;voiceIsland?.dispose();voiceIsland=null;momentsWatch?.dispose();momentsWatch=null;noteIsland?.dispose();noteIsland=null;callHost?.dispose();callHost=null;memoryHost?.close();memoryHost=null;voiceHost=null;soundHost?.close();soundHost=null;pendingDraw=null;await backend.close();rerender();}
+export async function disable(){storyFinalizer?.dispose();storyFinalizer=null;storyCalls?.dispose();storySync?.dispose();groupHost?.dispose();socialHost?.cancel();if(enabling)await enabling;stopDiagnostics?.();stopDiagnostics=null;if(!active)return;active=false;journalHost?.dispose();journalHost=null;bedtimeHost?.close();bedtimeHost=null;closeGame();renderEpoch++;cancelAnimationFrame(lineRaf);lineMedia?.removeEventListener('change',animateLines);document.removeEventListener('visibilitychange',animateLines);voiceWindowMessage=voiceWindowTail=null;playbackMessage=selectedMessage=dialogueMessage=null;dialogueRevision++;dialogueChoices.clear();healed.clear();player.stop();clearPrompts();for(const [source,event,fn] of listeners)source.removeListener(event,fn);listeners.length=0;observer?.disconnect();clearTimeout(renderTimer);renderTimer=0;document.removeEventListener('click',click,true);document.removeEventListener('keydown',keyUnlock,true);document.removeEventListener('visibilitychange',flushSync);watchPanelLayout(false);document.querySelector('#myphone-extension-entry')?.remove();document.querySelector('#myphone-wand-entry')?.remove();floating?.destroy();floating=null;document.querySelectorAll('[data-myphone-owned="toolbar"]').forEach(el=>el.remove());panel?.remove();panel=frame=null;delete globalThis.__myPhoneAppPanelBridge;storyTools?.dispose();storyTools=null;vnHost?.dispose();vnHost=null;pictures=null;delete globalThis.myPhoneApp;chats=null;momentsHost=null;wardrobeHost=null;generatorHost=null;appsHost=null;assistantHost?.close();assistantHost=null;songHost=null;musicHost?.close();musicHost=null;musicIsland?.dispose();musicIsland=null;voiceIsland?.dispose();voiceIsland=null;momentsWatch?.dispose();momentsWatch=null;noteIsland?.dispose();noteIsland=null;callHost?.dispose();callHost=null;memoryHost?.close();memoryHost=null;voiceHost=null;soundHost?.close();soundHost=null;pendingDraw=null;await backend.close();rerender();}
 export const dispose=disable;
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',()=>enable().catch(e=>notice(e.message)),{once:true});else enable().catch(e=>notice(e.message));

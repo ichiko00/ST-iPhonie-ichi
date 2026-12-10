@@ -3,6 +3,7 @@
 // on-screen pad on a phone. Leaving the app pauses a game that runs by itself; coming back, a tap goes on.
 // Best scores are kept in this browser (ui/games/kit.js store).
 import {createView, esc, heading} from './common.js';
+import {icon} from './icons.js';
 import {store} from './games/kit.js';
 import {gameSounds} from './games/sound.js';
 import g2048 from './games/g2048.js';
@@ -20,11 +21,24 @@ import suika from './games/suika.js';
 import tower from './games/tower.js';
 import hop from './games/hop.js';
 
-// The ones the ads made famous first (三消叠叠乐, 挪车, 倒水 …), then the classics.
-export const GAMES = [stack3, parking, water, suika, tower, hop, g2048, snake, tetris, gomoku, mines, memory, slide, breakout];
+import minecart from './games/minecart.js';
+import fidget from './games/fidget.js';
+import plinko from './games/plinko.js';
+
+// Featured arcade & decompression games first, then casual hits and classics.
+export const GAMES = [minecart, fidget, plinko, stack3, parking, water, suika, tower, hop, g2048, snake, tetris, gomoku, mines, memory, slide, breakout];
+function installGameStyles(doc) {
+  if (doc.querySelector('[data-myphone-extra-games]')) return;
+  const style = doc.createElement('link');
+  style.rel = 'stylesheet';
+  style.href = new URL('./games-extra.css', import.meta.url).href;
+  style.dataset.myphoneExtraGames = '';
+  doc.head.append(style);
+}
 const scoreText = (game, n) => game.unit === '秒' ? `${n} 秒` : game.unit === '步' ? `${n} 步` : String(n);
 
 export function gamesApp(ctx) {
+  installGameStyles(ctx.doc);
   const v = createView(ctx, 'games'), best = store(ctx.win, detail => ctx.api.reportDiagnostic?.('小游戏', detail, 'warn')), keys = new ctx.win.AbortController(), sounds = gameSounds(ctx.win);
   let game = null, play = null, paused = false;
 
@@ -32,7 +46,9 @@ export function gamesApp(ctx) {
     v.draw(heading('小游戏', '', 'Arcade')
       + `<div class="game-list">${GAMES.map(g => {
         const b = best.best(g.id);
-        return `<button type="button" class="game-card" data-game="${g.id}" style="--g1:${g.colors[0]};--g2:${g.colors[1]}"><span class="game-icon" aria-hidden="true">${g.icon}</span><strong>${esc(g.name)}</strong><small>${b ? `${g.lower ? '最好' : '最高'} ${esc(scoreText(g, b))}` : esc(g.note)}</small></button>`;
+        const [top, bottom] = g.colors || [g.accentLight, g.accent];
+        const artwork = g.art ? icon(g.icon) + `<span class="game-art">${esc(g.art)}</span>` : g.icon;
+        return `<button type="button" class="game-card" data-game="${g.id}" style="--g1:${top};--g2:${bottom}"><span class="game-icon" aria-hidden="true">${artwork}</span><strong>${esc(g.name)}</strong><small>${b ? `${g.lower ? '最好' : '最高'} ${esc(scoreText(g, b))}` : esc(g.note)}</small></button>`;
       }).join('')}</div>`
       + '<p class="hint game-foot">离线就能玩，最高分记在这个浏览器里。</p>');
   }
@@ -54,18 +70,28 @@ export function gamesApp(ctx) {
     play = game.make({doc: ctx.doc, win: ctx.win, host, saved, api: {
       /** A sound of the game (ui/games/sound.js), when sound is on. */
       sound: (name, options) => sounds.play(name, options),
-      score: n => { const el = v.root.querySelector('[data-game-score]'); if (el) el.textContent = scoreText(game, n); },
+      score: n => {
+        const el = v.root.querySelector('[data-game-score]');
+        if (el) el.textContent = scoreText(game, n);
+        if (game.continuous && best.offer(game.id, n, {lower: !!game.lower})) {
+          const b = v.root.querySelector('[data-game-best]');
+          if (b) b.textContent = scoreText(game, n);
+        }
+      },
       /** The game ended: the score is offered as a best; the card says so. win: it was won (not lost). */
-      over: ({score = 0, win = false, text = '', goOn = false} = {}) => {
+      over: ({score = 0, win = false, text = '', goOn = false, inline = false} = {}) => {
         const record = best.offer(game.id, score, {lower: !!game.lower});
         sounds.play(record || win ? 'win' : 'lose');
         const el = v.root.querySelector('[data-game-over]');
-        if (!el) return;
-        el.innerHTML = `<div class="game-over-card"><strong>${record ? '新纪录！' : win ? '赢啦！' : '游戏结束'}</strong>${text ? `<p>${esc(text)}</p>` : ''}${score ? `<p class="game-over-score">${esc(scoreText(game, score))}</p>` : ''}<div class="actions">${goOn ? '<button type="button" class="secondary" data-action="game-go-on">接着玩</button>' : ''}<button type="button" class="primary" data-action="game-restart">再来一局</button></div></div>`;
-        el.hidden = false;
+        if (el && !inline) {
+          el.innerHTML = `<div class="game-over-card"><strong>${record ? '新纪录！' : win ? '赢啦！' : '游戏结束'}</strong>${text ? `<p>${esc(text)}</p>` : ''}${score ? `<p class="game-over-score">${esc(scoreText(game, score))}</p>` : ''}<div class="actions">${goOn ? '<button type="button" class="secondary" data-action="game-go-on">接着玩</button>' : ''}<button type="button" class="primary" data-action="game-restart" data-game-replay>再来一局</button></div></div>`;
+          el.hidden = false;
+        }
         if (record) { const b = v.root.querySelector('[data-game-best]'); if (b) b.textContent = scoreText(game, score); }
         best.keep(game.id, null);
+        return record;
       },
+      hideOver: () => { const el = v.root.querySelector('[data-game-over]'); if (el) el.hidden = true; },
     }});
     // A game that runs by itself waits for 继续 when it was left off.
     if (saved && game.live) { paused = true; showPause('上一局还没玩完'); }
@@ -98,7 +124,7 @@ export function gamesApp(ctx) {
   }, {signal: keys.signal});
   ctx.doc.addEventListener('keyup', e => { if (play && !paused) play.keyup?.(e); }, {signal: keys.signal});
 
-  v.back = () => { if (!game) return false; close(); renderList(); return true; };
+  v.back = () => { if (!game) return false; if (play?.back?.()) return true; close(); renderList(); return true; };
   v.leave = () => { if (play?.pause && play.pause() !== false && game?.live) { paused = true; showPause(); } persist(); };
   // After each move (a tap, a key) the game is kept, so a reload or another device-day goes on from here.
   const later = () => ctx.win.setTimeout(persist, 0);

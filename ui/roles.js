@@ -1,9 +1,10 @@
 import {voicePoolCard} from './voice-pool-card.js';
-import {createView, esc, engines, btn, field, input, select, textArea, heading, help, groupTitle, plate, avatar, languageField, languageName, typedLanguages} from './common.js';
+import {createView, esc, engines, btn, field, input, select, textArea, heading, help, groupTitle, plate, avatar, languageField, languageName, typedLanguages, menu} from './common.js';
 import {swipeRow, mountSwipeList} from './swipe-list.js';
 import {layerSort} from './layer-sort.js';
 import {layerTree} from '../core/layers.js';
 import {lookTest} from '../core/draw.js';
+import {activeAppearancePreset, addAppearancePreset, deleteAppearancePreset, renameAppearancePreset, selectAppearancePreset, syncActiveAppearancePreset} from '../core/routes.js';
 import {voiceFromLink} from '../core/custom-voice.js';
 import {pickPicture} from './draw-images.js';
 import {VOICE_GENDERS, VOICE_AGES, normalizeVoiceTags,filterVoicePool,poolLine, readPoolFile, poolFile, guessVoice} from '../core/auto-voice.js';
@@ -234,6 +235,7 @@ export function rolesApp(ctx) {
         <details data-group="role-persona"><summary>角色资料<small class="fold-note">${r.persona?.trim() ? r.persona.trim().length + ' 字' : '没写（读角色卡）'}</small></summary><div class="fold-body">${field('角色资料', textArea('persona', r.persona || '', 'rows="4" maxlength="4000" placeholder="例如：Hina，17 岁，学生会会长，嘴硬心软，和小春是青梅竹马"'), '聊天、论坛、朋友圈、查手机和电话写这个人时用的资料：身份、性格、说话方式、和谁是什么关系。\n\n酒馆里有这个人的角色卡时，不写也会读角色卡；写了就用这里的。没出场过、也没有角色卡的人（比如只在别的卡里出现的），在这里写几句，模型就不用凭空猜了。世界书照常按名字去找，最近的剧情也一直会带上。')}</div></details>
         <details data-group="role-look"><summary>外貌 tag<small class="fold-note">${esc(r.appearance?.trim() ? r.appearance.trim().slice(0, 24) : '没写')}${r.negative?.trim() ? ' · 有固定负面' : ''}${r.ref ? ' · 有参考图' : ''}</small></summary><div class="fold-body">${field('外貌 tag', textArea('appearance', r.appearance || '', 'class="code" rows="3" placeholder="例如 1girl, long silver hair, blue eyes, slender"'), '这个角色入画时会自动补上这些 tag，让长相保持一致。写英文 danbooru tag，逗号分隔，只写不会变的特征：1girl 或 1boy、发型发色、瞳色、体型、显眼的特征；衣服、表情、动作让模型按剧情写。已有作品里的角色，把识别 tag 放最前，比如 hatsune miku (vocaloid)。\n\n新角色第一次入画时，模型写的外貌会自动填到这里，可以随时改。')}
           ${field('固定负面', textArea('negative', r.negative || '', 'class="code" rows="2" maxlength="1000" placeholder="例如 glasses, short hair, freckles"'), '这个角色每次入画都不要出现的 tag，写总被画错的地方。\n\nNovelAI V4 以后这是这个人自己的负面；V3 和 ComfyUI 没有分人的负面，会合进整张图的。多人同框时，性别和人数类的词会自动去掉，不然会把别人也压掉。GPT 生图不读负面。')}
+          <div class="setting-row"><span>外貌方案</span>${btn('role-looks', esc(activeAppearancePreset(r)?.name || '管理外貌方案') + icon('next'), 'chip-button')}</div>
           <div class="actions role-try">${btn('role-try', icon('paint') + '试画一张', 'secondary')}${help('用现在写的外貌和负面、在用的画风画一张半身像，看看对不对，不用先保存。图也会存进相册。要扣 Anlas 或花钱时会先问。')}</div>
           ${tried && tried.id === (r.id || 'new') ? `<div class="role-tried"><img src="${esc(tried.url)}" alt="试画的图"></div>` : ''}
           ${refField(r)}</div></details>
@@ -405,10 +407,53 @@ export function rolesApp(ctx) {
   v.on('change', 'select[data-field]', el => { current[el.dataset.field] = el.value; changed(); if (el.dataset.field === 'model' && current.engine === 'mimo') render(); });
   // A 参考图 whose files are gone (another tavern, a backup without them) shows as none.
   v.root.addEventListener('error', e => { if (e.target.matches?.('.role-ref img')) e.target.remove(); }, true);
+  async function roleLooks() {
+    const draft = current;
+    const options = (draft.appearances || []).map(p => ({
+      key: p.id, icon: p.id === draft.activeAppearance ? 'check' : 'next', label: p.name
+    }));
+    const id = await menu(ctx, '外貌方案', [
+      ...options, {key: 'new', icon: 'add', label: '将当前外貌存为新方案'},
+    ]);
+    if (!id || current !== draft) return;
+    const target = draft.appearances?.find(p => p.id === id);
+    const choice = id === 'new' ? 'new' : target && await menu(ctx, target.name, [
+      {key:'use', icon:'check', label:'使用这套外貌'},
+      {key:'name', icon:'edit', label:'重命名'},
+      {key:'delete', icon:'trash', label:'删除', danger:true},
+    ]);
+    if (!choice || current !== draft) return;
+    const changedLook = () => { render(); changed(); };
+    if (choice === 'use') { selectAppearancePreset(draft, id); changedLook(); return; }
+    if (choice === 'delete') {
+      if (await ctx.confirm('删除外貌方案？', `「${target.name}」会在保存角色时移除。`) && current === draft) {
+        deleteAppearancePreset(draft, id);
+        // Explicit empty values overwrite the saved role when the final preset was removed.
+        draft.appearances ??= [];
+        draft.activeAppearance ??= '';
+        changedLook();
+      }
+      return;
+    }
+    const d = ctx.dialog(choice === 'new' ? '存为外貌方案' : '重命名外貌方案',
+      `${field('方案名称', input('look-name', target?.name || '', 'text', 'maxlength="40"'))}<div class="actions">${btn('look-save', '确定', 'primary')}</div>`);
+    d.body.addEventListener('click', event => {
+      if (!event.target.closest('[data-action=look-save]') || current !== draft) return;
+      const name = d.body.querySelector('[data-field=look-name]').value.trim();
+      try {
+        if (!name) throw Error('请填写方案名称');
+        if (choice === 'new') addAppearancePreset(draft, {name, copyCurrent:true});
+        else renameAppearancePreset(draft, id, name);
+        d.close(); changedLook();
+      } catch (error) { ctx.notify(error.message, {error:true}); }
+    });
+  }
+
   v.on('click', '[data-action]', async el => {
     switch (el.dataset.action) {
       case 'add-role': create(); break;
       case 'role-filter': filter = filter === el.dataset.key ? '' : el.dataset.key; swipe?.done(); for (const b of v.root.querySelectorAll('[data-action=role-filter]')) b.setAttribute('aria-pressed', String(b.dataset.key === filter)); paintRows(); break;
+      case 'role-looks': await roleLooks(); break;
       case 'role-try': await tryLook(el); break;
       case 'role-ref-pick': { const blob = await pickPicture(ctx, api, '选一张参考图'); if (blob) await putRef(el, blob); break; }
       case 'role-ref-tried': if (tried?.blob) await putRef(el, tried.blob); break;
@@ -431,7 +476,7 @@ export function rolesApp(ctx) {
           for (const x of twins) { api.deleteRoute(x.id); drafts.delete(x.id); }
         }
         const previous = current.id || 'new', wasNew = !current.id;
-        current = api.saveRoute(current);
+        current = api.saveRoute(syncActiveAppearancePreset(current));
         if (tried?.id === previous) tried.id = current.id;
         drafts.delete(previous);
         drafts.set(current.id, current);

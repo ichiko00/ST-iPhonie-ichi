@@ -60,7 +60,7 @@ const infoHTML = info => Array.isArray(info)
  * actions: [{label, danger?, run(index)}] extra buttons; `run` may return a promise; the viewer closes after an
  * action unless it returns false. label: words, or label(index) for words that follow the picture shown (收藏 / 已收藏).
  */
-export function openImageViewer({doc = document, src, alt = '', actions = [], from = null, info = null, gallery = null, caption = ''}) {
+export function openImageViewer({doc = document, src, alt = '', actions = [], from = null, info = null, gallery = null, caption = '', expand = null}) {
   actions = actions.filter(Boolean);
   const win = doc.defaultView;
   if (!doc.getElementById(STYLE_ID)) {
@@ -91,9 +91,26 @@ export function openImageViewer({doc = document, src, alt = '', actions = [], fr
   const paintActions = () => actions.forEach((a, i) => { root.querySelector(`[data-action="${i}"]`).textContent = typeof a.label === 'function' ? a.label(index) : a.label; });
   paintActions();
   doc.body.append(root);
+  let expanded = false;
+  if (expand) {
+    try { expanded = expand(true) === true; } catch { /* the standalone viewer still opens */ }
+  }
 
   let s = 1, tx = 0, ty = 0, fit = 1, base = 1, closed = false, opened = false, chrome = true, tapTimer = 0, wheelTimer = 0;
-  let start = from?.getBoundingClientRect?.();
+  let start = expand ? null : from?.getBoundingClientRect?.();
+  let nativeFull = false;
+  const onFullscreen = () => {
+    if (doc.fullscreenElement === root) nativeFull = true;
+    else if (nativeFull) close();
+  };
+  if (expand && !doc.fullscreenElement && doc.fullscreenEnabled && root.requestFullscreen) {
+    doc.addEventListener('fullscreenchange', onFullscreen);
+    try {
+      Promise.resolve(root.requestFullscreen()).then(() => {
+        if (closed && doc.fullscreenElement === root) return doc.exitFullscreen?.();
+      }).catch(() => {});
+    } catch { /* panel expansion is still available */ }
+  }
   const first = index;
   const pointers = new Map();
   let gesture = null, lastTap = null;
@@ -180,7 +197,10 @@ export function openImageViewer({doc = document, src, alt = '', actions = [], fr
     if (closed) return;
     closed = true;
     win.clearTimeout(tapTimer); win.clearTimeout(wheelTimer);
+    doc.removeEventListener('fullscreenchange', onFullscreen);
+    if (doc.fullscreenElement === root) Promise.resolve(doc.exitFullscreen?.()).catch(() => {});
     root.remove();
+    if (expanded) { try { expand(false); } catch { /* phone closed */ } }
     win.removeEventListener('resize', onResize);
     doc.removeEventListener('keydown', onKey, true);
     if (focus?.isConnected) focus.focus?.({preventScroll: true});

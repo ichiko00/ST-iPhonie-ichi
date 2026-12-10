@@ -19,7 +19,7 @@ const IDLE = 120000;   // not reading any more after two minutes without a touch
 export function bookshelfApp(ctx) {
   const {api, win, doc} = ctx, v = createView(ctx, 'bookshelf');
   let books = [], book = null, reader = null, chapter = null, page = 0, pages = 1, epoch = 0, album = null, busy = false, noteBusy = false, resize = null;
-  let stage = null, filter = ALL, importing = null, lastPosition = null;
+  let stage = null, filter = ALL, importing = null, lastPosition = null, theater = null, theaterFull = false;
   let picking = null, mark = new Set();              // 多选
   let session = null, activeAt = 0;                  // reading time (0.9.52)
   const urls = new Set(), covers = new Map();
@@ -33,6 +33,7 @@ export function bookshelfApp(ctx) {
     if (stats && book) api.updateReadingBook(book.id, {stats}).catch(() => {});
     lastPosition = null; epoch++; resize?.disconnect(); resize = null;
     const a = album; album = null; a?.close();
+    const show = theater; theater = null; show?.close({silent:true}); releaseTheaterFull();
     stage?.remove(); stage = null;
     reader = null; chapter = null; clearURLs();
   }
@@ -347,7 +348,58 @@ export function bookshelfApp(ctx) {
     for (const el of blocks) el.classList.remove('reading-mark');
     for (const h of picks) blocks[h.para]?.classList.add('reading-mark');
   }
-  const STAGE_ACTIONS = {shelf: () => shelf().catch(fail), settings: () => settings(), toc: () => contents(), bookmark: () => bookmark().catch(fail), chat: () => chatPanel()};
+  function chapterParasFromHtml(html) {
+    const parsed = new win.DOMParser().parseFromString(String(html || ''), 'text/html');
+    const nodes = [...parsed.body.children];
+    const list = (nodes.length ? nodes : [parsed.body]).map(el => String(el.textContent || '').trim()).filter(Boolean);
+    return list.length ? list : String(parsed.body.textContent || '').split(/\n+/).map(s => s.trim()).filter(Boolean);
+  }
+  function releaseTheaterFull() {
+    if (!theaterFull) return;
+    theaterFull = false;
+    api.panelFull?.(false);
+  }
+  async function launchTheater() {
+    if (!book || !reader || book.type === 'comic' || theater) return;
+    const targetBookId = book.id;
+    const {openBookTheater} = await import('./book-theater.js');
+    if (!book || !reader || book.id !== targetBookId || theater || v.disposed) return;
+    const hostEl = v.root.closest('.screen') || stage || v.root;
+    const startIdx = book.position.chapter || 0;
+    const curParas = blocks.length
+      ? blocks.map(el => String(el.textContent || '').trim()).filter(Boolean)
+      : chapterParasFromHtml(chapter?.html || '');
+    const startPara = Math.max(0, Math.min(Math.max(0, curParas.length - 1), visiblePara()));
+    theater = openBookTheater({
+      win, doc, host: hostEl, api,
+      bookTitle: book.title,
+      chapterIndex: startIdx,
+      chapterCount: book.chapters.length,
+      initialChapter: {title: book.chapters[startIdx]?.title || book.title, paras: curParas},
+      startPara,
+      isFull: () => theaterFull,
+      onToggleFull: api.panelFloating?.() ? () => { theaterFull = !!api.panelFull?.(!theaterFull); } : null,
+      loadChapter: async idx => {
+        if (!reader || book?.id !== targetBookId || idx < 0 || idx >= book.chapters.length) return null;
+        const ch = await reader.chapter(idx);
+        if (!reader || book?.id !== targetBookId) return null;
+        return {title: book.chapters[idx]?.title || book.title, paras: chapterParasFromHtml(ch.html)};
+      },
+      onProgress: ({chapterIndex, fraction}) => {
+        if (!book || book.id !== targetBookId) return;
+        book.position = {chapter: chapterIndex, fraction};
+        api.updateReadingBook(targetBookId, {position: book.position, lastRead: Date.now()}).catch(() => {});
+      },
+      onExit: ({chapterIndex, fraction}) => {
+        theater = null;
+        releaseTheaterFull();
+        if (!v.disposed && reader && book?.id === targetBookId) {
+          showChapter(chapterIndex, fraction).catch(fail);
+        }
+      },
+    });
+  }
+  const STAGE_ACTIONS = {shelf: () => shelf().catch(fail), settings: () => settings(), toc: () => contents(), bookmark: () => bookmark().catch(fail), theater: () => launchTheater().catch(fail), chat: () => chatPanel()};
   function openStage(html) {
     if (!stage) {
       stage = doc.createElement('section');
@@ -373,7 +425,7 @@ export function bookshelfApp(ctx) {
     book.position = {chapter: index, fraction}; chapter = await reader.chapter(index); if (token !== epoch) return;
     if (book.type === 'comic' && book.settings.mode === 'pages') { stage?.remove(); stage = null; await comic(index); return; }
     const s = book.settings, hidden = stage?.querySelector('.reading-reader')?.classList.contains('reading-hidden');
-    openStage(`<section class="reading-reader${hidden ? ' reading-hidden' : ''}" data-paper="${esc(s.theme)}" data-mode="${esc(s.mode)}" data-effect="${esc(effectOf(s.effect))}" style="--read-size:${s.size}px;--read-line:${s.line};--read-margin:${s.margin}px;--read-font:${s.font}"><header class="reading-bar"><button data-action="shelf" aria-label="返回书架">${icon('back')}</button><span>${esc(book.title)}</span><button data-action="settings" aria-label="阅读设置">${icon('settings')}</button></header><div class="reading-page" tabindex="0"><article class="reading-content">${chapter.html}</article></div><div class="reading-folio" aria-hidden="true"><span data-folio-title>${esc(book.chapters[index]?.title || '')}</span><span data-folio-page></span></div><footer class="reading-bottom"><small data-reading-count></small><input aria-label="阅读进度" data-reading-progress type="range" min="0" max="100" step="0.01"><nav><button data-action="toc">${icon('book')}目录</button><button data-action="bookmark">${icon('star')}书签</button><button data-action="chat">${icon('chat')}一起看</button></nav></footer></section>`);
+    openStage(`<section class="reading-reader${hidden ? ' reading-hidden' : ''}" data-paper="${esc(s.theme)}" data-mode="${esc(s.mode)}" data-effect="${esc(effectOf(s.effect))}" style="--read-size:${s.size}px;--read-line:${s.line};--read-margin:${s.margin}px;--read-font:${s.font}"><header class="reading-bar"><button data-action="shelf" aria-label="返回书架">${icon('back')}</button><span>${esc(book.title)}</span><button data-action="settings" aria-label="阅读设置">${icon('settings')}</button></header><div class="reading-page" tabindex="0"><article class="reading-content">${chapter.html}</article></div><div class="reading-folio" aria-hidden="true"><span data-folio-title>${esc(book.chapters[index]?.title || '')}</span><span data-folio-page></span></div><footer class="reading-bottom"><small data-reading-count></small><input aria-label="阅读进度" data-reading-progress type="range" min="0" max="100" step="0.01"><nav><button data-action="toc">${icon('book')}目录</button><button data-action="bookmark">${icon('star')}书签</button>${book.type === 'comic' ? '' : `<button data-action="theater">${icon('play')}剧场</button>`}<button data-action="chat">${icon('chat')}一起看</button></nav></footer></section>`);
     const pane = $('.reading-page'); content = $('.reading-content');
     // Each block gets its number: 书摘 and notes remember where they sit by it (0.9.52).
     blocks = [...content.children];
@@ -489,8 +541,10 @@ export function bookshelfApp(ctx) {
   v.on('click', '[data-more]', el => more(el.dataset.more).catch(fail));
   v.on('click', '[data-shelf]', el => { filter = el.dataset.shelf; shelf().catch(fail); });
   v.on('click', '[data-action]', el => ({import: importFiles, 'pick-start': () => { picking = 'pick'; mark.clear(); shelf().catch(fail); }, 'pick-done': () => { picking = null; mark.clear(); shelf().catch(fail); }, 'pick-shelf': shelfPicked, 'pick-delete': deletePicked, shelf: () => shelf().catch(fail)})[el.dataset.action]?.());
-  v.back = () => { if (!book) return false; shelf().catch(fail); return true; }; v.refresh = () => { if (!book) shelf().catch(fail); }; v.edit = id => open(id).catch(fail);
+  v.back = () => { if (theater && !theater.closed) { theater.close(); return true; } if (!book) return false; shelf().catch(fail); return true; }; v.refresh = () => { if (!book) shelf().catch(fail); }; v.edit = id => open(id).catch(fail);
   const dispose = v.dispose; v.dispose = () => { leave(); dispose(); };
+  v.suspend = () => { theater?.pause(); };
+  v.resume = () => { theater?.resume(); };
   v.leave = () => { leave(); book = null; };
   shelf().catch(fail);
   return v;

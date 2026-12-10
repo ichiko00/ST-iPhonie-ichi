@@ -1,6 +1,7 @@
 // What the plugin understands of a ComfyUI workflow, so that nobody has to edit one by hand: the forms a workflow comes
 // in (API JSON, the editor's own JSON, a picture ComfyUI saved), which node takes the prompt, the size, the steps…,
 // every node's values for the phone, and switching nodes off. Pure: no requests and no settings here.
+import {isLoraManager, managerLoraEntries} from './comfy-loras.js';
 export const isLink = v => Array.isArray(v) && v.length === 2 && (typeof v[0] === 'string' || typeof v[0] === 'number') && Number.isInteger(v[1]) && v[1] >= 0;
 const isGraph = data => !!data && typeof data === 'object' && !Array.isArray(data) && Object.values(data).some(n => n && typeof n === 'object' && typeof n.class_type === 'string');
 const graphOf = text => { const graph = typeof text === 'string' ? JSON.parse(text) : text; if (!graph || typeof graph !== 'object' || Array.isArray(graph)) throw Error('工作流格式不对'); return graph; };
@@ -383,6 +384,17 @@ export function mapWorkflow(text, {prompt} = {}) {
 
 // ---------- every node, for the phone ----------
 const LORA_TYPES = new Set(['LoraLoader', 'LoraLoaderModelOnly']);
+export function summarizeComfyImport(text) {
+  const nodes = Object.values(graphOf(text)).filter(node => typeof node?.class_type === 'string');
+  const managers = nodes.filter(isLoraManager);
+  const entries = managers.flatMap(managerLoraEntries);
+  return {
+    nodeCount: nodes.length,
+    standardLoraCount: nodes.filter(node => LORA_TYPES.has(node.class_type)).length,
+    hasLoraManager: managers.length > 0,
+    managerLoraCount: entries.filter(entry => typeof entry?.name === 'string' && entry.name.trim()).length,
+  };
+}
 const OUTPUT = /save|preview|comparer/i;
 const IMAGE_KEYS = /^(images?|image_\w+|pixels)$/;
 const consumers = (graph, id) => Object.entries(graph).flatMap(([other, n]) => Object.entries(n?.inputs || {}).filter(([, v]) => isLink(v) && String(v[0]) === id).map(([key, v]) => ({id: other, key, port: v[1]})));
