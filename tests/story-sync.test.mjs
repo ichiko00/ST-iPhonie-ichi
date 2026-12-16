@@ -19,6 +19,25 @@ test('reroll removes only prior version and asks for delivery of unseen new vers
 test('switching back restores old text and media with fresh IDs while preserving standalone conversation',()=>{const f=start();f.result.rows[0].messages[1].photoId='photo-kept';f.ctx.chat[0].mes=B;let r=reconcileStoryRows(f.result.rows,f.result.archives,f.snap());const next=f.snap().sources[0];r.rows[0].messages.push(msg('new',next,4));r=reconcileStoryRows(r.rows,r.archives,f.snap());f.ctx.chat[0].mes=A;r=reconcileStoryRows(r.rows,r.archives,f.snap());assert.deepEqual(r.rows[0].messages.map(m=>m.text),['独立发言','old','我已回复过']);assert.notEqual(r.rows[0].messages[1].id,'old');assert.equal(r.rows[0].messages[1].photoId,'photo-kept');assert.equal(r.needsDelivery.length,0)});
 test('source edit that removes the phone block removes old phone messages without creating replacements',()=>{const f=start();f.ctx.chat[0].mes='这一版没有手机内容';const r=reconcileStoryRows(f.result.rows,f.result.archives,f.snap());assert.deepEqual(r.rows[0].messages.map(m=>m.id),['user','manual']);assert.equal(r.needsDelivery.length,0)});
 test('repeated sync does not duplicate source messages or reorder manual messages',()=>{const f=start();const r=reconcileStoryRows(f.result.rows,f.result.archives,f.snap());assert.deepEqual(r.rows[0].messages,f.result.rows[0].messages);assert.equal(r.changed.length,0)});
+test('an old floor edited outside its phone block retains the same delivered messages',()=>{
+ const f=start(), previous=f.result.rows[0].messages[1], chat=f.ctx.chat;
+ previous.photoId='already-drawn';
+ previous.kind='photo';
+ // Existing archives stored the legacy hash before phoneVer was added.
+ delete f.result.archives[0].source.variants[0].phoneVer;
+ chat[0].mes='改过的正文。'+A;
+ chat.push({name:'A',send_date:'later',mes:'下一轮没有手机消息'});
+ const snap=f.snap(), refs=snap.sources;
+ const r=reconcileStoryRows(f.result.rows,f.result.archives,snap);
+ assert.deepEqual(r.needsDelivery,[]);
+ assert.deepEqual(r.removed,[]);
+ assert.deepEqual(r.rows[0].messages[1],{...previous,storyVer:refs[0].ver});
+ assert.doesNotThrow(()=>validateStoryArchives(r.archives));
+ chat[0].mes=A;
+ const back=reconcileStoryRows(r.rows,r.archives,f.snap());
+ assert.deepEqual(back.rows[0].messages[1],previous);
+ assert.deepEqual(back.needsDelivery,[]);
+});
 test('uniquely provable legacy source is migrated without deleting or duplicating messages',()=>{const f=setup(),v=f.snap();const legacy={id:'L',from:'A',kind:'text',text:'旧版消息',at:1,story:'chat1|0',storyVer:legacyPhoneHash(phoneContent(A))};const r=reconcileStoryRows([row([legacy])],[],v);assert.equal(r.rows[0].messages[0].story,v.sources[0].story);assert.equal(r.needsDelivery.length,0)});
 test('ambiguous legacy phone content is left unchanged instead of guessed',()=>{const f=setup();f.ctx.chat.push({name:'A',send_date:'later',mes:A});const legacy={id:'L',from:'A',kind:'text',text:'old',at:1,story:'chat1|0',storyVer:legacyPhoneHash(phoneContent(A))};const r=reconcileStoryRows([row([legacy])],[],f.snap());assert.equal(r.rows[0].messages[0].story,'chat1|0')});
 test('other tavern chat sources are never deleted',()=>{const f=start();f.result.rows[0].messages.push({id:'other',from:'B',kind:'text',text:'别的正文',story:'mp2:other/floor',storyVer:'x'});f.ctx.chat=[];const r=reconcileStoryRows(f.result.rows,f.result.archives,f.snap(),{allowEmpty:true});assert.ok(r.rows[0].messages.some(m=>m.id==='other'))});
@@ -28,11 +47,27 @@ test('portable archive notes split large versions and validate chunk completenes
 test('archive source mismatch rejects import before any writes',()=>{const f=start();f.result.archives[0].versions[f.source.ver].messages[0].message.story='wrong';assert.throws(()=>validateStoryArchives(f.result.archives),/不匹配/)});
 test('actual original iPhonie can read and rewrite backup with stable source fields and archive notes',async()=>{const f=start(),library=attachStoryNotes({},f.result.archives);const backup=await writeBackup({chats:f.result.rows,library});const base=(process.env.IPHONIE_UPSTREAM_DIR||(process.env.APPDATA+'/com.tauritavern.client/data/extensions/third-party/ST-iPhonie'))+'/';const old=await import(pathToFileURL(base+'core/backup.js').href);const loaded=await old.readBackup(backup);assert.equal(loaded.chats[0].messages[1].story,f.source.story);const next=await old.writeBackup({chats:loaded.chats,library:loaded.library});const returned=await readBackup(next);assert.deepEqual(returned.storyArchives,f.result.archives);assert.equal(returned.chats[0].messages[1].story,f.source.story)});
 import {createStorySync} from '../host-story-sync.js';
-function coordinatorFixture(){const f=setup();let rows=[row([])],archives=[],calls=0;const listeners=new Set();
+function coordinatorFixture(){const f=setup();let rows=[row([])],archives=[],calls=0;const listeners=new Set(),notifications=[];
  const backend={chats:{exportThreads:async()=>structuredClone(rows),get:async id=>structuredClone(rows.find(r=>r.id===id)),syncStory:async(s,o)=>{const r=reconcileStoryRows(rows,archives,s,o);rows=r.rows;archives=r.archives;return{changed:r.changed.map(t=>t.id),removed:r.removed,needsDelivery:r.needsDelivery,warnings:r.warnings}},markStoryDelivered:async src=>{const d=archives.find(a=>a.story===src.story);d.versions[src.ver].delivered=true;}},emit:(type,data)=>{for(const fn of listeners)fn({type,...data})},subscribe:fn=>{listeners.add(fn);return()=>listeners.delete(fn)}};
- const timeline=createStorySync({context:()=>f.ctx,backend,deliver:async(index,{source})=>{calls++;rows[0].messages.push(msg('generated'+calls,source,10+calls));return 1;}});
- return{...f,timeline,backend,rows:()=>rows,archives:()=>archives,calls:()=>calls};}
+ const timeline=createStorySync({context:()=>f.ctx,backend,deliver:async(index,{source,notify})=>{calls++;if(notify)notifications.push(index);rows[0].messages.push(msg('generated'+calls,source,10+calls));return 1;}});
+ return{...f,timeline,backend,rows:()=>rows,archives:()=>archives,calls:()=>calls,notifications};}
 test('host coordinator delivers a new version once and restores old version without a model request',async()=>{const f=coordinatorFixture();try{await f.timeline.sync();await f.timeline.sync();assert.equal(f.calls(),1);f.ctx.chat[0].mes=B;await f.timeline.sync();assert.equal(f.calls(),2);f.ctx.chat[0].mes=A;await f.timeline.sync();assert.equal(f.calls(),2);assert.equal(f.rows()[0].messages[0].text,'generated1');assert.notEqual(f.rows()[0].messages[0].id,'generated1');}finally{f.timeline.dispose()}});
+test('backfilled messages are stored without alerts when a newer floor has no phone block',async()=>{
+ const f=coordinatorFixture();
+ try{
+  f.ctx.chat.push({name:'A',send_date:'later',mes:'新正文'});
+  const backfill=await f.timeline.sync();
+  assert.equal(backfill.delivered,1);
+  assert.equal(backfill.newestDelivered,0);
+  assert.deepEqual(f.notifications,[]);
+  assert.equal(f.rows()[0].messages.length,1);
+  f.ctx.chat.push({name:'A',send_date:'more recent',mes:B});
+  const latest=await f.timeline.sync();
+  assert.equal(latest.newestDelivered,1);
+  assert.deepEqual(f.notifications,[2]);
+  assert.equal(f.rows()[0].messages.length,2);
+ }finally{f.timeline.dispose();}
+});
 test('coordinator delete event removes derived messages while keeping independent phone text',async()=>{const f=coordinatorFixture();try{await f.timeline.sync();f.rows()[0].messages.push({id:'standalone',kind:'text',from:'me',text:'保留',at:20});f.ctx.chat=[];await f.timeline.sync({allowEmpty:true});assert.deepEqual(f.rows()[0].messages.map(m=>m.id),['standalone']);}finally{f.timeline.dispose()}});
 test('debounced phone refresh does not override an explicit delete-all sync flag',async()=>{const f=coordinatorFixture();try{await f.timeline.sync();f.ctx.chat=[];f.timeline.schedule({allowEmpty:true});f.backend.emit('chat',{threadId:'T'});await new Promise(r=>setTimeout(r,250));assert.equal(f.rows()[0].messages.length,0);}finally{f.timeline.dispose()}});
 import {hydrateStoryMetadata} from '../core/story-sync.js';

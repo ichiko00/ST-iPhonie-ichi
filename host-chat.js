@@ -195,7 +195,7 @@ export function createChatHost({context, settings, backend, enabled = () => true
    * Stores a reply. A claim takes (or returns) the user's latest red packet or transfer that is still waiting,
    * and leaves a notice where it happened.
    */
-  async function settle(threadId, items, round = null) {
+  async function settle(threadId, items, round = null, {notify = true} = {}) {
     const thread = await backend.chats.get(threadId), taken = new Set(), out = [], posts = [];
     items = await backend.socialFilter(thread, items);
     if(thread.type==='group')items=items.filter(item=>groupCanSpeak(thread, item.from));
@@ -244,7 +244,7 @@ export function createChatHost({context, settings, backend, enabled = () => true
     if (cutting) { saved = await backend.chats.update(threadId, {friend: {by: 'them', at: Date.now(), requests: []}}); calling = null; refreshCuts(); }
     if (calling) setTimeout(() => {if ((!sourceItem||!timeline||timeline.current({story:sourceItem.story,ver:sourceItem.storyVer}))&&!backend.socialBlocked(calling.from,backend.socialScopeFor(thread))) onCall(calling.from, calling.reason,sourceItem?{story:sourceItem.story,ver:sourceItem.storyVer}:null);}, 1200);
     // (a moment after the group's own messages)
-    if (whispers.length) setTimeout(() => whisper(whispers).catch(error => backend.reportDiagnostic?.('聊天 · 私聊', error, 'warn')), 900);
+    if (whispers.length) setTimeout(() => whisper(whispers, {notify}).catch(error => backend.reportDiagnostic?.('聊天 · 私聊', error, 'warn')), 900);
     return saved;
   }
 
@@ -445,7 +445,7 @@ export function createChatHost({context, settings, backend, enabled = () => true
     return here || backend.chatMutate(null, () => backend.chats.create({type: 'dm', members: [name], ...backend.spaceTag()}));
   }
   /** What someone in a group said to the user alone (「[私聊]」): into their private chat, unread, with a note. */
-  async function whisper(items) {
+  async function whisper(items, {notify = true} = {}) {
     const byName = new Map();
     for (const item of items) byName.set(item.from, [...(byName.get(item.from) || []), {from: item.from, kind: 'text', text: item.text,...(item.story?{story:item.story,storyVer:item.storyVer}:{})}]);
     for (const [name, list] of byName) {
@@ -454,7 +454,7 @@ export function createChatHost({context, settings, backend, enabled = () => true
       // one who has deleted the user does not write to them; one the user blocked is held
       if (t.friend?.by === 'them' || backend.socialBlocked(name) || backend.socialWaiting(name)) continue;
       if (t.blocked) { await backend.holdMessages(t.id, list.map(heldOf)).catch(() => {}); continue; }
-      if (await arrive(t.id, list)) notice(`${name} 私聊了你`);
+      if (await arrive(t.id, list, null, {notify}) && notify) notice(`${name} 私聊了你`);
     }
   }
   /** The groups here the contact is in too (the two talked in last): their latest messages, for a private chat's request. */
@@ -467,14 +467,14 @@ export function createChatHost({context, settings, backend, enabled = () => true
     return parts.join('\n\n');
   }
   /** Messages that came to the phone: kept unread, said on the island, and photos drawn when that costs nothing. */
-  async function arrive(threadId, items, from = null) {
+  async function arrive(threadId, items, from = null, {notify = true} = {}) {
     const before = new Set((await backend.chats.get(threadId))?.messages.map(m => m.id) || []);
     if (from) items = items.map(item => ({...item, story: from.story, storyVer: from.ver}));
-    const saved = await backend.chatMutate(threadId, () => settle(threadId, items));
+    const saved = await backend.chatMutate(threadId, () => settle(threadId, items, null, {notify}));
     const fresh = (saved?.messages || []).filter(m => !before.has(m.id) && m.from !== 'me');
     for (const m of fresh) if (m.kind === 'photo' && !m.photoId && (m.imageTags || backend.drawReady?.())) drawPhoto(threadId, m.id).catch(() => {});
     const last = fresh.at(-1);
-    if (last) backend.emit('chat', {threadId, incoming: {from: last.from, text: last.text || '', kind: last.kind, count: fresh.length}});
+    if (notify && last) backend.emit('chat', {threadId, incoming: {from: last.from, text: last.text || '', kind: last.kind, count: fresh.length}});
     return fresh.length;
   }
   // With `every` set, the story has one phone synchronization turn in that many replies;
@@ -502,7 +502,7 @@ export function createChatHost({context, settings, backend, enabled = () => true
     if (!enabled()) return;
     const o = settings().chat.proactive || {};
     if (!o.on) { quiet = 0; return; }
-    const sent = synced?synced.delivered:await deliver(id);
+    const sent = synced?synced.newestDelivered:await deliver(id);
     if (sent) { quiet = 0; counted(); return; }
     if (!(o.every > 0) || ++quiet < o.every) return;
     quiet = 0;
@@ -511,7 +511,7 @@ export function createChatHost({context, settings, backend, enabled = () => true
    * What a story reply sent to the phone (<phone>) arrives, once per version of the reply: private messages (and
    * photos, money, calls, 朋友圈…) to each sender's chat, <phone group="…"> to that group. Returns how many arrived.
    */
-  async function deliver(id,{source=null}={}) {
+  async function deliver(id,{source=null,notify=true}={}) {
     if (!enabled()) return 0;
     if(timeline&&!source)return(await timeline.sync()).delivered;
     const ctx = context(), s = settings();
@@ -554,7 +554,7 @@ export function createChatHost({context, settings, backend, enabled = () => true
             if (!thread) continue;
             const members = new Set(thread.members.filter(n => known.has(n)));
             const items = parseChatReply(kept(part.text, members), {members: [...members].map(name => ({name, voice: false})), user: userName(), voiceFormat: '', voiceNames: [], stickers: s.chat.stickers || []});
-            try { const n = items.length ? await arrive(thread.id, items.filter(item => item.kind !== 'dm'), from) : 0; if (n) { sent += n; notice(`群「${thread.name}」有 ${n} 条新消息`); } } catch { /* not worth interrupting the story */ }
+            try { const n = items.length ? await arrive(thread.id, items.filter(item => item.kind !== 'dm'), from, {notify}) : 0; if (n) { sent += n; if(notify)notice(`群「${thread.name}」有 ${n} 条新消息`); } } catch { /* not worth interrupting the story */ }
           }
         }
         const items = blocks.flatMap(b => addressedPhoneLines(b, userName(), known, resolve).flatMap(line => parseChatReply(line, {members: people, user: userName(), voiceFormat: '', voiceNames: [], stickers: s.chat.stickers || []})));
@@ -567,7 +567,7 @@ export function createChatHost({context, settings, backend, enabled = () => true
             // Blocked by the user: a 好友申请 waits for an answer; anything else is held (拦截记录), without a word.
             if (thread.blocked) {
               const asks = list.filter(i => i.kind === 'request'), rest = list.filter(i => i.kind !== 'request').map(heldOf).filter(h => h.text);
-              if (asks.length) { const said = asks.map(i => i.text).filter(Boolean).join(' ') || `我是${name}`; await backend.friendRequest(thread.id, said); sent += 1; notice(`${name} 请求添加你为好友：${said.slice(0, 40)}`); }
+              if (asks.length) { const said = asks.map(i => i.text).filter(Boolean).join(' ') || `我是${name}`; await backend.friendRequest(thread.id, said); sent += 1; if(notify)notice(`${name} 请求添加你为好友：${said.slice(0, 40)}`); }
               if (rest.length) await backend.holdMessages(thread.id, rest).catch(() => {});
               continue;
             }
@@ -575,12 +575,12 @@ export function createChatHost({context, settings, backend, enabled = () => true
             if (thread.friend?.by === 'me') {
               const asked = list.filter(i => i.kind === 'request').map(i => i.text).filter(Boolean);
               const texts = asked.length ? asked : list.filter(i => ['text', 'voice'].includes(i.kind)).map(i => i.translation || i.text).filter(Boolean);
-              if (texts.length) { await backend.friendRequest(thread.id, texts.join(' ')); sent += 1; notice(`${name} 请求添加你为好友：${texts.join(' ').slice(0, 40)}`); }
+              if (texts.length) { await backend.friendRequest(thread.id, texts.join(' ')); sent += 1; if(notify)notice(`${name} 请求添加你为好友：${texts.join(' ').slice(0, 40)}`); }
               continue;
             }
             // They had deleted the user and text again: they added the user back.
             if (thread.friend?.by === 'them') { await backend.chats.update(thread.id, {friend: null}); await backend.chats.append(thread.id, [{from: 'me', kind: 'system', text: `${name}重新添加了你为好友`}]); refreshCuts(); }
-            const n = await arrive(thread.id, list, from); if (n) { sent += n; notice(`${name} 给你发来 ${n} 条消息`); }
+            const n = await arrive(thread.id, list, from, {notify}); if (n) { sent += n; if(notify)notice(`${name} 给你发来 ${n} 条消息`); }
           } catch { /* a failed delivery is not worth interrupting the story */ }
         }
       }

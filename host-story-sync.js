@@ -16,8 +16,17 @@ export function createStorySync({context,backend,deliver,notice=()=>{},persist=a
   const result=await backend.chats.syncStory(view,{allowEmpty});
   for(const id of result.changed){const after=await backend.chats.get(id),gone=(before.get(id)?.messages||[]).filter(m=>!(after?.messages||[]).some(n=>n.id===m.id));if(gone.length){backend.noteGone?.('chats',gone.map(m=>`${id}/${m.id}`));await backend.memoryAfterDelete?.(id,before.get(id),after).catch(()=>{});}backend.emit('chat',{threadId:id,storySync:true});}
   const warning=result.warnings.join('；');if(warning&&warning!==lastWarning){notice(warning);lastWarning=warning;}
-  let delivered=0;
-  if(deliverNew&&backend.settings?.chat?.proactive?.on!==false)for(const key of result.needsDelivery){const ref=view.sources.find(s=>s.story===key);if(closed||!enabled()||!current(ref))continue;delivered+=await deliver(ref.index,{source:ref})||0;if(!current(ref)){schedule({allowEmpty});continue;}await backend.chats.markStoryDelivered(ref);}
+  let delivered=0,newestDelivered=0;
+  if(deliverNew&&backend.settings?.chat?.proactive?.on!==false)for(const key of result.needsDelivery){
+    const ref=view.sources.find(s=>s.story===key);
+    if(!ref||closed||!enabled()||!current(ref))continue;
+    const notify=ref.story===snapshot()?.sources.at(-1)?.story;
+    const count=await deliver(ref.index,{source:ref,notify})||0;
+    delivered+=count;
+    if(notify)newestDelivered+=count;
+    if(!current(ref)){schedule({allowEmpty});continue;}
+    await backend.chats.markStoryDelivered(ref);
+  }
   // Capture exact generated IDs (and edits/media) so returning to a swipe restores the same messages.
   if(enabled()&&delivered&&snapshot()?.chatUid===view.chatUid){
     const prior=new Map((await backend.chats.exportThreads()).map(t=>[t.id,t]));
@@ -25,7 +34,7 @@ export function createStorySync({context,backend,deliver,notice=()=>{},persist=a
     for(const id of captured.changed){const after=await backend.chats.get(id),gone=(prior.get(id)?.messages||[]).filter(m=>!(after?.messages||[]).some(n=>n.id===m.id));if(gone.length){backend.noteGone?.('chats',gone.map(m=>`${id}/${m.id}`));await backend.memoryAfterDelete?.(id,prior.get(id),after).catch(()=>{});}backend.emit('chat',{threadId:id,storySync:true});}
   }
   if(result.removed.length)notice(`已随正文更新 ${result.removed.length} 条关联消息，独立手机聊天已保留`);
-  return{...result,delivered};
+  return{...result,delivered,newestDelivered};
  }
  function sync(options={}){const job=queue.then(()=>run(options));queue=job.catch(error=>backend.reportDiagnostic?.('正文手机同步',error,'warn'));return job;}
  function schedule(options={}){if(closed||!enabled())return;pendingOptions={allowEmpty:pendingOptions?.allowEmpty||options.allowEmpty===true,deliverNew:pendingOptions?.deliverNew||options.deliverNew!==false};clearTimeout(timer);timer=setTimeout(()=>{const next=pendingOptions;pendingOptions=null;sync(next).catch(error=>notice(error.message));},140);}

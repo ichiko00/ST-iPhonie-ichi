@@ -158,7 +158,7 @@ export function createMemoryHost({context, settings, backend, notice = () => {}}
           const recent = kept.length ? `【${user}和${group ? `群聊「${name}」` : name}在手机上${text ? '后来' : ''}的聊天${kept.length < fresh.length ? `（最近 ${kept.length} 条）` : ''}】\n${transcript(kept, user)}` : '';
           if (text || recent) parts.push([text, recent].filter(Boolean).join('\n'));
         }
-        put(parts.length ? `【小手机】（${user}和角色们在手机上聊过的事，角色都记得；剧情里自然提起就好，不用复述）\n${parts.join('\n\n')}` : '');
+        put(parts.length ? `【小手机历史】（以下是${user}和角色已经聊过的事。续写角色现在的反应或行动，保留相关事实，不逐条重演旧微信，也不把它写成新收到的消息。）\n${parts.join('\n\n')}` : '');
         if (run === storyRun) storyError = '';
       } catch (error) { put(''); if (run === storyRun) storyError = error.message; }
       finish();

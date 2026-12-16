@@ -24,12 +24,20 @@ export function storySnapshot(ctx,{makeId=uuid}={}){
   const prior=state.floors[id],record={signature,stamp,hashes:[...new Set([...(prior?.hashes||[]),...hashes])].slice(-80),index};
   if(JSON.stringify(prior)!==JSON.stringify(record)){state.floors[id]=record;changed=true;}
   sources.push({story:`mp2:${state.chatUid}/${id}`,chatUid:state.chatUid,floorUid:id,owner,index,ver:storyHash(m.mes),raw:m.mes,signature,
-   variants:variants.map(text=>({ver:storyHash(text),legacyVer:legacyPhoneHash(phoneContent(text)),hasPhone:!!phoneContent(text)}))});
+   variants:variants.map(text=>{
+    const phone=phoneContent(text);
+    return {ver:storyHash(text),legacyVer:legacyPhoneHash(phone),hasPhone:!!phone,phoneVer:phone?storyHash(phone):''};
+   })});
  }
  return{chatUid:state.chatUid,owner,sources,changed};
 }
 const same=(a,b)=>a.length===b.length&&a.every(n=>b.includes(n));
 const belongs=(row,ref)=>(row.windowOf||row.id)===ref.root&&(row.space||'')===(ref.space||'')&&(row.save||'')===(ref.save||'');
+const phoneMessage=message=>!['call','system'].includes(message.kind);
+function samePhoneContents(before,after){
+ if(!before?.hasPhone||!after?.hasPhone)return false;
+ return before.phoneVer&&after.phoneVer?before.phoneVer===after.phoneVer:before.legacyVer===after.legacyVer;
+}
 export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false,makeId=uuid}={}){
  const rows=structuredClone(input),archives=structuredClone(archiveInput),sources=snapshot.sources,bySource=new Map(sources.map(s=>[s.story,s])),prefix=`mp2:${snapshot.chatUid}/`,warnings=[];
  if(!sources.length&&!allowEmpty)return{rows,archives,changed:[],removed:[],needsDelivery:[],warnings:['正文暂未加载，未清理关联消息']};
@@ -45,6 +53,7 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
  if(uncertain)warnings.push(`${uncertain} 条旧手机消息无法可靠确认来源楼层，已保留，未猜测删除`);
  const activeOrder=new Map(archives.map(d=>[d.story,d.source?.index??-1]));
  const docs=new Map(archives.filter(d=>d.story?.startsWith(prefix)).map(d=>[d.story,d]));
+ const activePhone=new Map([...docs.values()].map(doc=>[doc.story,doc.source?.variants?.find(v=>v.ver===doc.activeVer)]));
  for(const source of sources){let doc=docs.get(source.story);if(!doc){doc={id:source.story,story:source.story,kind:'storyArchive',chatUid:snapshot.chatUid,source:{},activeVer:null,versions:{}};archives.push(doc);docs.set(source.story,doc);}doc.source={owner:source.owner,index:source.index,floorUid:source.floorUid,signature:source.signature,variants:source.variants};}
  for(const row of rows)for(const m of row.messages||[])if(m.story?.startsWith(prefix)&&!docs.has(m.story)){const doc={id:m.story,story:m.story,kind:'storyArchive',chatUid:snapshot.chatUid,source:{index:-1},activeVer:m.storyVer,versions:{}};archives.push(doc);docs.set(m.story,doc);}
  // Capture the complete currently displayed source messages before any removal, including local edits.
@@ -52,6 +61,22 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
   doc.versions ||= {};const versions=new Set([...(doc.activeVer?[doc.activeVer]:[]),...rows.flatMap(r=>(r.messages||[]).filter(m=>m.story===doc.story).map(m=>m.storyVer))]);
   for(const ver of versions){if(!ver)continue;const pack=doc.versions[ver]||{delivered:false,groups:[]};pack.messages=rows.flatMap(r=>(r.messages||[]).map((message,index)=>({threadId:r.id,message,index})).filter(x=>x.message.story===doc.story&&x.message.storyVer===ver));if(pack.messages.length)pack.delivered=true;doc.versions[ver]=pack;}
   const target=bySource.get(doc.story)?.ver||null;if(target&&!doc.versions[target])doc.versions[target]={delivered:false,messages:[],groups:[]};
+  const previous=doc.versions[doc.activeVer],next=doc.versions[target];
+  const nextPhone=bySource.get(doc.story)?.variants.find(v=>v.ver===target);
+  // A prose edit can change the floor version without changing what it sent to the phone.
+  if(target&&target!==doc.activeVer&&previous?.delivered&&samePhoneContents(activePhone.get(doc.story),nextPhone)){
+   const isPrevious=message=>message.story===doc.story&&message.storyVer===doc.activeVer&&phoneMessage(message);
+   const keep=message=>isPrevious(message)?{...message,storyVer:target}:message;
+   for(const row of rows){
+    row.messages=(row.messages||[]).map(keep);
+    if(row.alts?.versions)row.alts.versions=row.alts.versions.map(list=>list.map(keep));
+   }
+   next.messages=[
+    ...(next.messages||[]).filter(entry=>!phoneMessage(entry.message)),
+    ...(previous.messages||[]).filter(entry=>phoneMessage(entry.message)).map(entry=>({...entry,message:keep(entry.message)})),
+   ];
+   next.delivered=true;
+  }
   if(Object.keys(doc.versions).length>80)throw Error('一个正文楼层的归档版本超过80个，请先导出备份后整理；本次未删除消息');
  }
  const switched=[...docs.values()].some(doc=>doc.activeVer!==(bySource.get(doc.story)?.ver||null));
