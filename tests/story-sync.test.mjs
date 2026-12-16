@@ -49,32 +49,47 @@ test('actual original iPhonie can read and rewrite backup with stable source fie
 import {createStorySync} from '../host-story-sync.js';
 function coordinatorFixture(){const f=setup();let rows=[row([])],archives=[],calls=0;const listeners=new Set(),notifications=[];
  const backend={chats:{exportThreads:async()=>structuredClone(rows),get:async id=>structuredClone(rows.find(r=>r.id===id)),syncStory:async(s,o)=>{const r=reconcileStoryRows(rows,archives,s,o);rows=r.rows;archives=r.archives;return{changed:r.changed.map(t=>t.id),removed:r.removed,needsDelivery:r.needsDelivery,warnings:r.warnings}},markStoryDelivered:async src=>{const d=archives.find(a=>a.story===src.story);d.versions[src.ver].delivered=true;}},emit:(type,data)=>{for(const fn of listeners)fn({type,...data})},subscribe:fn=>{listeners.add(fn);return()=>listeners.delete(fn)}};
- const timeline=createStorySync({context:()=>f.ctx,backend,deliver:async(index,{source,notify})=>{calls++;if(notify)notifications.push(index);rows[0].messages.push(msg('generated'+calls,source,10+calls));return 1;}});
+ const timeline=createStorySync({context:()=>f.ctx,backend,deliver:async(index,{source})=>{calls++;notifications.push(index);rows[0].messages.push(msg('generated'+calls,source,10+calls));return 1;}});
  return{...f,timeline,backend,rows:()=>rows,archives:()=>archives,calls:()=>calls,notifications};}
-test('host coordinator delivers a new version once and restores old version without a model request',async()=>{const f=coordinatorFixture();try{await f.timeline.sync();await f.timeline.sync();assert.equal(f.calls(),1);f.ctx.chat[0].mes=B;await f.timeline.sync();assert.equal(f.calls(),2);f.ctx.chat[0].mes=A;await f.timeline.sync();assert.equal(f.calls(),2);assert.equal(f.rows()[0].messages[0].text,'generated1');assert.notEqual(f.rows()[0].messages[0].id,'generated1');}finally{f.timeline.dispose()}});
-test('backfilled messages are stored without alerts when a newer floor has no phone block',async()=>{
+test('host coordinator delivers a new version once and restores old version without a model request',async()=>{const f=coordinatorFixture();try{await f.timeline.sync({floor:0});await f.timeline.sync({floor:0});assert.equal(f.calls(),1);f.ctx.chat[0].mes=B;await f.timeline.sync({floor:0});assert.equal(f.calls(),2);f.ctx.chat[0].mes=A;await f.timeline.sync();assert.equal(f.calls(),2);assert.equal(f.rows()[0].messages[0].text,'generated1');assert.notEqual(f.rows()[0].messages[0].id,'generated1');}finally{f.timeline.dispose()}});
+test('older phone blocks are not delivered alongside a newer floor or on chat load',async()=>{
  const f=coordinatorFixture();
  try{
+  assert.equal((await f.timeline.sync()).delivered,0);
   f.ctx.chat.push({name:'A',send_date:'later',mes:'新正文'});
-  const backfill=await f.timeline.sync();
-  assert.equal(backfill.delivered,1);
-  assert.equal(backfill.newestDelivered,0);
+  assert.equal((await f.timeline.sync({floor:1})).delivered,0);
+  assert.equal((await f.timeline.sync({floor:0})).delivered,0);
   assert.deepEqual(f.notifications,[]);
-  assert.equal(f.rows()[0].messages.length,1);
+  assert.equal(f.rows()[0].messages.length,0);
   f.ctx.chat.push({name:'A',send_date:'more recent',mes:B});
-  const latest=await f.timeline.sync();
-  assert.equal(latest.newestDelivered,1);
+  const latest=await f.timeline.sync({floor:2});
+  assert.equal(latest.delivered,1);
   assert.deepEqual(f.notifications,[2]);
-  assert.equal(f.rows()[0].messages.length,2);
+  assert.equal(f.rows()[0].messages.length,1);
  }finally{f.timeline.dispose();}
 });
-test('coordinator delete event removes derived messages while keeping independent phone text',async()=>{const f=coordinatorFixture();try{await f.timeline.sync();f.rows()[0].messages.push({id:'standalone',kind:'text',from:'me',text:'保留',at:20});f.ctx.chat=[];await f.timeline.sync({allowEmpty:true});assert.deepEqual(f.rows()[0].messages.map(m=>m.id),['standalone']);}finally{f.timeline.dispose()}});
-test('debounced phone refresh does not override an explicit delete-all sync flag',async()=>{const f=coordinatorFixture();try{await f.timeline.sync();f.ctx.chat=[];f.timeline.schedule({allowEmpty:true});f.backend.emit('chat',{threadId:'T'});await new Promise(r=>setTimeout(r,250));assert.equal(f.rows()[0].messages.length,0);}finally{f.timeline.dispose()}});
+test('coordinator delete event removes derived messages while keeping independent phone text',async()=>{const f=coordinatorFixture();try{await f.timeline.sync({floor:0});f.rows()[0].messages.push({id:'standalone',kind:'text',from:'me',text:'保留',at:20});f.ctx.chat=[];await f.timeline.sync({allowEmpty:true});assert.deepEqual(f.rows()[0].messages.map(m=>m.id),['standalone']);}finally{f.timeline.dispose()}});
+test('debounced phone refresh does not override an explicit delete-all sync flag',async()=>{const f=coordinatorFixture();try{await f.timeline.sync({floor:0});f.ctx.chat=[];f.timeline.schedule({allowEmpty:true});f.backend.emit('chat',{threadId:'T'});await new Promise(r=>setTimeout(r,250));assert.equal(f.rows()[0].messages.length,0);}finally{f.timeline.dispose()}});
 import {hydrateStoryMetadata} from '../core/story-sync.js';
 test('archive sidecar reconnects floor IDs after a backup roundtrip without tavern message metadata',()=>{const f=start();const fresh={chatId:'chat1',chatMetadata:{},chat:[{name:'A',send_date:'2026-11-05 10:00',mes:A,swipes:[A]}]};assert.equal(hydrateStoryMetadata(fresh,f.result.archives),true);assert.equal(storySnapshot(fresh).sources[0].story,f.source.story)});
 test('archive hydration never assumes that a different chat is the original',()=>{const f=start(),ctx={chatId:'unrelated',chat:[{name:'A',mes:A}]};assert.equal(hydrateStoryMetadata(ctx,f.result.archives),false)});
 import {createStoryFinalizer} from '../core/story-finalizer.js';
 const pause=ms=>new Promise(r=>setTimeout(r,ms));
+test('generation ending without a new reply does not activate stored phone blocks',async()=>{
+ const ctx={chatId:'finished',chat:[{mes:A}]},calls=[];
+ const finalizer=createStoryFinalizer({context:()=>ctx,delay:5,settled:async i=>calls.push(i)});
+ try{
+  finalizer.started();
+  finalizer.ended();
+  await pause(22);
+  assert.deepEqual(calls,[]);
+  finalizer.started();
+  ctx.chat.push({mes:B});
+  finalizer.ended();
+  await pause(25);
+  assert.deepEqual(calls,[1]);
+ }finally{finalizer.dispose();}
+});
 test('streaming early received waits for final phone block without requiring edit',async()=>{const ctx={chatId:'stream',chat:[{mes:'正文尚未写完'}]};let generating=true;const calls=[];const f=createStoryFinalizer({context:()=>ctx,streaming:()=>generating,delay:5,settled:async i=>calls.push(ctx.chat[i].mes)});try{f.schedule(0);await pause(18);assert.equal(calls.length,0);ctx.chat[0].mes+='\n<phone>望盼：我猜缺德。</phone>';generating=false;f.schedule();await pause(35);assert.equal(calls.length,1);assert.match(calls[0],/望盼/);f.schedule(0);await pause(25);assert.equal(calls.length,1);}finally{f.dispose()}});
 test('render after received catches late final text and cancels pending work on chat switch',async()=>{const ctx={chatId:'one',chat:[{mes:'未完成'}]};const calls=[];const f=createStoryFinalizer({context:()=>ctx,delay:5,settled:async i=>calls.push(ctx.chat[i].mes)});try{f.schedule(0);await pause(6);ctx.chat[0].mes='<phone>望盼：消息</phone>';f.schedule(0);await pause(30);assert.deepEqual(calls,['<phone>望盼：消息</phone>']);ctx.chat[0].mes='另一次生成';f.schedule(0);ctx.chatId='two';await pause(25);assert.equal(calls.length,1);}finally{f.dispose()}});
 test('received and ended events do not run the same in-flight completion twice',async()=>{const ctx={chatId:'one',chat:[{mes:'正文'}]};let calls=0;let release;const gate=new Promise(r=>release=r);const f=createStoryFinalizer({context:()=>ctx,delay:5,settled:async()=>{calls++;await gate;}});try{f.schedule(0);await pause(25);f.schedule();await pause(25);assert.equal(calls,1);release();await pause(5);f.schedule();await pause(25);assert.equal(calls,1);}finally{release();f.dispose()}});
