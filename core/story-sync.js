@@ -21,9 +21,10 @@ export function storySnapshot(ctx,{makeId=uuid}={}){
   }
   used.add(id);
   if(m.myPhoneFloorId!==id||m.extra?.myPhoneFloorId!==id){m.myPhoneFloorId=id;m.extra={...(m.extra&&typeof m.extra==='object'?m.extra:{}),myPhoneFloorId:id};changed=true;}
-  const prior=state.floors[id],record={signature,stamp,hashes:[...new Set([...(prior?.hashes||[]),...hashes])].slice(-80),index};
+  const prior=state.floors[id],orderAt=prior?.orderAt||Date.parse(m.gen_finished)||Date.parse(stamp)||0;
+  const record={signature,stamp,hashes:[...new Set([...(prior?.hashes||[]),...hashes])].slice(-80),index,...(orderAt>0?{orderAt}:{})};
   if(JSON.stringify(prior)!==JSON.stringify(record)){state.floors[id]=record;changed=true;}
-  sources.push({story:`mp2:${state.chatUid}/${id}`,chatUid:state.chatUid,floorUid:id,owner,index,ver:storyHash(m.mes),raw:m.mes,signature,
+  sources.push({story:`mp2:${state.chatUid}/${id}`,chatUid:state.chatUid,floorUid:id,owner,index,ver:storyHash(m.mes),raw:m.mes,signature,orderAt,
    variants:variants.map(text=>{
     const phone=phoneContent(text);
     return {ver:storyHash(text),legacyVer:legacyPhoneHash(phone),hasPhone:!!phone,phoneVer:phone?storyHash(phone):''};
@@ -34,6 +35,22 @@ export function storySnapshot(ctx,{makeId=uuid}={}){
 const same=(a,b)=>a.length===b.length&&a.every(n=>b.includes(n));
 const belongs=(row,ref)=>(row.windowOf||row.id)===ref.root&&(row.space||'')===(ref.space||'')&&(row.save||'')===(ref.save||'');
 const phoneMessage=message=>!['call','system'].includes(message.kind);
+function placePhoneMessages(row,phoneFloors,now){
+ const offsets=new Map();
+ let moved=false;
+ for(const message of row.messages){
+  const source=phoneFloors.get(message.story);
+  if(!source||source.ver!==message.storyVer||!phoneMessage(message))continue;
+  const offset=offsets.get(message.story)||0;
+  offsets.set(message.story,offset+1);
+  const at=source.orderAt+offset;
+  if(!Number.isFinite(message.at)||at>=message.at)continue;
+  message.updatedAt=Math.max(now,(message.updatedAt||message.at)+1);
+  message.at=at;
+  moved=true;
+ }
+ if(moved)row.messages.sort((a,b)=>a.at-b.at);
+}
 function samePhoneContents(before,after){
  if(!before?.hasPhone||!after?.hasPhone)return false;
  return before.phoneVer&&after.phoneVer?before.phoneVer===after.phoneVer:before.legacyVer===after.legacyVer;
@@ -54,7 +71,7 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
  const activeOrder=new Map(archives.map(d=>[d.story,d.source?.index??-1]));
  const docs=new Map(archives.filter(d=>d.story?.startsWith(prefix)).map(d=>[d.story,d]));
  const activePhone=new Map([...docs.values()].map(doc=>[doc.story,doc.source?.variants?.find(v=>v.ver===doc.activeVer)]));
- for(const source of sources){let doc=docs.get(source.story);if(!doc){doc={id:source.story,story:source.story,kind:'storyArchive',chatUid:snapshot.chatUid,source:{},activeVer:null,versions:{}};archives.push(doc);docs.set(source.story,doc);}doc.source={owner:source.owner,index:source.index,floorUid:source.floorUid,signature:source.signature,variants:source.variants};}
+ for(const source of sources){let doc=docs.get(source.story);if(!doc){doc={id:source.story,story:source.story,kind:'storyArchive',chatUid:snapshot.chatUid,source:{},activeVer:null,versions:{}};archives.push(doc);docs.set(source.story,doc);}doc.source={owner:source.owner,index:source.index,floorUid:source.floorUid,signature:source.signature,orderAt:source.orderAt,variants:source.variants};}
  for(const row of rows)for(const m of row.messages||[])if(m.story?.startsWith(prefix)&&!docs.has(m.story)){const doc={id:m.story,story:m.story,kind:'storyArchive',chatUid:snapshot.chatUid,source:{index:-1},activeVer:m.storyVer,versions:{}};archives.push(doc);docs.set(m.story,doc);}
  // Capture the complete currently displayed source messages before any removal, including local edits.
  for(const doc of docs.values()){
@@ -108,6 +125,9 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
  }
  const needsDelivery=[];
  for(const doc of docs.values()){doc.activeVer=bySource.get(doc.story)?.ver||null;doc.updatedAt=Date.now();if(doc.activeVer&&!doc.versions[doc.activeVer].delivered&&bySource.get(doc.story).variants.some(v=>v.ver===doc.activeVer&&v.hasPhone))needsDelivery.push(doc.story);}
+ const phoneFloors=new Map(sources.filter(s=>s.orderAt>0&&s.variants.some(v=>v.ver===s.ver&&v.hasPhone)).map(s=>[s.story,s]));
+ const now=Date.now();
+ for(const row of rows)placePhoneMessages(row,phoneFloors,now);
  const changed=rows.filter((r,i)=>JSON.stringify(r)!==JSON.stringify(input[i]));for(const row of changed)row.updatedAt=Math.max(Date.now(),(row.updatedAt||0)+1);
  return{rows,archives,changed,removed,needsDelivery,warnings};
 }
@@ -122,6 +142,6 @@ export function hydrateStoryMetadata(ctx,archives){
  const messages=(ctx.chat||[]).filter(m=>m&&!m.is_user&&!m.is_system&&typeof m.mes==='string'),hashes=new Set(messages.flatMap(m=>[m.mes,...(m.swipes||[]).filter(x=>typeof x==='string')].map(storyHash)));
  const eligible=archives.filter(d=>d.source?.owner===owner&&(d.source.variants||[]).some(v=>hashes.has(v.ver))),uids=[...new Set(eligible.map(d=>d.chatUid))];
  if(uids.length!==1)return false;
- const floors={};for(const d of archives.filter(d=>d.chatUid===uids[0]&&d.source?.owner===owner)){const id=d.source.floorUid||d.story.split('/').at(-1);let stamp='';try{stamp=JSON.parse(d.source.signature||'[]')[1]||'';}catch{}floors[id]={signature:d.source.signature||'',stamp,hashes:(d.source.variants||[]).map(v=>v.ver),index:d.source.index};}
+ const floors={};for(const d of archives.filter(d=>d.chatUid===uids[0]&&d.source?.owner===owner)){const id=d.source.floorUid||d.story.split('/').at(-1);let stamp='';try{stamp=JSON.parse(d.source.signature||'[]')[1]||'';}catch{}floors[id]={signature:d.source.signature||'',stamp,hashes:(d.source.variants||[]).map(v=>v.ver),index:d.source.index,...(d.source.orderAt>0?{orderAt:d.source.orderAt}:{})};}
  ctx.chatMetadata ||= {};ctx.chatMetadata.myPhoneTimeline={format:1,owner,chatUid:uids[0],floors};return true;
 }

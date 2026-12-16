@@ -19,6 +19,21 @@ test('reroll removes only prior version and asks for delivery of unseen new vers
 test('switching back restores old text and media with fresh IDs while preserving standalone conversation',()=>{const f=start();f.result.rows[0].messages[1].photoId='photo-kept';f.ctx.chat[0].mes=B;let r=reconcileStoryRows(f.result.rows,f.result.archives,f.snap());const next=f.snap().sources[0];r.rows[0].messages.push(msg('new',next,4));r=reconcileStoryRows(r.rows,r.archives,f.snap());f.ctx.chat[0].mes=A;r=reconcileStoryRows(r.rows,r.archives,f.snap());assert.deepEqual(r.rows[0].messages.map(m=>m.text),['独立发言','old','我已回复过']);assert.notEqual(r.rows[0].messages[1].id,'old');assert.equal(r.rows[0].messages[1].photoId,'photo-kept');assert.equal(r.needsDelivery.length,0)});
 test('source edit that removes the phone block removes old phone messages without creating replacements',()=>{const f=start();f.ctx.chat[0].mes='这一版没有手机内容';const r=reconcileStoryRows(f.result.rows,f.result.archives,f.snap());assert.deepEqual(r.rows[0].messages.map(m=>m.id),['user','manual']);assert.equal(r.needsDelivery.length,0)});
 test('repeated sync does not duplicate source messages or reorder manual messages',()=>{const f=start();const r=reconcileStoryRows(f.result.rows,f.result.archives,f.snap());assert.deepEqual(r.rows[0].messages,f.result.rows[0].messages);assert.equal(r.changed.length,0)});
+test('an image and its messages move ahead of the replies to their original floor',()=>{
+ const f=setup(),source=f.snap().sources[0],at=source.orderAt;
+ const before={id:'before',from:'me',kind:'text',at:at-5};
+ const reply={id:'reply',from:'me',kind:'text',at:at+500};
+ const photo={...msg('photo',source,at+1000),kind:'photo',photoId:'original-image'};
+ const text=msg('text',source,at+1001);
+ const first=reconcileStoryRows([row([before,reply,photo,text])],[],f.snap());
+ assert.deepEqual(first.rows[0].messages.map(m=>m.id),['before','photo','text','reply']);
+ assert.equal(first.rows[0].messages[1].photoId,'original-image');
+ assert.equal(first.rows[0].messages[1].at,at);
+ assert.equal(first.rows[0].messages[2].at,at+1);
+ assert.deepEqual(first.removed,[]);
+ const again=reconcileStoryRows(first.rows,first.archives,f.snap());
+ assert.equal(again.changed.length,0);
+});
 test('an old floor edited outside its phone block retains the same delivered messages',()=>{
  const f=start(), previous=f.result.rows[0].messages[1], chat=f.ctx.chat;
  previous.photoId='already-drawn';
