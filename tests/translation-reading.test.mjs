@@ -8,7 +8,26 @@ test('stepwise mode pauses after the translation, never between original and tra
 
 test('translation falls back to system narration when narrator engine has no voice binding',async()=>{const f=fixture();const original=f.player.settings;f.player.settings=()=>({...original(),narration:{...original().narration,voice:'role'}});try{await f.player.start(withReadTranslations([{role:'A',text:'ありがとう',translation:'谢谢'}]));assert.deepEqual(f.said,['A:ありがとう','旁白:谢谢']);}finally{f.player.stop()}});
 
-import {parseDialogue,DEFAULT_FORMAT,FREE_FORMAT,renderDialogue,dialogueProblems,promptPlan} from '../core/protocol.js';import {readingPlan} from '../core/narration.js';
+import {parseDialogue,DEFAULT_FORMAT,FREE_FORMAT,renderDialogue,dialogueProblems,promptPlan} from '../core/protocol.js';import {readingPlan,batchNarration} from '../core/narration.js';
+test('short narration batches preserve dialogue boundaries and the synthesis length limit',()=>{
+ const prose='一'.repeat(190)+'。';
+ assert.deepEqual(batchNarration([{narration:'风停了。'},{narration:'雨也停了。'},{line:0},{narration:prose},{narration:'夜'.repeat(80)}]),[
+  {narration:'风停了。 雨也停了。'},{line:0},{narration:prose},{narration:'夜'.repeat(80)}
+ ]);
+});
+test('background preparation includes engine narration and skips system narration',async()=>{
+ const f=fixture(), settings=f.player.settings(), prepared=[];
+ settings.general.cacheEnabled=true;
+ settings.narration.voice='role';
+ settings.routes.push({name:'旁白',engine:'mimo',voice:'冰糖'});
+ const plan=[{role:'旁白',text:'窗外下着雨。',narration:true},{role:'旁白',text:'谢谢。',narration:true,translationRead:true}];
+ try{
+  assert.equal(await f.player.prepare(plan,{each:l=>prepared.push(l.text)}),2);
+  assert.deepEqual(prepared,plan.map(l=>l.text));
+  settings.narration.voice='system';
+  assert.equal(await f.player.prepare(plan),0);
+ }finally{f.player.stop();}
+});
 const bilingualQuote='「会議が終わっただけです。」 (“只是会议结束了而已。”)<tts>A|embarrassed|[clear throat] 只是会议结束了而已。</tts>';
 test('visible Japanese plus Chinese quote corrects Chinese-filled tts and reads each language once',()=>{for(const format of [DEFAULT_FORMAT,FREE_FORMAT]){const lines=parseDialogue(bilingualQuote,format);assert.equal(lines.length,1);assert.equal(lines[0].text,'[clear throat] 会議が終わっただけです。');assert.equal(lines[0].translation,'只是会议结束了而已。');const plan=readingPlan(bilingualQuote,lines,[],[]);assert.deepEqual(plan,[{line:0}]);const queue=withReadTranslations(plan.map(p=>lines[p.line]));assert.deepEqual(queue.map(x=>x.role),['A','旁白']);assert.deepEqual(queue.map(x=>x.text),['[clear throat] 会議が終わっただけです。','只是会议结束了而已。']);const rendered=renderDialogue(bilingualQuote,format,'test');assert.equal(rendered.split('只是会议结束了而已。').length-1,1);}});
 test('real prose around the bilingual quote remains narration without consuming the quote again',()=>{const raw='他收起文件。\n'+bilingualQuote+'\n窗外下起雨。',lines=parseDialogue(raw),plan=readingPlan(raw,lines,[],[]);assert.deepEqual(plan,[{narration:'他收起文件。'},{line:0},{narration:'窗外下起雨。'}]);});
@@ -16,7 +35,19 @@ test('already-correct original tts preserves Japanese and does not gain repeated
 test('unrelated nearby bilingual text cannot rewrite a different tts line',()=>{const raw='「ありがとう。」（“谢谢。”）<tts>A|calm|明天再见。</tts>',lines=parseDialogue(raw);assert.equal(lines[0].text,'明天再见。');assert.equal(lines[0].visibleBilingual,undefined)});
 test('standard quoted Chinese translation and Japanese tts format is unchanged',()=>{const raw='“谢谢。”<tts>A|calm|ありがとう。</tts>',lines=parseDialogue(raw);assert.equal(lines[0].text,'ありがとう。');assert.equal(lines[0].translation,'谢谢。');assert.equal(withReadTranslations(lines).length,2)});
 test('playback of corrected visible bilingual line uses original for character and Chinese for narrator',async()=>{const f=fixture();try{await f.player.start(withReadTranslations(parseDialogue(bilingualQuote)));assert.deepEqual(f.said,['A:[clear throat] 会議が終わっただけです。','旁白:只是会议结束了而已。']);}finally{f.player.stop()}});
-import {buildRequest} from '../core/providers.js';
+import {buildRequest,Providers} from '../core/providers.js';
+test('MiMo retries temporary limits once and surfaces authentication errors immediately',async()=>{
+ const provider=new Providers(),request={engine:'mimo',format:'wav',body:{}};
+ provider.keys.set('mimo','test-key');
+ let calls=0;
+ provider.post=async()=>++calls===1?new Response(null,{status:429,headers:{'Retry-After':'0'}}):Response.json({choices:[{message:{audio:{data:'AQI='}}}]});
+ assert.equal((await provider.synthesize(request)).size,2);
+ assert.equal(calls,2);
+ calls=0;
+ provider.post=async()=>{calls++;return new Response('{}',{status:401});};
+ await assert.rejects(provider.synthesize(request),/HTTP 401/);
+ assert.equal(calls,1);
+});
 test('actual TTS request payload contains corrected Japanese instead of the Chinese translation',()=>{const line=parseDialogue(bilingualQuote)[0],settings=freshState();const request=buildRequest('fish',settings.connections.fish,{voice:'test-voice',language:'ja'},line);const payload=JSON.stringify(request);assert.ok(payload.includes('会議が終わっただけです'));assert.ok(!payload.includes('只是会议结束了而已'));});
 import {markDialogue,waveMarks,mendLine} from '../core/protocol.js';import {islandDialogueText} from '../voice-island.js';
 test('visible bilingual plus an extra quoted Chinese copy renders and speaks Chinese only once',()=>{const raw='他收起文件。\n「会議が終わりました。」（“会议结束了。”） “会议结束了。”<tts>A|calm|[sigh] 会议结束了。</tts>\n窗外下雨。';for(const format of [DEFAULT_FORMAT,FREE_FORMAT]){const lines=parseDialogue(raw,format);assert.equal(lines[0].text,'[sigh] 会議が終わりました。');const rendered=renderDialogue(raw,format,'test');assert.equal(rendered.split('会议结束了。').length-1,1);const marked=waveMarks(markDialogue(raw,format),'test',['A']);assert.equal(marked.split('会议结束了。').length-1,1);const plan=readingPlan(raw,lines,[],[]),queue=withReadTranslations(plan.map(p=>p.line!==undefined?lines[p.line]:{role:'旁白',narration:true,text:p.narration}));assert.equal(queue.filter(l=>l.text.includes('会议结束了。')).length,1);assert.deepEqual(plan,[{narration:'他收起文件。'},{line:0},{narration:'窗外下雨。'}]);}});

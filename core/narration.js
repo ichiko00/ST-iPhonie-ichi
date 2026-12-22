@@ -189,6 +189,23 @@ export function readingPlan(raw, lines, skip = NARRATION_SKIP, body = NARRATION_
   return out;
 }
 
+/** Keep short paragraphs in one synthesis request where there is no dialogue between them. */
+export function batchNarration(plan) {
+  const batches = [];
+  for (const item of plan) {
+    const previous = batches.at(-1);
+    if (previous?.narration === undefined || item.narration === undefined) {
+      batches.push(item);
+      continue;
+    }
+    const separator = /[。！？!?…；;：:,.，]["”’」』）)]*$/u.test(previous.narration) ? ' ' : '。';
+    const joined = previous.narration + separator + item.narration;
+    if (joined.length <= MAX) batches[batches.length - 1] = {narration: joined};
+    else batches.push(item);
+  }
+  return batches;
+}
+
 // ---------- 系统朗读 ----------
 const stopped = () => new DOMException('已停止', 'AbortError');
 /** The browser's speech (speechSynthesis), or null where there is none. voices(): [{id, name, lang, local}]. */

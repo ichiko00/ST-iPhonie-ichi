@@ -30,7 +30,19 @@ export class MediaElementAudio{
    const seek=()=>{if(offset)audio.currentTime=offset;};
    const onEnd=()=>finish(),onError=()=>finish(Error('iPhone无法播放此音频，请将配音格式改为MP3或WAV')),cancel=()=>finish(aborted());
    this.finish=finish;audio.addEventListener('ended',onEnd);audio.addEventListener('error',onError);signal.addEventListener('abort',cancel,{once:true});audio.addEventListener('loadedmetadata',seek,{once:true});audio.src=url;audio.volume=this.volume;audio.playbackRate=rate;
-   if(signal.aborted){cancel();return;}try{Promise.resolve(audio.play()).catch(error=>{if(error.name==='AbortError'&&(request!==this.playRequest||audio.paused))return;finish(error.name==='NotAllowedError'?Error('请回到TT点一次播放，以允许iPhone开启声音'):error);});}catch(error){finish(error);}
+   if(signal.aborted){cancel();return;}
+   const start=async()=>{
+    for(let attempt=0;attempt<2;attempt++){
+     try{await audio.play();return;}
+     catch(error){
+      if(ended||request!==this.playRequest)return;
+      if(error.name==='AbortError'&&attempt===0)continue;
+      finish(error.name==='NotAllowedError'?Error('请回到TT点一次播放，以允许iPhone开启声音'):error);
+      return;
+     }
+    }
+   };
+   void start();
   });
  }
  pause(){this.playRequest++;this.audio.pause();return Promise.resolve();}

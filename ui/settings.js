@@ -72,7 +72,7 @@ export function settingsApp(ctx) {
         ${on ? `${languageField('defaultLanguage', g.defaultLanguage, false, typedLanguages(s))}
           <div class="field"><span>配音方式${help('正文里顺手写：把配音规则加进正文请求，模型写故事时顺手把台词写成配音格式。只要一次请求，但规则较长，有时会影响正文，或者和破限、文风预设打架、漏写格式。\n\n回复后单独配音：正文模型只管写故事，不带任何配音规则；回复写完后，插件用同一个模型再单独请求一次，把正文里的台词配上音（声波稍等一会儿才出来）。格式更稳，不挤占正文，每条回复多一次请求。\n\n正文出图也选了「回复后单独配图」的话，配音和配图合成一次请求，不会多发两次。')}</span><div class="segmented" style="margin:0">${[['inline', '正文里顺手写'], ['separate', '回复后单独配音']].map(([k, l]) => `<button type="button" data-action="voice-mode" data-value="${k}" aria-pressed="${(g.voiceMode || 'inline') === k}">${l}</button>`).join('')}</div>${g.voiceMode === 'separate' && api.planLatestVoice ? `<div class="actions" style="margin:6px 0 0">${btn('voice-latest', icon('wave') + '给最新回复配音', 'text-button')}</div>` : ''}</div>
           ${toggle('wholePrebuffer', '连续播放预缓存', g.wholePrebuffer !== false, '开播时争取先备好约20秒音频；第一段备好后最多额外等8秒，也可点“现在播放”。播放时持续准备后面几段，最多同时生成两段，不等待整条全部生成。包含配音旁白和中文译文；系统朗读实时执行。已缓存的配音直接复用。网络或配音服务太慢时仍可能短暂等待。停止会取消后续准备，已生成部分仍消耗配音额度。')}
-          ${toggle('pregenerate', '提前生成语音', g.pregenerate === true, '打开后，每条新回复写完，插件就在后台按顺序把里面的台词都生成好、存进缓存，不会自己播放；点声波时直接就能听，不用再等。\n\n会多花语音额度：没去听的回复、重 roll 掉的那一版也会生成。要开着「存储空间」里的「保存语音缓存」。\n\n不开也没关系：点「整条播放」时，播这一句的同时就在做下一句，如果生成速度跟不上播放，句子之间仍会等待。')}
+          ${toggle('pregenerate', '提前生成语音', g.pregenerate === true, '每条新回复写完后，在后台生成台词、配音引擎旁白和启用的中文译文，存进语音缓存。系统朗读在播放时执行。\n\n提前生成需要开启「保存语音缓存」。未播放的回复也可能消耗语音额度。')}
           ${toggle('autoVoice', '自动挑音色', g.autoVoice === true, '大世界卡里角色多，可以打开这个：新角色第一次说话时，文字模型按 TA 在正文里的样子（角色卡、说过的话、剧情里的描写）挑一个音色填上，标「自动挑的」，不满意在角色 App 里换或重新挑。\n\n先从角色 App 的「音色收藏夹」里挑（标好男女、年龄的更容易挑中）；收藏夹里没有对得上的，再去引擎的音色库里搜（Fish 用公开音色库，MiniMax 用系统音色，ElevenLabs 用你账号里的音色）。挑一次会调用一两次文字模型。')}` : ''}</div>
         <div class="group pad">${toggle('stripVoice', '发给模型时去掉旧配音标签', g.stripVoice !== false, '不改变酒馆里的正文显示；只是之后每次请求模型时，旧回复里的每句台词只留中文译文，标签和原文不发，省上下文，也不用自己写正则。旧回复全部去掉：留着的那条会被模型当成模板照着学，情绪和句式越写越固定；格式靠每次注入的语音规则就够了。出图块在「正文出图」里另有同样的开关。')}
           ${on && g.stripVoice !== false ? toggle('voiceExample', '保留最近一条做示范', g.voiceExample === true, '最新一条带台词的回复不去掉，原样发给模型当格式示范。模型老是忘了写配音标签时再打开；打开后它容易照着这条学，越写越像。') : ''}</div>`;
@@ -133,10 +133,10 @@ export function settingsApp(ctx) {
     const d = ctx.dialog('整篇朗读', '');
     const paint = () => {
       if (!d.live) return;
-      const n = api.getState().narration, role = api.getState().routes.find(r => r.name === NARRATOR), voices = speech?.voices() || [];
+      const n = api.getState().narration, role = api.getState().routes.find(r => r.name === NARRATOR), voices = speech?.voices() || [], chat = api.chatVoicePreferences();
       const chinese = voices.filter(x => /^(zh|cmn)/i.test(x.lang)), others = voices.filter(x => !/^(zh|cmn)/i.test(x.lang));
       d.body.innerHTML = `<div class="group pad">${toggle('nar-enabled', '整篇朗读', n.enabled, '点「整条」或「播放全部」时，台词之间的叙述也读出来：叙述用旁白的声音，台词还是各个角色的声音。单独点一句台词时只读那一句。\n\n叙述就是回复里台词以外的文字，不用再请求模型，不花模型的 token。')}
-        ${toggle('nar-translations','外语后朗读中文译文',n.readTranslations!==false,'先用角色音色读原文，再用旁白读中文译文；整条、逐条和单句播放都适用。纯中文不重复读。系统旁白免费；配音引擎旁白会增加译文的配音用量。')}
+        ${toggle('nar-translations','外语后朗读中文译文',chat.readTranslations,'当前聊天独立保存。先用角色音色读原文，再用旁白读中文译文；整条、逐条和单句播放都适用。纯中文不重复读。系统旁白免费；配音引擎旁白会增加译文的配音用量。')}
         <div class="field"><span>旁白的声音${help('系统朗读：用手机或电脑自带的声音，免费，不花配音额度；声音好不好听看设备（Edge、苹果设备上比较自然）。直接读出来，不能缓存，也不能下载。\n\n配音引擎：在角色 App 里给一个叫「旁白」的角色选音色，和别的角色一样用 Fish 等引擎生成，按字数花配音额度（叙述往往比台词长好几倍）；生成过的会缓存，可以下载。')}</span>
           <div class="segmented" style="margin:0">${[['system', '系统朗读'], ['role', '配音引擎']].map(([k, l]) => `<button type="button" data-nar-voice="${k}" aria-pressed="${n.voice === k}">${l}</button>`).join('')}</div></div>
         ${n.voice === 'system' ? (speech ? `${field('声音', select('nar-system', n.systemVoice, [['', '自动（中文的第一个）'], ...chinese.map(x => [x.id, x.name]), ...others.map(x => [x.id, `${x.name}（${x.lang}）`])]))}
@@ -145,12 +145,18 @@ export function settingsApp(ctx) {
         : `<p class="hint">${role?.voice ? `用角色 App 里「旁白」的音色。` : '还没有「旁白」这个角色的音色：选好之前，叙述会跳过，只读台词。'}</p><div class="actions">${btn('nar-role', icon('wave') + (role ? '设置旁白的音色' : '新建「旁白」角色'), 'secondary')}</div>`}
         ${field('正文标签', input('nar-body', (n.body || []).join('、'), 'text', 'placeholder="content、正文"'), '回复用这些标签包着正文时（比如预设要求把正文写在 <content>…</content> 里），只读标签里面的，前后的状态栏和摘要会跳过，带「小剧场」或 theater 标签的内容也会纳入整篇朗读。写标签名，用顿号或逗号隔开；回复里没有这些标签时照常读整条。清空就总是读整条。和视觉小说共用。')}
         ${field('不读的内容', textArea('nar-skip', n.skip.join('、'), 'rows="3" placeholder="状态栏、status"'), '写标签名，用顿号或逗号隔开：写「状态栏」，就会跳过 <状态栏>…</状态栏> 里的全部内容（里面的台词也不读）。代码块、注释、思考，以及小手机自己的出图、音效、音乐、手机消息标签，总是跳过。')}</div>`;
+      d.body.querySelector('[data-field="nar-translations"]').disabled = !chat.available;
     };
     paint();
     // System voices can arrive a moment later.
     const later = () => paint();
     ctx.win.speechSynthesis?.addEventListener?.('voiceschanged', later);
-    d.onClose(() => { ctx.win.speechSynthesis?.removeEventListener?.('voiceschanged', later); afterSheet(); });
+    const unsubscribe = api.subscribe(event => {
+      if (!d.live || event.type !== 'chat-voice-preferences') return;
+      const input = d.body.querySelector('[data-field="nar-translations"]');
+      if (input) { input.checked = event.readTranslations; input.disabled = !event.available; }
+    });
+    d.onClose(() => { unsubscribe(); ctx.win.speechSynthesis?.removeEventListener?.('voiceschanged', later); afterSheet(); });
     const save = patch => { try { api.saveNarration(patch); } catch (error) { ctx.notify(error.message, {error: true}); } paint(); };
     d.body.addEventListener('change', e => {
       const el = e.target;

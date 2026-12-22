@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
+import {chatVoicePreferences,initializeChatReadTranslations,saveChatReadTranslations} from '../core/chat-voice-preferences.js';
+import {createQuickSwitches,registerQuickSwitchButton,QUICK_SWITCH_BUTTON} from '../host-quick-switches.js';
 const source=readFileSync(new URL('../index.js',import.meta.url),'utf8');
 const code=source.slice(source.indexOf('function switchVoiceMode('),source.indexOf('function playWindowFull('));
 const intro={role:'旁白',narration:true,text:'intro',readingIndex:0};
@@ -30,4 +32,52 @@ test('manual pause remains paused across content-mode switch',()=>{
 });
 test('repeated switches keep changing queue and preserve the corresponding character',()=>{
  const f=setup(full,3);f.run(1,true);assert.deepEqual(f.player.queue,step);assert.equal(f.player.index,1);f.player.phase='playing';f.run(1,false);assert.deepEqual(f.player.queue,full);assert.equal(f.player.index,3);
+});
+
+test('translation preference belongs to the chat and survives a save and a switch',()=>{
+ const a={},b={};
+ let writes=0,active='A';
+ const ctx={getCurrentChatId:()=>active,chatMetadata:a,saveMetadataDebounced:()=>writes++};
+ initializeChatReadTranslations(ctx,false);
+ saveChatReadTranslations(ctx,true);
+ active='B';ctx.chatMetadata=b;
+ initializeChatReadTranslations(ctx,false);
+ assert.equal(chatVoicePreferences(ctx).readTranslations,false);
+ b.myPhoneVoiceOnly=true;
+ active='A';ctx.chatMetadata=JSON.parse(JSON.stringify(a));
+ assert.deepEqual(chatVoicePreferences(ctx,false),{available:true,voiceOnly:false,readTranslations:true});
+ active='B';ctx.chatMetadata=JSON.parse(JSON.stringify(b));
+ assert.deepEqual(chatVoicePreferences(ctx,true),{available:true,voiceOnly:true,readTranslations:false});
+ assert.equal(writes,3);
+ active='';
+ assert.equal(chatVoicePreferences(ctx).available,false);
+ assert.throws(()=>saveChatReadTranslations(ctx,true),/请先打开一个聊天/);
+});
+
+test('QR Assistant registers one MyPhone button and releases only its registration',()=>{
+ const other={dom_id:'another-plugin'},win={qrAssistantExtensionApi:[other]};
+ const remove=registerQuickSwitchButton(win);
+ const duplicate=registerQuickSwitchButton(win);
+ assert.deepEqual(win.qrAssistantExtensionApi.map(item=>item.dom_id),['another-plugin',QUICK_SWITCH_BUTTON]);
+ duplicate();remove();
+ assert.deepEqual(win.qrAssistantExtensionApi,[other]);
+});
+
+test('quick popup applies both switches to the shared preferences and refreshes after reopening',()=>{
+ const controls=Object.fromEntries(['[data-preference="readTranslations"]','[data-preference="voiceOnly"]','[data-chat-status]','[data-close]'].map(key=>[key,new EventTarget()]));
+ const dialog=new EventTarget();
+ Object.assign(dialog,{querySelector:key=>controls[key],setAttribute(){},showModal(){this.open=true;},close(){this.open=false;},remove(){}});
+ const doc={createElement:()=>dialog,body:{append(){}}};
+ let values={available:true,readTranslations:false,voiceOnly:false};
+ const popup=createQuickSwitches({doc,preferences:()=>values,setReadTranslations:on=>values.readTranslations=on,setVoiceOnly:on=>values.voiceOnly=on,notice(){}});
+ popup.open();
+ const translation=controls['[data-preference="readTranslations"]'],voice=controls['[data-preference="voiceOnly"]'];
+ assert.equal(translation.checked,false);
+ translation.checked=voice.checked=true;
+ translation.dispatchEvent(new Event('change'));
+ voice.checked=true;voice.dispatchEvent(new Event('change'));
+ assert.equal(values.readTranslations,true);assert.equal(values.voiceOnly,true);
+ popup.close();values={available:true,readTranslations:false,voiceOnly:false};popup.open();
+ assert.equal(translation.checked,false);assert.equal(voice.checked,false);
+ popup.dispose();
 });

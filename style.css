@@ -24,6 +24,22 @@
 #myphone-extension-entry .myphone-entry-controls{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
 #myphone-extension-entry .myphone-entry-controls button{flex:1;white-space:nowrap}
 #myphone-extension-entry .myphone-status{display:block;min-height:1.4em;margin-top:4px;font-size:.8em;opacity:.8}
+#myphone-extension-entry #myphone-qr-switches{width:100%;margin-top:8px}
+#myphone-quick-switches{position:fixed;inset:0;margin:auto;width:min(340px,calc(100vw - 32px));height:max-content;max-width:calc(100vw - 32px);max-height:calc(100dvh - 32px);box-sizing:border-box;padding:16px 18px 8px;border:1px solid var(--SmartThemeBorderColor,#555);border-radius:18px;color:var(--SmartThemeBodyColor,#eee);background:var(--SmartThemeBlurTintColor,#292b30);backdrop-filter:blur(20px);box-shadow:0 12px 44px #0005;font:inherit;overflow:auto}
+#myphone-quick-switches::backdrop{background:#0006}
+#myphone-quick-switches header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:0 0 12px}
+#myphone-quick-switches header strong,#myphone-quick-switches header small{display:block}
+#myphone-quick-switches header strong{font-size:1.05em}
+#myphone-quick-switches header small{font-size:.78em;opacity:.72;margin-top:5px}
+#myphone-quick-switches [data-close]{display:grid;place-items:center;width:30px;height:30px;padding:0;border:0;border-radius:50%;background:color-mix(in srgb,currentColor 9%,transparent);color:inherit;font-size:23px;line-height:1;cursor:pointer}
+#myphone-quick-switches .myphone-quick-row{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:52px;margin:0;padding:8px 0;border-top:1px solid color-mix(in srgb,currentColor 14%,transparent);font-size:.94em;cursor:pointer;box-sizing:border-box}
+#myphone-quick-switches .myphone-quick-row span{flex:1;min-width:0;line-height:1.45}
+#myphone-quick-switches input[role="switch"]{appearance:none;-webkit-appearance:none;position:relative;flex:0 0 42px;width:42px;height:25px;margin:0;border:0;border-radius:16px;background:#868a90;cursor:pointer;transition:background .14s}
+#myphone-quick-switches input[role="switch"]::before{content:"";position:absolute;top:3px;left:3px;width:19px;height:19px;border-radius:50%;background:white;box-shadow:0 1px 3px #0003;transition:transform .14s}
+#myphone-quick-switches input[role="switch"]:checked{background:#4e9a72}
+#myphone-quick-switches input[role="switch"]:checked::before{transform:translateX(17px)}
+#myphone-quick-switches input[role="switch"]:disabled{opacity:.45;cursor:default}
+#myphone-quick-switches :is(button,input):focus-visible{outline:2px solid #7cbf9b;outline-offset:3px}
 [data-myphone-line]{display:inline}
 /* 心声: in the story's italics (the color of its *thoughts*), without quotes, so it is not taken for a line said aloud. */
 #chat [data-myphone-line][data-myphone-inner] [data-myphone-translation]{font-style:italic;color:var(--SmartThemeEmColor,inherit)}

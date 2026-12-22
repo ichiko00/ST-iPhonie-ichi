@@ -116,7 +116,7 @@ export class BrowserAudio {
  async play(blob, signal = new AbortController().signal, { effect = '', offset = 0, rate = 1 } = {}) {
   signal.throwIfAborted();
   const ctx = this.context;
-  if (!ctx || ctx.state !== 'running') throw Error('请再点一次播放，允许浏览器开启声音');
+  if (!ctx) throw Error('请再点一次播放，允许浏览器开启声音');
   this.stop();
   const epoch = this.playEpoch;
   const check = () => {
@@ -466,7 +466,7 @@ export class DialoguePlayer {
   for (const line of lines) {
    const s = this.settings();
    if (signal?.aborted || !valid() || !s.general.cacheEnabled) break;
-   if (line.narration) continue;
+   if (systemNarration(line,s)) continue;
    const route = findRoute(s.routes, line.role);
    if (!route?.voice?.trim() && !(route?.engine === 'fish' && s.connections.fish.params.references.length) && !(route?.engine === 'mini' && s.connections.mini.params.timbre_weights.length)) continue;
    const done = await this.make(line, route, s, signal || new AbortController().signal, () => {}, () => !signal?.aborted && valid());

@@ -7,3 +7,14 @@ test('pause and resume preserve the current audio position',async()=>{const f=fi
 test('abort rejects pending audio and cleans up its URL',async()=>{const f=fixture(),c=new AbortController();const job=f.sink.play(new Blob(['audio']),c.signal);c.abort();await assert.rejects(job,{name:'AbortError'});assert.equal(f.sink.audio.src,'');assert.equal(f.revoked.length,1);await f.sink.close()});
 test('system media controls are attached during playback and released after stop',async()=>{const f=fixture();let plays=0;f.sink.controls({play:()=>plays++});f.sink.state('playing',{role:'A'});f.actions.get('play')();assert.equal(plays,1);assert.equal(f.nav.mediaSession.playbackState,'playing');f.sink.state('paused');assert.equal(f.nav.mediaSession.playbackState,'paused');f.sink.state('idle');assert.equal(f.actions.get('play'),null);await f.sink.close()});
 test('pausing a still-loading native play request does not discard the line',async()=>{const f=fixture();let rejectPlay;f.sink.audio.play=function(){this.paused=false;return new Promise((_,reject)=>rejectPlay=reject)};const job=f.sink.play(new Blob(['audio']));await f.sink.pause();rejectPlay(new DOMException('play interrupted by pause','AbortError'));await Promise.resolve();await Promise.resolve();assert.ok(f.sink.finish);f.sink.audio.play=function(){this.paused=false;return Promise.resolve()};await f.sink.resume();f.sink.audio.dispatchEvent(new Event('ended'));await job;await f.sink.close()});
+test('unexpected native start interruption retries the same line instead of hanging', async () => {
+ const {sink}=fixture();
+ let attempts=0;
+ sink.audio.play=async()=>{if(++attempts===1)throw new DOMException('start interrupted','AbortError');};
+ const job=sink.play(new Blob(['audio']));
+ await Promise.resolve();
+ assert.equal(attempts,2);
+ sink.audio.dispatchEvent(new Event('ended'));
+ await job;
+ await sink.close();
+});

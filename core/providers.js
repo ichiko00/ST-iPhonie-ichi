@@ -187,6 +187,16 @@ export class Providers{
   const model=request.body?.model_id,body={...request.body};
   for(const field of this.refused.get(model)||[])delete body[field];
   let response=await this.post(request,body,signal);
+  // A refused or unavailable MiMo request can recover without stopping the reading queue.
+  if(request.engine==='mimo'&&[429,500,502,503,504].includes(response.status)){
+   const header=response.headers.get('Retry-After');
+   const retryAfter=header===null?1200:/^\d+$/.test(header)?1000*Number(header):Date.parse(header)-Date.now();
+   if(!Number.isFinite(retryAfter)||retryAfter<=15000){
+    await response.body?.cancel?.().catch(()=>{});
+    await pause(Number.isFinite(retryAfter)?Math.max(0,retryAfter):1200,signal);
+    response=await this.post(request,body,signal);
+   }
+  }
   // Several keys: a key that is refused (401/403), out of credit (402) or rate-limited (429) gives way to the next one.
   const count=MULTI_KEY.has(request.engine)?this.keyPool(request.engine)?.count||0:0;let tried=1,exhausted=false;
   while(!response.ok&&count>1&&KEY_SWITCH.has(response.status)){if(!this.nextKey(request.engine)){exhausted=true;break;}await response.body?.cancel?.().catch(()=>{});tried++;response=await this.post(request,body,signal);}
