@@ -76,6 +76,25 @@ test('whole reading includes tagged theater outside the body while still skippin
  assert.deepEqual(readingPlan('<正文>开场。</正文>\n<小剧场>尾声。</小剧场>', []), [{narration:'开场。'}, {narration:'尾声。'}]);
 });
 
+test('whole reading recognizes titled small_theater blocks and folded HTML in saved replies', () => {
+ const raw = '<content>开场。</content>\n<details>状态摘要。</details>\n<small_theater:大脑内部紧急会议><section><details><summary>幕后。</summary><style>样式规则。</style><p>雨停了。</p>\n“走吧。”<tts>A|calm|走吧。</tts></details></section></small_theater:大脑内部紧急会议>\n<状态栏>数值。</状态栏>';
+ const expected = [{narration:'开场。'}, {narration:'幕后。 雨停了。'}, {line:0}];
+ assert.deepEqual(readingPlan(raw, parseDialogue(raw)), expected);
+ assert.deepEqual(readingPlan(raw, parseDialogue(raw), ['状态栏'], ['content','small_theather']), expected);
+});
+
+test('theater aliases and title separators work without reading hidden examples or unrelated folded extras', () => {
+ const raw = '<think><small_theather:示例>隐藏示例。</small_theather:示例></think>\n<content>正文。</content>\n<details><small_theather：花絮>尾声。</small_theather>其他折叠内容。</details>\n<small_theatre>彩蛋。</small_theatre>\n<details>其他摘要。</details>';
+ const old = normalizeNarration({skip:['small_theater','small_theather','状态栏','details']});
+ assert.deepEqual(old.skip, ['状态栏','details']);
+ assert.deepEqual(readingPlan(raw, [], old.skip, ['content','small_theater']), [{narration:'正文。'},{narration:'尾声。'},{narration:'彩蛋。'}]);
+});
+
+test('unclosed titled theater reads its complete HTML panel without swallowing the following status or summary', () => {
+ const raw = '<content>正文。</content>\n<small_theater:幕间><section><details><p>花絮。</p></details></section>\n后续元数据。<details>总结。</details>\n<theater>第二幕。</theater>';
+ assert.deepEqual(readingPlan(raw, [], undefined, ['content','small_theater']), [{narration:'正文。'},{narration:'花絮。'},{narration:'第二幕。'}]);
+});
+
 test('a phone tag mentioned in foundation reasoning cannot hide the following story', () => {
  const raw = '<foundation>准备输出 `<phone>`。</foundation>\n<content>他抬起头。\n“早。”<tts>A|calm|早。</tts></content>\n<phone>A：早</phone>\n<snow>小剧场。</snow>';
  assert.deepEqual(readingPlan(raw, parseDialogue(raw), [], ['content','snow']), [

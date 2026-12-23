@@ -6,7 +6,8 @@
 // named 旁白 in the 角色 App (an engine's voice: costs its characters, kept in the cache like any line).
 
 export const NARRATOR = '旁白';
-const THEATER_TAG = /^(?:小剧场|theater)$/i;
+const THEATER_NAMES = '小剧场|theat(?:er|re|her)|small[_-]theat(?:er|re|her)';
+const THEATER_TAG = new RegExp(`^(?:${THEATER_NAMES})(?:[:：][^<>]*)?$`, 'i');
 /** Tags read past by default: status bars and folded extras. */
 export const NARRATION_SKIP = Object.freeze(['状态栏', 'status', 'statusbar', 'details']);
 /** Tags a preset wraps the story in: when a reply has one, only what is inside it is read. */
@@ -65,6 +66,45 @@ function followingPanelEnd(text, start) {
     if (!/^(?:style|script)$/i.test(match[1])) return at;
   }
 }
+/** A theater may carry a title in the tag name, or wrap a complete HTML panel without its own closing tag. */
+function theaterRanges(text, skipped) {
+  const hidden = index => skipped.some(([a, b]) => index >= a && index < b);
+  const openings = [...text.matchAll(new RegExp(`<(${THEATER_NAMES})(?:[:：][^<>\\r\\n]*)?(?:\\s[^<>]*)?>`, 'gi'))]
+    .filter(match => !hidden(match.index));
+  const ranges = [];
+  for (let i = 0; i < openings.length; i++) {
+    const opening = openings[i], start = opening.index, after = start + opening[0].length;
+    if (ranges.length && start < ranges.at(-1)[1]) continue;
+    const limit = openings[i + 1]?.index ?? text.length;
+    const close = new RegExp(`<\\/${escapeRe(opening[1])}(?:[:：][^<>\\r\\n]*)?\\s*>`, 'gi');
+    close.lastIndex = after;
+    let end = close.exec(text);
+    while (end && end.index < limit && hidden(end.index)) end = close.exec(text);
+    if (end && end.index < limit) { ranges.push([start, close.lastIndex]);continue; }
+    const panelEnd = followingPanelEnd(text, after);
+    if (panelEnd > after && panelEnd <= limit) ranges.push([start, panelEnd]);
+  }
+  return ranges;
+}
+
+/** Folded extras stay skipped, except for the portion explicitly marked as theater. */
+function skipFoldedExtras(text, skipped, theater) {
+  const details = /<details(?=[\s>/])[^>]*>[\s\S]*?(?:<\/details\s*>|$)/gi;
+  for (let match; (match = details.exec(text));) {
+    const hidden = skipped.find(([a, b]) => match.index >= a && match.index < b);
+    if (hidden) { details.lastIndex = hidden[1];continue; }
+    const end = details.lastIndex;
+    let from = match.index;
+    for (const [a, b] of theater) {
+      if (b <= from) continue;
+      if (a >= end) break;
+      if (a > from) skipped.push([from, a]);
+      from = Math.max(from, b);
+    }
+    if (from < end) skipped.push([from, end]);
+  }
+  skipped.sort((a, b) => a[0] - b[0]);
+}
 /**
  * The parts of a reply not read: [start, end) ranges, in order. The reply is read from the start, so a tag named inside a
  * part already skipped (a thinking block that lists 「`<details>` -> `<!-- SDC-end -->`」) opens nothing.
@@ -83,7 +123,9 @@ export function skippedRanges(raw, skip = NARRATION_SKIP, body = NARRATION_BODY,
   add(/\[([A-Za-z][\w-]*)_START\][\s\S]*?(?:\[\1_END\]|$)/g);
   // Thinking and the listed tags: to their end, or to the end of the reply when it was never closed; 「开头…结尾」
   // from its opening words to its closing ones.
-  for (const tag of ['think', 'thinking', 'foundation', 'style', 'script', ...cleanSkip(skip).filter(tag => !readTheater || !THEATER_TAG.test(tag))]) {
+  const skipNames = cleanSkip(skip);
+  const foldedExtras = readTheater && skipNames.some(tag => /^details$/i.test(tag));
+  for (const tag of ['think', 'thinking', 'foundation', 'style', 'script', ...skipNames.filter(tag => !readTheater || (!THEATER_TAG.test(tag) && !/^details$/i.test(tag)))]) {
     const marker = /^<!--(.*?)-->$/.exec(tag);
     if (marker) {
       const name = escapeRe(marker[1]), open = new RegExp(`<!--\\s*${name}\\s*-->`, 'gi'), close = new RegExp(`<!--\\s*(?:/\\s*${name}|${name}\\s*(?:结束|END)|(?:结束|END)\\s*${name})\\s*-->`, 'gi'), nextOpen=new RegExp(open.source,'gi');
@@ -113,8 +155,10 @@ export function skippedRanges(raw, skip = NARRATION_SKIP, body = NARRATION_BODY,
     if (!best) break;
     out.push(best);at = Math.max(best[1], best[0] + 1);
   }
+  const theater = readTheater ? theaterRanges(text, out) : [];
+  if (foldedExtras) skipFoldedExtras(text, out, theater);
   // A preset that wraps the story in <content> (or another 正文标签): what is outside it (status bars, summaries, extras) is not read.
-  const story = [], names = cleanBody(body);
+  const story = [], names = cleanBody(body).filter(tag => !readTheater || !THEATER_TAG.test(tag));
   if (!names.length) return out;
   for (const m of text.matchAll(new RegExp(`<(${names.map(escapeRe).join('|')})(?:\\s[^<>]*)?>`, 'gi'))) {
     if (out.some(([a, b]) => m.index >= a && m.index < b) || (story.length && m.index < story.at(-1)[1])) continue;
@@ -123,10 +167,8 @@ export function skippedRanges(raw, skip = NARRATION_SKIP, body = NARRATION_BODY,
     story.push([m.index, end ? end.index + end[0].length : text.length]);
   }
   if (!story.length) return out;
-  if (readTheater) {
-    for (const match of text.matchAll(/<(小剧场|theater)(?:\s[^<>]*)?>[\s\S]*?<\/\1\s*>/gi)) {
-      if (!out.some(([a, b]) => match.index >= a && match.index < b)) story.push([match.index, match.index + match[0].length]);
-    }
+  if (theater.length) {
+    story.push(...theater);
     story.sort((a, b) => a[0] - b[0]);
   }
   let from = 0;
