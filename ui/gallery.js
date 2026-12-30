@@ -6,9 +6,11 @@ import {icon} from './icons.js';
 import {openAlbum} from './album-viewer.js';
 import {eachThumb, thumbBlob} from './thumbs.js';
 import {photoWall} from './photo-wall.js';
+import {objectURLs} from './object-urls.js';
 import {nudge} from './carry.js';
 import {canCopyPicture, copyPicture} from './draw-images.js';
 import {slideSelect} from './photo-select.js';
+import {pickReplacement} from './replacement-album.js';
 import {saveFile, shareFile, shareFiles, canShareFiles, zipFiles, plainImage} from '../download.js';
 import {FAVORITES, byNewest, photoDays, photoSources, albumsInOrder} from '../core/albums.js';
 
@@ -24,11 +26,12 @@ function batches(rows, bytes, files = Infinity) {
 }
 
 export function galleryApp(ctx) {
-  const {api, win} = ctx, v = createView(ctx, 'gallery'), urls = new Map();
+  const {api, win} = ctx, v = createView(ctx, 'gallery'), urls = objectURLs(win);
   // tab: 图库 or 相簿; place: inside a 相簿 ({kind: 'album', id}) or a source ({kind: 'source', key}); selecting: the photos
   // ticked (null when not choosing); shown: the ids in the grid, in order; viewer: the photo open full screen.
   let ownHeart = 0, epoch = 0, tab = 'all', place = null, selecting = null, shown = [], viewer = null, rows = [], byId = new Map(), sources = null, albums = [], hearts = new Set(), gestureAt = 0, drawn = '';
-  const urlFor = (id, blob) => { if (!urls.has(id)) urls.set(id, win.URL.createObjectURL(blob)); return urls.get(id); };
+  v.pagePath = () => place ? [place] : [];
+  const urlFor = (id, blob) => urls.put(id, blob);
   const importButton = `<label class="chip-button file-button">${icon('import')}导入<input type="file" data-photo-files multiple accept="${IMPORT_TYPES}" aria-label="导入照片"></label>`;
   const photoFile = async id => { const photo = await api.getPhoto(id); if (!photo) throw Error('这张照片已经不在了'); return {source: photo.blob, name: photo.name}; };
 
@@ -41,7 +44,7 @@ export function galleryApp(ctx) {
     const known = new Set(byId.keys());
     albums = albumsInOrder(lists, known);
     hearts = new Set(albums.find(a => a.id === FAVORITES)?.photos || []);
-    for (const [id, url] of urls) if (!known.has(id)) { win.URL.revokeObjectURL(url); urls.delete(id); }
+    for (const id of urls.keys()) if (!known.has(id)) urls.revoke(id);
     if (selecting) selecting = new Set([...selecting].filter(id => known.has(id)));
   }
   const albumNow = () => place?.kind === 'album' ? albums.find(a => a.id === place.id) || (place.id === FAVORITES ? {id: FAVORITES, name: '收藏', photos: []} : null) : null;
@@ -163,7 +166,8 @@ export function galleryApp(ctx) {
     const d = ctx.dialog(title, `${field('名字', input('album-name', value, 'text', 'maxlength="30" autocomplete="off" placeholder="比如：喜欢的立绘"'))}<div class="actions"><button type="button" class="primary" data-action="go">好</button></div>`, {over});
     const box = d.body.querySelector('[data-field=album-name]');
     const submit = async b => {
-      if (b) b.disabled = true;
+      if (!b || b.disabled) return;
+      b.disabled = true;
       try { await go(box.value); d.close(); } catch (error) { ctx.notify(error.message, {error: true}); if (b) b.disabled = false; }
     };
     d.body.addEventListener('click', e => { const b = e.target.closest('[data-action=go]'); if (b && !b.disabled) submit(b); });
@@ -191,26 +195,16 @@ export function galleryApp(ctx) {
       } catch (error) { ctx.notify(error.message, {error: true}); }
     });
   }
-  /** 添加照片: the album's photos not in it yet, picked as anywhere else: a tap, or held and moved. */
-  function addPhotos(album) {
-    const inside = new Set(album.photos), list = rows.filter(r => !inside.has(r.id)), picked = new Set();
-    if (!list.length) { ctx.notify(rows.length ? '所有照片都在里面了' : '相册里还没有照片'); return; }
-    const pieces = photoWall({api, win, tile: (r, url) => `<button type="button" data-id="${esc(r.id)}" aria-pressed="${picked.has(r.id)}" aria-label="选择 ${esc(r.name)}"><img decoding="async" draggable="false" data-photo="${esc(r.id)}" alt="${esc(r.name)}"${url ? ` src="${esc(url)}"` : ''}></button>`});
-    const d = ctx.dialog(`放进「${album.name}」`, `${pieces.html([{rows: list}], ' selecting album-pick')}<div class="actions album-pick-go"><button type="button" class="primary" data-action="go" disabled>点照片来选择，或者按住一滑</button></div>`);
-    pieces.mount(d.body);
-    d.onClose(() => pieces.stop());
-    const tiles = () => d.body.querySelectorAll('.photo-grid [data-id]'), go = d.body.querySelector('[data-action=go]');
-    const show = () => { for (const b of tiles()) b.setAttribute('aria-pressed', String(picked.has(b.dataset.id))); go.disabled = !picked.size; go.textContent = picked.size ? `放进去 ${picked.size} 张` : '点照片来选择，或者按住一滑'; };
-    const sliding = slideSelect({ctx, root: d.body, scroller: d.body, order: () => list.map(r => r.id), picked: id => picked.has(id), pick: (id, on) => { if (on) picked.add(id); else picked.delete(id); }, choosing: () => true, changed: show, covered: () => go.offsetHeight + 12});
-    d.body.addEventListener('click', async e => {
-      const b = e.target.closest('[data-id]');
-      if (b && !sliding.justEnded()) { const id = b.dataset.id; if (picked.has(id)) picked.delete(id); else picked.add(id); show(); return; }
-      if (e.target.closest('[data-action=go]') && picked.size) {
-        go.disabled = true;
-        try { await api.addToAlbum(album.id, [...picked]); d.close(); ctx.notify(`放进去了 ${picked.size} 张`); await render(); }
-        catch (error) { go.disabled = false; ctx.notify(error.message, {error: true}); }
-      }
+  async function addPhotos(album) {
+    const inside = new Set(album.photos);
+    if (!rows.some(r => !inside.has(r.id))) { ctx.notify(rows.length ? '所有照片都在里面了' : '相册里还没有照片'); return; }
+    const picked = await pickReplacement(ctx, api, {
+      title: `放进「${album.name}」`, exclude: inside, multiple: Infinity, device: false, confirmLabel: '放进去',
+      onConfirm: ids => api.addToAlbum(album.id, ids)
     });
+    if (!picked) return;
+    ctx.notify(`放进去了 ${picked.length} 张`);
+    await render();
   }
   /**
    * 导出到手机: a whole 相簿 or what was picked. On a phone 存到手机相册 is the system's share sheet (保存图片), a few at a time;
@@ -310,7 +304,7 @@ export function galleryApp(ctx) {
           ctx.notify(r.updated && !r.added ? '这张图已经是 Vibe 了' : '已存成 Vibe，在绘图的 Vibe 页里');
         }},
         {key: 'delete', icon: 'trash', label: '删除', danger: true, run: async x => {
-          if (!await ctx.confirm('删除这张照片？', '使用它的壁纸和图标会恢复默认。')) return;
+          if (!await ctx.confirm('删除这张照片？', '用它当的壁纸、图标、头像和聊天背景会恢复默认；朋友圈配图和查手机照片变回「没画」，想要可以再画。')) return;
           await api.deletePhoto(x); changed = true; ctx.notify('已删除');
           return 'removed';
         }}
@@ -375,7 +369,7 @@ export function galleryApp(ctx) {
   v.root.addEventListener('contextmenu', e => { if (lifted) e.preventDefault(); });
 
   v.back = () => {
-    if (viewer) { viewer.close(); return true; }
+    if (viewer) { viewer.requestClose(); return true; }
     if (selecting) { leaveChoosing(); return true; }
     if (place) { place = null; tab = 'albums'; render().catch(e => ctx.notify(e.message)); return true; }
     return false;
@@ -383,7 +377,7 @@ export function galleryApp(ctx) {
   // A finger on the grid is not interrupted: what came meanwhile shows when it is lifted, with the next change.
   v.refresh = () => ownHeart || slide.active || lifted?.on ? undefined : render();
   const dispose = v.dispose;
-  v.dispose = () => { epoch++; viewer?.close(); wall.stop(); for (const url of urls.values()) win.URL.revokeObjectURL(url); urls.clear(); dispose(); };
+  v.dispose = () => { epoch++; viewer?.close(); wall.stop(); urls.dispose(); dispose(); };
   v.on('change', '[data-photo-files]', async el => {
     el.disabled = true;
     try {
@@ -398,19 +392,19 @@ export function galleryApp(ctx) {
       case 'photo':
         if (selecting) { const id = el.dataset.id; if (selecting.has(id)) selecting.delete(id); else selecting.add(id); syncSelection(); break; }
         openPhoto(el.dataset.id, (el.querySelector('img') || el).getBoundingClientRect()); break;
-      case 'album-tab': if (tab !== el.dataset.tab) { tab = el.dataset.tab; selecting = null; await render(); v.root.scrollTop = 0; } break;
-      case 'open-album': place = {kind: 'album', id: el.dataset.albumId}; selecting = null; await render(); v.root.scrollTop = 0; break;
-      case 'open-source': place = {kind: 'source', key: el.dataset.key}; selecting = null; await render(); v.root.scrollTop = 0; break;
+      case 'album-tab': if (tab !== el.dataset.tab) { tab = el.dataset.tab; selecting = null; await render(); } break;
+      case 'open-album': place = {kind: 'album', id: el.dataset.albumId}; selecting = null; await render(); break;
+      case 'open-source': place = {kind: 'source', key: el.dataset.key}; selecting = null; await render(); break;
       case 'album-new':
-        nameSheet('新建相簿', '', async name => { const made = await api.saveAlbum({name}); place = {kind: 'album', id: made.id}; await render(); v.root.scrollTop = 0; });
+        nameSheet('新建相簿', '', async name => { const made = await api.saveAlbum({name}); place = {kind: 'album', id: made.id}; await render(); });
         break;
-      case 'album-add': { const album = albumNow(); if (album) addPhotos(album); break; }
+      case 'album-add': { const album = albumNow(); if (album) await addPhotos(album); break; }
       case 'album-export': { const list = here(); if (list.length) exportSheet(list, albumNow()?.name || sourceNow()?.label || '相册'); break; }
       case 'album-menu': {
         const album = albumNow(), favs = album?.id === FAVORITES;
         if (!album) break;
         const key = await menu(ctx, album.name, [{key: 'add', icon: 'add', label: '添加照片'}, ...(here().length ? [{key: 'export', icon: 'download', label: '导出到手机'}] : []), ...(favs ? [] : [{key: 'rename', icon: 'edit', label: '改名'}, {key: 'delete', icon: 'trash', label: '删除相簿', note: '里面的照片还在图库里', danger: true}])]);
-        if (key === 'add') addPhotos(album);
+        if (key === 'add') await addPhotos(album);
         else if (key === 'export') exportSheet(here(), album.name);
         else if (key === 'rename') nameSheet('改名', album.name, async name => { await api.saveAlbum({id: album.id, name}); await render(); });
         else if (key === 'delete' && await ctx.confirm(`删除相簿「${album.name}」？`, '里面的照片还在图库里。')) { await api.deleteAlbum(album.id); place = null; tab = 'albums'; await render(); ctx.notify('相簿删了，照片还在'); }
@@ -464,6 +458,15 @@ export function galleryApp(ctx) {
       }
     }
   });
+  // The 今天 page's photo widget (0.9.47): the album opens on that very photo, with the library behind it.
+  v.edit = async id => {
+    if (!id) return;
+    place = null; tab = 'all';
+    await render();
+    if (v.disposed) return;
+    if (!shown.includes(id)) shown = [...shown, id];
+    openPhoto(id);
+  };
   render().catch(e => ctx.notify(e.message));
   return v;
 }

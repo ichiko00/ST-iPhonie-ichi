@@ -5,17 +5,68 @@
 // the user's own music sources (songs, albums, artists; more pages), and 设置: 背景音乐 (off / tap / auto), its rule,
 // the volume and the sources. Playing happens in the tavern page (host-music.js), so it goes on while the phone is put
 // away.
-import {createView, esc, btn, field, input, textArea, toggle, heading, groupTitle, empty, help} from './common.js';
+import {heardTrack} from '../core/music.js';
+import {createView, esc, btn, field, input, select, textArea, toggle, heading, groupTitle, empty, help} from './common.js';
 import {icon} from './icons.js';
+import {lockSliders} from './slider-lock.js';
+import {morph, morphPoints} from './carry.js';
 import {writePanel} from './music-write.js';
 import {BGM_MODES, BGM_MODE_NAMES, DEFAULT_BGM_RULE, SELF_HOSTED, PLAY_MODES, PLAY_MODE_NAMES, GROUP_KINDS, MUSIC_LIMITS, normalizeSource, bestMatch} from '../core/music.js';
 import {sortPicked, lots, readPicked, lrcText} from '../core/music-files.js';
-import {isGoMusic, GO_PLATFORMS, GO_LOGINS, GO_QR_NAMES, GO_ACCOUNT_LISTS} from '../core/go-music.js';
+import {isGoMusic, GO_PLATFORMS, GO_LOGINS, goLoginMethods, GO_QR_NAMES, GO_ACCOUNT_LISTS} from '../core/go-music.js';
+import {COMPANION_MUSIC_PLATFORMS, COMPANION_MUSIC_SOURCE_ID} from '../core/companion.js';
+import {openCompanionSheet} from './companion-settings.js';
 import {qrMatrix, qrSvg} from '../core/qr.js';
 import {saveFile} from '../download.js';
 
 const clock = s => !Number.isFinite(s) || s <= 0 ? '0:00' : `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+// The play triangle split in two halves, and the two bars of pause: four points each, in the same order, so the one
+// can turn into the other by moving its points (the right half's tip is the same point twice).
+const PLAY_SHAPE = [[[7, 4.5], [12, 7.5], [12, 16.5], [7, 19.5]], [[12, 7.5], [19.5, 12], [19.5, 12], [12, 16.5]]];
+const PAUSE_SHAPE = [[[8, 5], [11, 5], [11, 19], [8, 19]], [[13, 5], [16, 5], [16, 19], [13, 19]]];
 const label = t => t ? (t.artist ? `${t.title} - ${t.artist}` : t.title) : '';
+const hashSeed = s => { let h = 2166136261; for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619); return h >>> 0; };
+// Curated studio record-label palettes (deterministic per song, like Bookshelf's cloth spines)
+const VINYL_LABELS = [
+  ['#e86f51', '#b43c2e', '#ffd9c2'],
+  ['#4e7ab5', '#2a4a7f', '#cfe3ff'],
+  ['#4d9a7f', '#246651', '#c7f5e3'],
+  ['#d69445', '#995c1f', '#ffe8bc'],
+  ['#c96387', '#893356', '#ffd2e3'],
+  ['#7d68b8', '#4a3882', '#dfd7ff'],
+  ['#3c8fa1', '#1e5b6b', '#c6f1fa'],
+  ['#c2704e', '#7e3e27', '#ffe0cf']
+];
+const TAPE_BANDS = ['#d96459', '#4a83b8', '#4b9b78', '#d4943a', '#b8628b', '#7a68b4', '#3b909e'];
+const vinylStyle = t => {
+  const [a, b, ring] = VINYL_LABELS[hashSeed(`${t?.title || ''}|${t?.artist || ''}`) % VINYL_LABELS.length];
+  return `--vinyl-a:${a};--vinyl-b:${b};--vinyl-ring:${ring}`;
+};
+const tapeStyle = (name, all = false) => all ? '--tape-accent:var(--accent-btn)' : `--tape-accent:${TAPE_BANDS[hashSeed(name || '') % TAPE_BANDS.length]}`;
+const TONEARM_SVG = `<svg class="music-tonearm-svg" viewBox="0 0 72 132" fill="none" aria-hidden="true">
+  <defs>
+    <linearGradient id="stToneMetal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#f2f4f8"/>
+      <stop offset="48%" stop-color="#b7beca"/>
+      <stop offset="100%" stop-color="#6b7280"/>
+    </linearGradient>
+    <linearGradient id="stToneHead" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#3c414b"/>
+      <stop offset="100%" stop-color="#191c22"/>
+    </linearGradient>
+  </defs>
+  <rect x="44" y="2" width="12" height="14" rx="3" fill="url(#stToneHead)" stroke="rgba(255,255,255,.22)" stroke-width="1"/>
+  <circle cx="50" cy="24" r="11" fill="url(#stToneMetal)" stroke="rgba(0,0,0,.22)" stroke-width="1"/>
+  <circle cx="50" cy="24" r="4.2" fill="#2c3038"/>
+  <path d="M50 32 L50 72 C50 86 44 96 31 106 L25 111" stroke="url(#stToneMetal)" stroke-width="4.4" stroke-linecap="round"/>
+  <path d="M50 32 L50 72 C50 86 44 96 31 106 L25 111" stroke="rgba(255,255,255,.45)" stroke-width="1.2" stroke-linecap="round"/>
+  <g transform="translate(22 108) rotate(36)">
+    <rect x="-5.5" y="-3" width="11" height="19" rx="2.5" fill="url(#stToneHead)" stroke="rgba(255,255,255,.25)" stroke-width=".9"/>
+    <path d="M5.5 3 L10 5.5" stroke="url(#stToneMetal)" stroke-width="1.8" stroke-linecap="round"/>
+    <rect x="-2.4" y="13.5" width="4.8" height="3.2" rx="1" fill="#e86f51"/>
+  </g>
+</svg>`;
+const EQ_BARS = '<span class="music-eq" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>';
 const SOURCE_FIELDS = [
   ['name', '名字', '比如：我的音源'],
   ['search', '搜索地址', 'https://…?keyword={{query}}'],
@@ -57,7 +108,11 @@ const skippedText = r => r.skipped.slice(0, 40).map(s => `「${s.name}」${s.why
 
 export function musicApp(ctx) {
   const {api} = ctx, v = createView(ctx, 'music');
-  let mode = 'main', tab = 'library', songs = [], results = [], searchErrors = [], searchNote = '', query = '', searching = false, epoch = 0, editing = null, showLyrics = false, test = null, sourceTest = 0;
+  let mode = 'main', tab = 'library', songs = [], results = [], searchErrors = [], searchNote = '', query = '', searching = false, searchTicket = 0, epoch = 0, editing = null, showLyrics = false, test = null, sourceTest = 0;
+  // 歌词跟随: true while the box keeps the line being sung in the middle. Scrolling it by hand stops that until
+  // 「回到当前歌词」 is tapped (a new song, or the lyrics opened again, follows from the start).
+  let follow = true, arrowFrame = 0, shelfScroll = 0;
+  v.pagePath = () => mode === 'main' ? [] : mode === 'source' ? ['settings', mode] : [mode];
   // 正文点的歌; what the search looks for (单曲 / 专辑 / 歌手), the albums or artists found, the page, whether there is
   // more; an album or artist opened: {g, songs, page, more, loading, error}
   let heard = [], kind = 'song', groups = [], page = 0, more = false, group = null;
@@ -71,26 +126,87 @@ export function musicApp(ctx) {
   const addingLine = () => adding ? `<p class="hint music-adding" role="status" data-music-adding>${esc(addingText())}</p>`
     : addedNote && (addedNote.skipped.length || addedNote.error) ? `<p class="hint music-adding" role="status">${esc(addedText(addedNote) + (addedNote.error ? '：' + addedNote.error : ''))}${addedNote.skipped.length || addedNote.others ? help(skippedText(addedNote)) : ''}</p>` : '';
   const state = () => api.getState().music;
-  /** 写歌's pages come and go through this: where to be (top: from the start of the page). */
-  const go = (where, top = false) => { mode = where; if (where === 'main') tab = 'write'; render(); if (top) v.root.scrollTop = 0; };
+  const go = where => { mode = where; if (where === 'main') tab = 'write'; render(); };
   go.mode = () => mode;
   const writer = writePanel(ctx, {v, go});
   const now = () => { try { return api.musicStatus?.() || null; } catch { return null; } };
 
   // 正在播放: built once per song (and when the lyrics view opens or closes), then only patched — redrawn every second,
   // the turning disc would start over each time.
-  const keyOf = s => s?.track ? JSON.stringify([s.track.title, s.track.artist, s.track.from, showLyrics, (s.lyrics || []).length]) : '';
+  const keyOf = s => s?.track ? JSON.stringify([s.track.id, s.track.title, s.track.artist, s.track.from, showLyrics, (s.lyrics || []).length]) : '';
   function nowPlaying() {
     const s = now(), t = s?.track;
-    if (!t) return `<div class="music-now idle" data-now-key=""><span class="music-cover" aria-hidden="true">${icon('music')}</span><div class="music-now-text"><strong>没有在放歌</strong><small>点歌单或搜索结果里的歌开始放</small></div></div>`;
+    if (!t) return `<div class="music-now idle" data-now-key="">
+      <div class="music-idle-deck" aria-hidden="true">
+        <span class="music-cover"><span class="vinyl-sheen"></span><span class="vinyl-label"><b>HI-FI</b><em>LP</em></span><span class="vinyl-spindle"></span></span>
+        <span class="music-idle-arm">${TONEARM_SVG}</span>
+      </div>
+      <div class="music-now-text">
+        <span class="music-deck-badge"><i class="music-led"></i>STANDBY · 33⅓ RPM</span>
+        <strong>没有在放歌</strong>
+        <small>点歌单、搜索或正文里的 ♪ 放上唱盘</small>
+      </div>
+    </div>`;
     const lines = s.lyrics || [];
-    const lyricView = `<div class="music-lyrics" data-music-lyrics>${lines.length ? lines.map((l, i) => `<button type="button" class="music-lyric" data-action="lyric-seek" data-i="${i}" data-at="${l.at}">${esc(l.text || '♪')}</button>`).join('') : `<p class="music-no-lyric">这首歌没有歌词${t.origin === 'file' ? '<br><small>在歌单里点这首歌的「⋯」可以贴 LRC 歌词</small>' : ''}</p>`}</div>`;
-    return `<div class="music-now${showLyrics ? ' lyric-view' : ''}" data-now-key="${esc(keyOf(s))}"><div class="music-now-top"><button type="button" class="music-cover" data-action="lyrics" aria-label="${showLyrics ? '收起歌词' : '看歌词'}" title="${showLyrics ? '收起歌词' : '点一下看歌词'}">${icon('music')}</button>
-        <div class="music-now-text"><strong>${esc(t.title)}</strong><small>${esc(t.artist || (t.from === 'bgm' ? '背景音乐' : ''))}${t.from === 'bgm' ? ' · 正文点的歌' : ''}</small></div></div>
-      ${showLyrics ? lyricView : `<button type="button" class="music-lyric-line" data-action="lyrics" data-music-line aria-label="看歌词"></button>`}
-      <div class="music-progress"><span data-music-pos>0:00</span><input type="range" class="slider" min="0" max="1" value="0" data-music-seek aria-label="播放进度"><span data-music-dur>0:00</span></div>
+    const discStyle = vinylStyle(t);
+    const discMarkup = `<button type="button" class="music-cover" style="${discStyle}" data-action="lyrics" aria-label="${showLyrics ? '收起歌词' : '看歌词'}" title="${showLyrics ? '收起歌词' : '点一下看歌词'}"><span class="vinyl-sheen" aria-hidden="true"></span><span class="vinyl-label" aria-hidden="true"><b>SIDE A</b><em>33⅓</em></span><span class="vinyl-spindle" aria-hidden="true"></span></button>`;
+    const lyricView = `<div class="music-lyrics-wrap"><div class="music-lyrics" data-music-lyrics data-keep-scroll="music-lyrics"${follow ? ' data-fast-scroll="off"' : ''}>${lines.length ? lines.map((l, i) => `<button type="button" class="music-lyric" data-action="lyric-seek" data-i="${i}" data-at="${l.at}">${esc(l.text || '♪')}</button>`).join('') : `<p class="music-no-lyric">这首歌没有歌词${t.origin === 'file' ? '<br><small>在歌单里点这首歌的「⋯」可以贴 LRC 歌词</small>' : ''}</p>`}</div><button type="button" class="music-lyric-back" data-action="lyric-follow" aria-label="回到当前歌词" title="回到当前歌词" hidden>${icon('down')}</button></div>`;
+    const topStage = showLyrics
+      ? `<div class="music-now-top">${discMarkup}
+          <div class="music-now-text"><strong>${esc(t.title)}</strong><small>${esc(t.artist || (t.from === 'bgm' ? '背景音乐' : ''))}${t.from === 'bgm' ? ' · 正文点的歌' : ''}</small></div>
+          <div class="music-top-side">${EQ_BARS}<button type="button" class="music-stage-chip" data-action="lyrics" aria-label="回到黑胶唱盘">唱盘</button></div>
+        </div>${lyricView}`
+      : `<div class="music-deck-bar">
+          <span class="music-deck-badge"><i class="music-led"></i><span data-music-deck-state>HI-FI · 33⅓</span></span>
+          <div class="music-deck-right">${EQ_BARS}<button type="button" class="music-stage-chip" data-action="lyrics" aria-label="展开舞台歌词">歌词</button></div>
+        </div>
+        <div class="music-deck-stage">
+          <div class="music-platter-aura" aria-hidden="true"></div>
+          <div class="music-platter-well">${discMarkup}</div>
+          <div class="music-tonearm-assembly" aria-hidden="true"><span class="music-tonearm-gimbal"></span><span class="music-tonearm-arm">${TONEARM_SVG}</span></div>
+        </div>
+        <div class="music-now-text music-now-centered"><strong>${esc(t.title)}</strong><small>${esc(t.artist || (t.from === 'bgm' ? '背景音乐' : ''))}${t.from === 'bgm' ? ' · 正文点的歌' : ''}</small></div>
+        <button type="button" class="music-lyric-line" data-action="lyrics" data-music-line aria-label="看歌词"></button>`;
+    return `<div class="music-now${showLyrics ? ' lyric-view' : ''}" data-now-key="${esc(keyOf(s))}">${topStage}
+      <div class="music-progress"><span data-music-pos>0:00</span><input type="range" class="slider" min="0" max="1" value="0" style="--prog:0%" data-music-seek aria-label="播放进度"><span data-music-dur>0:00</span></div>
       <div class="music-controls">${btn('music-mode', icon(MODE_ICON[state().mode] || 'repeat'), 'round-button music-mode', `aria-label="${PLAY_MODE_NAMES[state().mode] || '顺序播放'}（点一下换）" title="${PLAY_MODE_NAMES[state().mode] || '顺序播放'}"`)}${btn('music-prev', icon('prev', true), 'round-button', 'aria-label="上一首"')}${btn('music-toggle', '', 'music-main', 'aria-label="播放"')}${btn('music-next', icon('skip', true), 'round-button', 'aria-label="下一首"')}${btn('music-stop', icon('stop', true), 'round-button', 'aria-label="停止"')}</div>
       <p class="hint music-message" role="status" data-music-message hidden></p></div>`;
+  }
+  /**
+   * The play / pause button: the triangle and the two bars are the same two shapes, so it turns from one into the
+   * other in place instead of swapping two pictures. Tapping again while it is still turning carries on from the
+   * shape it has by then (carry.js morph), so a quick double tap reads as one movement.
+   */
+  function morphPlayPause(toggle, playing) {
+    const to = playing ? PAUSE_SHAPE : PLAY_SHAPE;
+    let paths = toggle.querySelectorAll('path');
+    if (paths.length !== 2) {
+      toggle.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path/><path/></svg>';
+      paths = toggle.querySelectorAll('path');
+      paths.forEach((p, i) => morphPoints(p, to[i]));
+      return;
+    }
+    paths.forEach((p, i) => { if (!morph(ctx.win, p, to[i])) morphPoints(p, to[i]); });
+  }
+  /** Brings the line being sung into the middle of the box; smooth when asked for and the browser allows it. */
+  function centerLine(box, cur, smooth) {
+    const top = box.scrollTop + cur.getBoundingClientRect().top - box.getBoundingClientRect().top - (box.clientHeight - cur.offsetHeight) / 2;
+    box.scrollTo({top: Math.max(0, top), behavior: smooth && !ctx.win.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto'});
+  }
+  function paintLyricArrow(box, cur, back) {
+    if (!back) return;
+    const b = !follow && cur ? box.getBoundingClientRect() : null;
+    const r = b && cur.getBoundingClientRect();
+    const dir = !r ? '' : r.bottom <= b.top + 2 ? 'up' : r.top >= b.bottom - 2 ? 'down' : '';
+    back.hidden = !dir;
+    if (dir && back.dataset.dir !== dir) { back.dataset.dir = dir; back.innerHTML = icon(dir); }
+  }
+  function lyricScrolled({currentTarget: box}) {
+    if (follow || arrowFrame) return;
+    arrowFrame = ctx.win.requestAnimationFrame(() => {
+      arrowFrame = 0;
+      if (box.isConnected) paintLyricArrow(box, box.querySelector('.now'), box.parentElement.querySelector('.music-lyric-back'));
+    });
   }
   /** The parts that change while a song plays: time, progress, play/pause, the lyric line, the message. */
   function paintNow() {
@@ -98,13 +214,25 @@ export function musicApp(ctx) {
     if (!card || card.dataset.nowKey === undefined) return;
     const playing = s?.phase === 'playing';
     card.dataset.playing = playing ? '1' : '';
+    const activeId = s?.track?.id || '';
+    const activeKey = s?.track ? `${s.track.title || ''}\0${s.track.artist || ''}` : '';
+    for (const row of v.root.querySelectorAll('.music-row[data-song-key]')) {
+      const hit = !!s?.track && ((activeId && row.dataset.songId === activeId) || row.dataset.songKey === activeKey);
+      row.classList.toggle('is-playing', hit);
+      row.classList.toggle('is-playing-live', hit && playing);
+    }
     if (!s?.track) return;
     const set = (sel, text) => { const el = card.querySelector(sel); if (el && el.textContent !== text) el.textContent = text; };
+    set('[data-music-deck-state]', playing ? 'ON AIR · 33⅓' : 'PAUSED · 33⅓');
     set('[data-music-pos]', clock(s.position)); set('[data-music-dur]', clock(s.duration));
     const seek = card.querySelector('[data-music-seek]');
-    if (seek && ctx.doc.activeElement !== seek) { const max = String(Math.max(1, Math.round(s.duration))); if (seek.max !== max) seek.max = max; seek.value = String(Math.round(s.position)); }
+    if (seek && ctx.doc.activeElement !== seek) {
+      const maxNum = Math.max(1, Math.round(s.duration)), posNum = Math.min(maxNum, Math.max(0, Math.round(s.position)));
+      const max = String(maxNum); if (seek.max !== max) seek.max = max; seek.value = String(posNum);
+      seek.style.setProperty('--prog', `${((posNum / maxNum) * 100).toFixed(2)}%`);
+    }
     const toggle = card.querySelector('[data-action=music-toggle]');
-    if (toggle && toggle.dataset.on !== String(playing)) { toggle.dataset.on = String(playing); toggle.innerHTML = icon(playing ? 'pause' : 'play', true); toggle.setAttribute('aria-label', playing ? '暂停' : '播放'); }
+    if (toggle && toggle.dataset.on !== String(playing)) { toggle.dataset.on = String(playing); toggle.setAttribute('aria-label', playing ? '暂停' : '播放'); morphPlayPause(toggle, playing); }
     set('[data-music-line]', s.lyric || ((s.lyrics || []).length ? '♪' : '点这里看歌词'));
     const modeBtn = card.querySelector('[data-action=music-mode]'), m = state().mode || 'order';
     if (modeBtn && modeBtn.dataset.mode !== m) { modeBtn.dataset.mode = m; modeBtn.innerHTML = icon(MODE_ICON[m]); modeBtn.title = PLAY_MODE_NAMES[m]; modeBtn.setAttribute('aria-label', `${PLAY_MODE_NAMES[m]}（点一下换）`); }
@@ -114,18 +242,20 @@ export function musicApp(ctx) {
     if (box) {
       const old = box.querySelector('.now'), cur = box.querySelector(`[data-i="${s.lyricIndex}"]`);
       if (old !== cur) { old?.classList.remove('now'); cur?.classList.add('now'); }
+      if (box.onscroll !== lyricScrolled) box.onscroll = lyricScrolled;
+      const back = card.querySelector('[data-action=lyric-follow]');
       // The line being sung in the middle of the box (measured against the box itself: offsetTop counts from the card).
       // Also right after the lyrics open, when it is already marked.
-      if (cur && box.dataset.centered !== String(s.lyricIndex) && box.clientHeight) {
-        box.dataset.centered = String(s.lyricIndex);
-        const top = box.scrollTop + cur.getBoundingClientRect().top - box.getBoundingClientRect().top - (box.clientHeight - cur.offsetHeight) / 2;
-        box.scrollTo({top: Math.max(0, top), behavior: old && old !== cur && !ctx.win.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'smooth' : 'auto'});
+      if (follow) {
+        box.dataset.fastScroll = 'off';
+        if (cur && box.dataset.centered !== String(s.lyricIndex) && box.clientHeight) { box.dataset.centered = String(s.lyricIndex); centerLine(box, cur, !!old && old !== cur); }
       }
+      paintLyricArrow(box, cur, back);
     }
   }
   const where = (s, list) => list === 'results' || list === 'group' ? ' · ' + esc(s.sourceName || '') : list === 'heard' ? '' : s.origin === 'source' ? ' · ' + esc(state().sources.find(x => x.id === s.source)?.name || '音源') : ' · 本机';
   // (in 多选 a song of the 歌单 is ticked on and off instead of played)
-  const songRow = (s, i, list) => `<div class="list-row music-row${list === 'library' && picked?.has(s.id) ? ' picked' : ''}" data-list="${list}" data-i="${i}"><button type="button" class="music-row-main" data-action="play" data-list="${list}" data-i="${i}"${list === 'library' && picked ? ` aria-pressed="${picked.has(s.id)}"` : ''}><span><strong>${esc(s.title)}</strong><small>${esc(s.artist || '未知歌手')}${where(s, list)}</small></span></button>${
+  const songRow = (s, i, list) => `<div class="list-row music-row${list === 'library' && picked?.has(s.id) ? ' picked' : ''}" data-list="${list}" data-i="${i}" data-song-id="${esc(s.id || '')}" data-song-key="${esc((s.title || '') + '\0' + (s.artist || ''))}"><button type="button" class="music-row-main" data-action="play" data-list="${list}" data-i="${i}"${list === 'library' && picked ? ` aria-pressed="${picked.has(s.id)}"` : ''}><span class="music-track-slot" aria-hidden="true"><em class="music-track-num">${String(i + 1).padStart(2, '0')}</em><i class="music-row-eq"><b></b><b></b><b></b></i></span><span class="music-row-copy"><strong>${esc(s.title)}</strong><small>${esc(s.artist || '未知歌手')}${where(s, list)}</small></span></button>${
     list === 'library' && picked ? `<span class="music-check" aria-hidden="true">${picked.has(s.id) ? icon('check') : ''}</span>`
     : list === 'results' || list === 'group' ? btn('save-song', icon('add'), 'icon-button', `data-list="${list}" data-i="${i}" aria-label="加进歌单"`)
     : list === 'heard' ? btn('heard-save', icon('add'), 'icon-button', `data-i="${i}" aria-label="加进歌单"`) + btn('heard-forget', icon('trash'), 'icon-button', `data-i="${i}" aria-label="从正文点的歌里拿掉"`)
@@ -145,35 +275,41 @@ export function musicApp(ctx) {
         + `${btn('pick-add', '加到歌单', 'secondary small', none)}${here ? btn('pick-out', '拿掉', 'secondary small', none) : ''}${btn('pick-delete', '删除', 'danger small', none)}</div>` : '');
   }
   /** Draws the rows of the 歌单 again (the filter, more of them, ticks), keeping the rest of the page as it is. */
-  const redrawRows = () => { const box = v.root.querySelector('[data-music-list]'); if (box) box.innerHTML = libraryRows(); };
+  const redrawRows = () => { const box = v.root.querySelector('[data-music-list]'); if (box) { box.innerHTML = libraryRows(); paintNow(); } };
   /** The songs of the 正文点的歌 list as the player takes them (found on a source already, or to be looked up by name). */
-  const heardTracks = () => heard.map(s => ({title: s.title, artist: s.artist, ...(s.source && s.songId ? {origin: 'source', source: s.source, songId: s.songId} : {})}));
+  const heardTracks = () => heard.map(heardTrack);
 
   async function render() {
-    const ticket = ++epoch;
+    if (v.disposed) return;
+    const ticket = ++epoch, current = () => !v.disposed && ticket === epoch;
     if (mode === 'settings') return renderSettings();
     if (mode === 'source') return renderSource();
     if (mode === 'group') return renderGroup();
     if (mode === 'write-form') return writer.renderForm();
     if (mode === 'draft') return writer.renderDraft();
-    songs = await api.listSongs().catch(() => []);
-    if (tab === 'write') await writer.load();
-    lists = await api.listPlaylists?.().catch(() => []) || [];
-    if (tab === 'heard') heard = await api.listHeard?.().catch(() => []) || [];
-    if (v.disposed || ticket !== epoch) return;
+    // A read may outlive this page or be superseded by another render. Do not start the next read or publish stale rows.
+    const nextSongs = await api.listSongs().catch(() => []);
+    if (!current()) return;
+    if (tab === 'write') await writer.load(current);
+    if (!current()) return;
+    const nextLists = await api.listPlaylists?.().catch(() => []) || [];
+    if (!current()) return;
+    const nextHeard = tab === 'heard' ? await api.listHeard?.().catch(() => []) || [] : heard;
+    if (!current()) return;
+    songs = nextSongs; lists = nextLists; heard = nextHeard;
     const s = state(), sources = s.sources.filter(x => x.enabled), byId = new Map(songs.map(x => [x.id, x]));
     const mine = lists.find(p => p.id === shelf) || null;
     if (!mine) shelf = '';
     shown = mine ? mine.songs.map(id => byId.get(id)).filter(Boolean) : songs;
-    const kinds = [['song', '单曲'], ...Object.entries(GROUP_KINDS).filter(([k]) => sources.some(x => x[k + 'Search']))];
+    const kinds = [['song', '单曲'], ...Object.entries(GROUP_KINDS).filter(([k]) => sources.some(x => isGoMusic(x) ? k !== 'artist' && !!x.base : x[k + 'Search']))];
     if (!kinds.some(([k]) => k === kind)) kind = 'song';
     const found = kind === 'song' ? results : groups;
     const list = tab === 'write' ? writer.listHTML() : tab === 'heard'
-      ? (heard.length ? `<div class="actions" style="margin-top:0">${btn('play-heard', icon('play', true) + '全部播放', 'primary')}${btn('play-mixed', icon('shuffle') + '和歌单一起放', 'secondary')}${btn('heard-clear', icon('trash'), 'icon-button', 'aria-label="清空正文点的歌"')}</div>`
-        + `<p class="hint">正文点过的歌都记在这里（最新的在上面，同一首只记一次，最多 200 首）。点 + 加进歌单。</p><div class="group">${heard.map((x, i) => songRow(x, i, 'heard')).join('')}</div>`
+      ? (heard.length ? `<div class="actions music-tools heard-tools" style="margin-top:0">${btn('play-heard', icon('play', true) + '全部播放', 'primary')}${btn('play-mixed', icon('shuffle') + '和歌单一起放', 'secondary')}${btn('heard-clear', icon('trash'), 'icon-button', 'aria-label="清空正文点的歌"')}</div>`
+        + `<p class="music-caption">最新的在上面 · 同一首只记一次 · 最多 200 首 · 点 ＋ 加进歌单</p><div class="group">${heard.map((x, i) => songRow(x, i, 'heard')).join('')}</div>`
         : empty('正文还没有点过歌', '在「设置 → 背景音乐」打开点歌后，剧情每次挑的歌都会记在这里，可以再放、加进歌单。', 'music'))
       : tab === 'library'
-      ? `<div class="filter-row music-shelves" role="group" aria-label="歌单">${btn('shelf', `全部 <small>${songs.length}</small>`, '', `data-shelf="" aria-pressed="${!mine}"`)}${lists.map(p => p === mine ? btn('list-menu', `${esc(p.name)} <small>${p.songs.filter(id => byId.has(id)).length}</small>${icon('more')}`, '', `data-shelf="${esc(p.id)}" aria-pressed="true" title="再点一下改名字或删掉"`) : btn('shelf', `${esc(p.name)} <small>${p.songs.filter(id => byId.has(id)).length}</small>`, '', `data-shelf="${esc(p.id)}" aria-pressed="false"`)).join('')}${btn('new-list', icon('add') + (lists.length ? '' : '新建歌单'), '', 'aria-label="新建歌单"')}</div>`
+      ? `<div class="filter-row music-shelves" role="group" aria-label="歌单" data-keep-scroll="music-shelves">${btn('shelf', `<span class="tape-strip" aria-hidden="true"><i class="tape-reels"></i></span><span class="tape-body"><b>全部</b> <small>${songs.length}</small></span>`, 'music-tape', `style="${tapeStyle('全部', true)}" data-shelf="" aria-pressed="${!mine}"`)}${lists.map(p => p === mine ? btn('list-menu', `<span class="tape-strip" aria-hidden="true"><i class="tape-reels"></i></span><span class="tape-body"><b>${esc(p.name)}</b> <small>${p.songs.filter(id => byId.has(id)).length}</small></span>${icon('more')}`, 'music-tape', `style="${tapeStyle(p.name)}" data-shelf="${esc(p.id)}" aria-pressed="true" title="再点一下改名字或删掉"`) : btn('shelf', `<span class="tape-strip" aria-hidden="true"><i class="tape-reels"></i></span><span class="tape-body"><b>${esc(p.name)}</b> <small>${p.songs.filter(id => byId.has(id)).length}</small></span>`, 'music-tape', `style="${tapeStyle(p.name)}" data-shelf="${esc(p.id)}" aria-pressed="false"`)).join('')}${btn('new-list', icon('add') + (lists.length ? '' : '新建歌单'), 'music-tape music-tape-new', 'aria-label="新建歌单"')}</div>`
         + `<div class="actions music-tools" style="margin-top:0"><label class="primary file-button">${icon('add')}添加本机的歌<input type="file" data-music-file multiple accept="${ACCEPT}" aria-label="选择音乐文件"${adding ? ' disabled' : ''}></label>${shown.length ? btn('play-all', icon('play', true) + '全部播放', 'secondary') + btn('play-mixed', icon('shuffle'), 'icon-button', 'aria-label="和正文点的歌一起放" title="和正文点的歌一起放"') : ''}</div>`
         + addingLine()
         + (shown.length ? `${shown.length > 1 ? `<div class="music-filter"><input type="search" data-music-filter value="${esc(filter)}" placeholder="在这 ${shown.length} 首里找" aria-label="在歌单里找歌">${btn(picked ? 'pick-done' : 'pick-start', picked ? '完成' : icon('check') + '多选', 'secondary small')}</div>` : ''}<div data-music-list>${libraryRows()}</div>`
@@ -187,10 +323,15 @@ export function musicApp(ctx) {
         + (searching ? '<p class="hint" role="status">正在搜……</p>' : more && found.length ? `<div class="actions">${btn('more-results', '加载更多', 'secondary')}</div>` : '')
         + (searchNote && !searching ? `<p class="hint">${esc(searchNote)}</p>` : '')
         + discoverHTML();
+    const prevShelves = v.root.querySelector('.music-shelves');
+    if (prevShelves) shelfScroll = prevShelves.scrollLeft;
     v.draw(heading('音乐', btn('settings', icon('sliders'), 'round-button', 'aria-label="音乐设置"'), `Music · ${songs.length} 首`)
       + nowPlaying()
       + `<div class="segmented" role="group" aria-label="歌单、正文点的歌、搜索或写歌">${[['library', '歌单'], ['heard', '正文点的歌'], ['search', '搜索'], ['write', '写歌']].map(([k, l]) => `<button data-action="tab" data-tab="${k}" aria-pressed="${tab === k}">${l}</button>`).join('')}</div>`
-      + list);
+      + list, nextRoot => {
+      const nextShelves = nextRoot.querySelector('.music-shelves');
+      if (nextShelves && !prevShelves && shelfScroll) nextShelves.scrollLeft = shelfScroll;
+    });
     if (tab === 'write') writer.mountList(); else writer.dropList();
     paintNow();
   }
@@ -199,7 +340,7 @@ export function musicApp(ctx) {
   function refreshNow() {
     const card = v.root.querySelector('.music-now');
     if (!card || mode !== 'main') return;
-    if (card.dataset.nowKey !== keyOf(now())) { const tpl = ctx.doc.createElement('template'); tpl.innerHTML = nowPlaying(); card.replaceWith(tpl.content.firstElementChild); }
+    if (card.dataset.nowKey !== keyOf(now())) { const tpl = ctx.doc.createElement('template'); tpl.innerHTML = nowPlaying(); card.replaceWith(tpl.content.firstElementChild); follow = true; }
     paintNow();
   }
 
@@ -258,16 +399,17 @@ export function musicApp(ctx) {
     const s = state();
     v.draw(heading('音乐设置', '', 'Music')
       + groupTitle('背景音乐', help('打开后，剧情模型每次写正文时会按场景和情绪挑一首歌，写在正文开头（正文里显示成一个 ♪ 小标签）。\n\n点一下才放：点 ♪ 才开始放，再点暂停。\n自动放：新回复写完就自动换成它挑的歌。\n\n一首放完，按播放卡片左边的播放方式接着放：单曲循环就一直放这首，顺序或随机就接着放「正文点的歌」（或者你最后放的那个列表）。\n\n插件会先在你的歌单里找这首歌，找不到再用你添加的音源搜。'))
-      + `<div class="group pad"><div class="segmented" style="margin:0" role="group" aria-label="背景音乐">${BGM_MODES.map(k => `<button data-action="bgm" data-mode="${k}" aria-pressed="${s.bgm === k}">${BGM_MODE_NAMES[k]}</button>`).join('')}</div>
+      + `<div class="group pad"><div class="segmented" style="margin:0" role="group" aria-label="背景音乐">${BGM_MODES.map(k => `<button data-action="bgm" data-mode="${k}" aria-pressed="${s.bgm === k}">${BGM_MODE_NAMES[k]}</button>`).join('')}</div>${s.bgm !== 'off' ? `<div style="margin-top:10px">${field('背景音乐写入时机', select('bgmTagMode', s.bgmTagMode || 'inline', [['inline', '随正文一起写'], ['separate', '随回复后单独请求一起出']]), '随正文一起写：把点歌规则加进正文请求，一次生成。\n\n随回复后单独请求一起出：正文模型不带点歌规则，回复写完后再单独请求挑歌；若同时开了「回复后单独配音」「回复后单独配图」或「音效单独出」，会合并进同一次请求，不多发。')}</div>` : ''}
 </div>${s.bgm !== 'off' ? `<details data-group="music-rule"><summary>点歌规则 ${help('发给剧情模型的话。{{最近}} 会换成最近放过的歌（让它别重复），{{用户}} 换成你的名字。打开「点歌时参考我的歌单」时，会随机附上歌单里的一些歌当口味参考（不会让它老从歌单里选）。改完点一下别处就保存了。')}<small class="fold-note">${s.rule === DEFAULT_BGM_RULE ? '默认' : '改过'}</small></summary><div class="fold-body">${textArea('rule', s.rule, 'rows="9" aria-label="点歌规则"')}<div class="actions" style="margin:6px 0 0">${btn('reset-rule', icon('refresh') + '恢复默认', 'text-button')}</div></div></details>` : ''}`
       + groupTitle('播放')
-      + `<div class="group pad"><div class="field"><div class="meter-label"><span>音量</span><output>${Math.round(s.volume * 100)}%</output></div><input class="slider" type="range" min="0" max="100" step="5" value="${Math.round(s.volume * 100)}" data-music-volume aria-label="音量"></div>
+      + `<div class="group pad"><div class="field"><div class="meter-label"><span>音量</span><output>${Math.round(s.volume * 100)}%</output></div><input class="slider" type="range" min="0" max="100" step="5" value="${Math.round(s.volume * 100)}" data-music-volume="volume" aria-label="音量"></div>
         ${toggle('duck', '说台词时调小', s.duck, '朗读台词时音乐自动变小，念完恢复。')}
         ${s.bgm !== 'off' ? toggle('taste', '点歌时参考我的歌单', s.taste, '每次随机挑歌单里的一些歌给剧情模型当口味参考，让它选风格相近的别的歌，每次都换不一样的；关掉就完全不带歌单。') : ''}
         ${toggle('share', '角色会给你分享歌', s.share, '手机聊天里，角色偶尔会分享一首歌给你（一张歌曲卡片，点一下就放）；你自己放歌时，手机聊天里的角色也知道你在听什么（一起听；背景音乐不算，正文也不会知道，免得写进剧情）。')}</div>`
       + groupTitle('音源', help('插件不自带任何音源。音源是两个网址：一个用来搜歌（在放搜索词的地方写 {{query}}），一个用来取歌的播放链接（在放歌曲 ID 的地方写 {{id}}）；再告诉插件结果里列表、歌名、歌手、链接分别在哪（用点隔开的路径，比如 data.url）。\n\n音源不让网页直接读取时，会改用酒馆自带的代理（要在酒馆的 config.yaml 里把 enableCorsProxy 改成 true）。'))
-      + `<div class="group">${s.sources.map((x, i) => `<div class="list-row music-source"><span><strong>${esc(x.name)}</strong><small>${esc((isGoMusic(x) ? 'Go Music · ' + x.base : x.search).replace(/^(Go Music · )?https?:\/\//, '$1').split('/')[0])}</small></span><input class="switch" type="checkbox" data-source-on="${i}" aria-label="启用 ${esc(x.name)}" ${x.enabled ? 'checked' : ''}>${btn('edit-source', icon('edit'), 'icon-button', `data-i="${i}" aria-label="编辑 ${esc(x.name)}"`)}</div>`).join('') || '<p class="hint" style="padding:12px 16px">还没有音源。</p>'}</div>
-        <div class="actions">${btn('add-source', icon('add') + '添加音源', 'secondary')}</div>`);
+      + `<div class="group">${s.sources.map((x, i) => `<div class="list-row music-source"><span><strong>${esc(x.name)}</strong><small>${esc(x.id === COMPANION_MUSIC_SOURCE_ID ? '伴侣后端 · 网易云 / QQ / 酷我 / 咪咕 / B 站 / 5sing / Jamendo' : (isGoMusic(x) ? 'Go Music · ' + x.base : x.search).replace(/^(Go Music · )?https?:\/\//, '$1').split('/')[0])}</small></span><input class="switch" type="checkbox" data-source-on="${i}" aria-label="启用 ${esc(x.name)}" ${x.enabled ? 'checked' : ''}>${btn('edit-source', icon('edit'), 'icon-button', `data-i="${i}" aria-label="编辑 ${esc(x.name)}"`)}</div>`).join('') || '<p class="hint" style="padding:12px 16px">还没有音源。</p>'}</div>
+        <div class="actions" style="flex-wrap:wrap">${btn('add-source', icon('add') + '添加音源', 'secondary')}${s.sources.some(x => x.id === COMPANION_MUSIC_SOURCE_ID && x.enabled) ? '' : btn('enable-companion-music', icon('chain') + '接入伴侣多平台音源', 'primary')}</div>`);
+    lockSliders(v.root, ctx.win);
   }
   function renderSource() {
     if (isGoMusic(editing.draft)) return renderGoSource();
@@ -305,31 +447,45 @@ export function musicApp(ctx) {
   async function loadLogins() {
     const draft = goDraft(), mine = goLogin = {base: draft.base, loading: !!draft.base, logins: {}, error: ''};
     if (!draft.base) return;
-    try { mine.logins = await api.goMusicLogins(draft); } catch (error) { mine.error = error.message; }
+    const [status, ways] = await Promise.allSettled([api.goMusicLogins(draft), api.goMusicQrSources?.(draft)]);
+    if (status.status === 'fulfilled') mine.logins = status.value;
+    else mine.error = status.reason.message;
+    if (ways.status === 'fulfilled') mine.ways = ways.value;
     mine.loading = false;
     if (goLogin === mine && !v.disposed && mode === 'source') renderSource();
   }
   /** A Go Music source being added or edited: its name, its address, which platforms it searches; then 登录 and, once
    *  saved, the account's own playlists to take in. */
   function renderGoSource() {
-    const d = editing.draft, saved = editing.index >= 0;
+    const d = editing.draft, saved = editing.index >= 0, isCompanion = d.id === COMPANION_MUSIC_SOURCE_ID;
     if (d.base && goLogin?.base !== d.base) loadLogins();
     const L = goLogin?.base === d.base ? goLogin : null, logins = L?.logins || {};
-    const loginRow = l => `<div class="list-row go-login"><span><strong>${esc(l.name)}</strong><small>${!d.base ? '先填地址' : L?.loading ? '正在看……' : logins[l.id] ? '已登录' : '没登录'}</small></span>`
-      + (d.base ? `<span class="go-tools">${l.qr.length ? btn('go-qr', '扫码', 'secondary small', `data-login="${l.id}"`) : ''}${btn('go-cookie', '贴 Cookie', 'secondary small', `data-login="${l.id}"`)}${logins[l.id] ? btn('go-logout', '退出', 'text-button small', `data-login="${l.id}"`) : ''}</span>` : '') + '</div>';
+    const platformEntries = isCompanion
+      ? COMPANION_MUSIC_PLATFORMS.map(k => [k, GO_PLATFORMS[k] || k])
+      : Object.entries(GO_PLATFORMS);
+    const allLogins = goLoginMethods(L?.ways);
+    const shownLogins = isCompanion ? allLogins.filter(l => ['netease', 'qq', 'bilibili'].includes(l.id)) : allLogins;
+    const loginRow = l => {
+      const logged = Boolean(d.base && !L?.loading && logins[l.id]);
+      const statusText = !d.base ? '先填地址' : L?.loading ? '检测中…' : logged ? '已登录' : l.id === 'soda' && !l.qr.length ? (Array.isArray(L?.ways) ? '此音源仅支持 Cookie 登录' : '可使用 Cookie 登录') : '未登录';
+      return `<div class="list-row go-login${logged ? ' is-logged' : ''}">`
+        + `<div class="go-login-head"><strong>${esc(l.name)}</strong><span class="go-login-badge${logged ? ' is-on' : ''}">${esc(statusText)}</span></div>`
+        + (d.base ? `<div class="go-tools"><span class="go-tools-main">${l.qr.length ? btn('go-qr', '扫码登录', 'secondary small', `data-login="${l.id}"`) : ''}${btn('go-cookie', '贴 Cookie', 'secondary small', `data-login="${l.id}"`)}</span>${logged ? btn('go-logout', '退出', 'text-button small danger-text', `data-login="${l.id}"`) : ''}</div>` : '')
+        + '</div>';
+    };
     const accountRows = GO_ACCOUNT_LISTS.filter(p => logins[p]).map(p => {
       const a = goAccount[p];
       return `<div class="list-row go-account"><span><strong>${esc(GO_PLATFORMS[p])}账号里的歌单</strong><small>${a?.loading ? '正在读……' : a?.error ? esc(a.error) : a?.lists ? `${a.lists.length} 个` : '包括「我喜欢」'}</small></span>${btn('go-lists', a?.lists ? '再读一次' : '读取', 'secondary small', `data-p="${p}" ${a?.loading ? 'disabled' : ''}`)}</div>`
         + (a?.lists ? a.lists.map((g, i) => `<div class="list-row music-row"><span><strong>${esc(g.name)}</strong><small>${g.count ? g.count + ' 首' : '歌单'}</small></span>${btn('go-import', a.done.has(i) ? '已导入' : a.importing === i ? '导入中' : '导入', 'secondary small', `data-p="${p}" data-i="${i}" ${a.done.has(i) || a.importing !== undefined ? 'disabled' : ''}`)}</div>`).join('') : '');
     }).join('');
-    v.draw(heading(saved ? '编辑音源' : '添加音源', '', 'Go Music')
-      + `<div class="group pad">${field('名字', input('src-name', d.name || '', 'text', 'maxlength="30" placeholder="Go Music"'))}${field('Go Music 的地址', input('src-base', d.base || '', 'url', 'placeholder="http://127.0.0.1:8080" autocomplete="off" spellcheck="false"'), '你自己跑的 go-music-api：同一台电脑写 127.0.0.1，手机连电脑上的要写电脑的局域网地址（比如 http://192.168.1.5:8080）。')}</div>`
+    v.draw(heading(saved ? '编辑音源' : '添加音源', '', isCompanion ? '伴侣后端' : 'Go Music')
+      + `<div class="group pad">${field('名字', input('src-name', d.name || '', 'text', 'maxlength="30" placeholder="Go Music"'))}${field(isCompanion ? '伴侣音源地址' : 'Go Music 的地址', input('src-base', d.base || '', 'url', `placeholder="${isCompanion ? '/api/plugins/st-iphonie-companion/music' : 'http://127.0.0.1:8080'}" autocomplete="off" spellcheck="false"`), isCompanion ? '自动指向已安装的伴侣后端；如需改用独立端口，请在「设置 → 伴侣后端」里配置。' : '你自己跑的 go-music-api：同一台电脑写 127.0.0.1，手机连电脑上的要写电脑的局域网地址（比如 http://192.168.1.5:8080）。')}</div>`
       + groupTitle('搜哪些平台', help('都不选就按后端自己的默认平台搜。选了的话只搜这些，「发现」里的推荐和分类也只看这些平台。'))
-      + `<div class="group pad"><div class="filter-row go-platforms" role="group" aria-label="搜哪些平台">${Object.entries(GO_PLATFORMS).map(([k, name]) => btn('go-platform', esc(name), '', `data-p="${k}" aria-pressed="${(d.platforms || []).includes(k)}"`)).join('')}</div></div>`
+      + `<div class="group pad"><div class="filter-row go-platforms" role="group" aria-label="搜哪些平台">${platformEntries.map(([k, name]) => btn('go-platform', esc(name), '', `data-p="${k}" aria-pressed="${(d.platforms || []).includes(k)}"`)).join('')}</div></div>`
       + `<div class="actions">${btn('test-source', icon('search') + '用「晴天」试一试', 'secondary')}</div>`
-      + (test ? `<div class="group pad music-test">${test.error ? `<p class="hint">${esc(test.error)}</p>` : `<p class="hint">搜到 ${test.songs.length} 首${test.link ? '，第一首也能放' : ''}：</p>${test.songs.slice(0, 5).map(s => `<p class="music-test-row">${esc(label(s))} · ${esc(s.sourceName || '')}</p>`).join('')}${test.linkError ? `<p class="hint">放第一首时：${esc(test.linkError)}</p>` : ''}`}</div>` : '')
-      + groupTitle('登录', help('会员歌、账号里的歌单要登录。「扫码」用那个平台的 App 扫；在手机上看时，点「存成图片」，再在 App 的扫一扫里从相册选它。「贴 Cookie」贴从网页版复制的整段 Cookie。登录都交给你自己的后端保存，小手机不存、也不显示。'))
-      + `<div class="group">${GO_LOGINS.map(loginRow).join('')}</div>`
+      + (test ? `<div class="group pad music-test">${test.error ? `<p class="hint">${esc(test.error)}</p>` : `<p class="hint">搜到 ${test.songs.length} 首${test.link ? '，已取得第一首的播放链接' : ''}：</p>${test.songs.slice(0, 5).map(s => `<p class="music-test-row">${esc(label(s))} · ${esc(s.sourceName || '')}</p>`).join('')}${test.linkError ? `<p class="hint">${esc(test.linkError)}</p>` : ''}`}</div>` : '')
+      + groupTitle('登录', help('听会员完整版或导入账号歌单需要登录。\n\n· 扫码登录（推荐）：点「扫码登录」用对应 App 扫一扫；如果在同一台手机上，点「存成图片」，再去对应 App 的扫一扫里选相册图片。\n· 贴 Cookie：点开后内附电脑和手机获取步骤，整段粘贴即可。\n\n登录态仅保存在你自己的后端，小手机不存储、不上传。'))
+      + `<div class="group">${shownLogins.map(loginRow).join('')}</div>`
       + (L?.error ? `<p class="hint">${esc(L.error)}</p>` : '')
       + (!saved ? '<p class="hint">保存以后，登录了的账号里的歌单能在这里导进小手机。</p>' : accountRows ? groupTitle('账号里的歌单') + `<div class="group">${accountRows}</div>` : '')
       + (saved ? `<div class="actions">${btn('delete-source', icon('trash') + '删除这个音源', 'text-button danger-text')}</div>` : '')
@@ -389,9 +545,25 @@ export function musicApp(ctx) {
     });
   }
   /** 贴 Cookie: sent on to the backend as it is; the phone keeps nothing. */
+  const COOKIE_GUIDES = {
+    netease: { url: 'music.163.com', keys: 'MUSIC_U、__csrf', tip: '优先推荐直接用「扫码登录」；手动粘贴时只要整段里包含 MUSIC_U 即可。' },
+    qq: { url: 'y.qq.com', keys: 'uin、qm_keyst（或 qqmusic_key）', tip: '优先推荐直接用「扫码登录」；手动粘贴时请登录网页版 y.qq.com 后复制完整请求头 Cookie。' },
+    bilibili: { url: 'www.bilibili.com', keys: 'SESSDATA、bili_jct、DedeUserID', tip: '与浏览器「B 站模式」共用同一登录态，任意一边扫码登录即可同步。' },
+    kugou: { url: 'www.kugou.com', keys: 't、userid', tip: '登录酷狗网页版后复制请求头中的整段 Cookie 即可。' },
+    soda: { url: 'music.douyin.com', keys: 'sessionid、ttwid', tip: '登录汽水音乐网页版后复制请求头中的整段 Cookie 即可。' },
+  };
   function cookieSheet(login) {
-    const d = ctx.dialog(`${login.name} · 贴 Cookie`, `<div class="group pad">${field('Cookie', textArea('go-cookie', '', 'rows="5" autocomplete="off" spellcheck="false" placeholder="从网页版复制的整段 Cookie"'), '直接交给你自己的 Go Music 后端保存，小手机不存、也不显示。')}</div>`
-      + `<p class="hint">怎么拿：电脑浏览器登录${esc(login.name)}的网页版，按 F12 打开开发者工具，在「网络」里刷新页面，点开一个请求，复制「请求标头」里 Cookie 后面的整段。</p><div class="savebar">${btn('go-cookie-save', '交给后端', 'primary')}</div>`);
+    const guide = COOKIE_GUIDES[login.id] || { url: `${login.name}网页版`, keys: '完整请求头 Cookie', tip: '直接整段粘贴即可。' };
+    const d = ctx.dialog(`${login.name} · 贴 Cookie`, `<div class="group pad">${field('粘贴 Cookie', textArea('go-cookie', '', `rows="4" autocomplete="off" spellcheck="false" placeholder="直接整段粘贴即可（含 ${esc(guide.keys)}）"`), '插件会自动去掉开头的 Cookie: 字样，仅交给你自己的后端保存，小手机不存也不上传。')}</div>`
+      + `<div class="group pad go-cookie-guide" style="margin-top:10px">`
+      + `<strong style="display:block;font-size:13.5px;margin-bottom:6px">怎么获取 ${esc(login.name)} Cookie？</strong>`
+      + `<ol class="go-cookie-steps">`
+      + `<li><strong>电脑浏览器（最稳）：</strong>打开 <code>${esc(guide.url)}</code> 并登录账号 → 按 <code>F12</code> 打开开发者工具 → 切到「网络 / Network」并按 <code>F5</code> 刷新 → 点开列表里任意一个该网站的请求 → 在右侧「请求标头（Request Headers）」里找到 <code>Cookie</code>，复制冒号后面的整段文字贴到上面。</li>`
+      + `<li><strong>手机端操作：</strong>如果有「扫码登录」按钮，强烈推荐直接点「扫码登录 → 存成图片 → 去对应 App 扫一扫选相册图片」，比拿 Cookie 省事很多；若一定要在手机拿 Cookie，可用 Via / Alook / Kiwi 浏览器打开 <code>${esc(guide.url)}</code> 登录后，在浏览器工具箱里复制站点 Cookie。</li>`
+      + `</ol>`
+      + `<p class="hint" style="margin:6px 0 0">关键字段参考：<code>${esc(guide.keys)}</code>。${esc(guide.tip)}</p>`
+      + `</div>`
+      + `<div class="savebar">${btn('go-cookie-save', '保存并交给后端', 'primary')}</div>`);
     d.body.addEventListener('click', async e => {
       if (!e.target.closest('[data-action=go-cookie-save]')) return;
       const value = d.body.querySelector('[data-field=go-cookie]')?.value.trim() || '';
@@ -423,7 +595,7 @@ export function musicApp(ctx) {
     const s = goOn();
     if (!s || query || results.length || searching || kind !== 'song') return '';
     if (!discover || discover.source !== s.id) { loadDiscover(); return '<p class="hint" role="status">正在看推荐的歌单……</p>'; }
-    const D = discover, rows = list => list?.length ? `<div class="group">${list.map((g, i) => `<div class="list-row music-row"><button type="button" class="music-row-main" data-action="open-discover" data-i="${i}"><span><strong>${esc(g.name)}</strong><small>${esc(groupNote(g))}</small></span></button>${icon('next')}</div>`).join('')}</div>` : '';
+    const D = discover, rows = list => list?.length ? `<div class="music-crate-grid">${list.map((g, i) => `<button type="button" class="music-crate-card" style="${vinylStyle({title: g.name, artist: g.artist})}" data-action="open-discover" data-i="${i}"><span class="music-crate-sleeve" aria-hidden="true"><i class="music-crate-disc"></i><span class="music-crate-cover">${icon('music')}</span></span><span class="music-crate-meta"><strong>${esc(g.name)}</strong><small>${esc(groupNote(g))}</small></span></button>`).join('')}</div>` : '';
     const cats = D.categories?.find(c => c.platform === D.platform);
     return groupTitle('发现 · ' + esc(s.name))
       + `<div class="segmented" role="group" aria-label="发现">${[['recommend', '推荐歌单'], ['category', '分类']].map(([k, l]) => `<button data-action="discover-view" data-view="${k}" aria-pressed="${D.view === k}">${l}</button>`).join('')}</div>`
@@ -438,20 +610,24 @@ export function musicApp(ctx) {
 
   /** Searches (songs, albums or artists); more: the next page added under the ones found. */
   async function search(next = false) {
+    const mine = ++searchTicket, wantedKind = kind;
     if (!next) { query = v.root.querySelector('[data-music-query]')?.value.trim() || ''; page = 0; results = []; groups = []; more = false; searchNote = ''; }
-    if (!query) return;
-    searching = true; searchErrors = []; render();
+    searchErrors = [];
+    if (!query) { searching = false; render(); return; }
+    searching = true; render();
     try {
       // what was found already, so a source whose address does not say how to turn pages can be tried page by page
       const seen = next ? (kind === 'song' ? results : groups).map(x => x.source + '|' + x.id) : [];
-      const found = await api.searchMusic(query, '', {kind, page, seen});
-      if (kind === 'song') results = [...results, ...found.songs]; else groups = [...groups, ...found.groups];
-      more = !!found.more; searchErrors = found.errors;
+      const found = await api.searchMusic(query, '', {kind: wantedKind, page, seen});
+      if (v.disposed || mine !== searchTicket || wantedKind !== kind) return;
+      if (wantedKind === 'song') results = [...results, ...(found.songs || [])]; else groups = [...groups, ...(found.groups || [])];
+      more = !!found.more; searchErrors = found.errors || [];
       searchNote = found.unpaged?.length ? `${found.unpaged.map(n => `「${n}」`).join('、')}只给了第一页：搜索地址没写怎么翻页，插件试了几种常见的翻页写法也没取到更多。在音源设置里给搜索地址加上 {{offset}}（或 {{page}}）和 {{limit}}，就能接着翻。` : '';
+      if (!next && !searchErrors.length && !(wantedKind === 'song' ? results : groups).length) searchNote = '没有搜到结果。可以换个关键词再试。';
       if (!(kind === 'song' ? results : groups).length && !searchErrors.length) searchErrors = [{source: '搜索', message: '没有搜到'}];
     }
-    catch (error) { searchErrors = [{source: '搜索', message: error.message}]; more = false; }
-    finally { searching = false; if (!v.disposed) render(); }
+    catch (error) { if (mine === searchTicket && !v.disposed) { searchErrors = [{source: '搜索', message: error.message}]; more = false; } }
+    finally { if (mine === searchTicket) { searching = false; if (!v.disposed) render(); } }
   }
   const asTrack = s => s.origin || s.id && !s.source ? s : {title: s.title, artist: s.artist, origin: 'source', source: s.source, songId: s.id};
   const play = (list, i, which = '') => api.musicPlayList(list.map(asTrack), i, which).catch(e => ctx.notify(e.message, {error: true}));
@@ -582,9 +758,21 @@ export function musicApp(ctx) {
   v.on('change', '[data-field=src-base]', () => { if (editing && isGoMusic(editing.draft)) { readDraft(); renderSource(); } });
   // finding songs in a long 歌单 as one types (only its rows are drawn again, the box keeps its focus)
   v.on('input', '[data-music-filter]', el => { filter = el.value; limit = STEP; redrawRows(); });
-  v.on('input', '[data-music-seek]', el => { const p = v.root.querySelector('[data-music-pos]'); if (p) p.textContent = clock(Number(el.value)); });
-  v.on('change', '[data-music-volume]', el => { api.saveMusic({volume: Number(el.value) / 100}); renderSettings(); });
+  // The lyrics scrolled by hand (wheel, a finger, the keys): following stops until 「回到当前歌词」 is tapped. Only
+  // what the reader does counts — the box's own scrollTo is not mistaken for it.
+  const stopFollow = el => { follow = false; el?.removeAttribute('data-fast-scroll'); };
+  v.on('wheel', '[data-music-lyrics]', stopFollow);
+  v.on('touchmove', '[data-music-lyrics]', stopFollow);
+  v.on('keydown', '[data-music-lyrics]', (el, event) => { if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) stopFollow(el); });
+  v.on('input', '[data-music-seek]', el => {
+    const p = v.root.querySelector('[data-music-pos]'); if (p) p.textContent = clock(Number(el.value));
+    const max = Math.max(1, Number(el.max) || 1);
+    el.style.setProperty('--prog', `${Math.min(100, Math.max(0, (Number(el.value) / max) * 100)).toFixed(2)}%`);
+  });
+  v.on('input', '[data-music-volume]', el => { const out = el.closest('.field')?.querySelector('output'); if (out) out.textContent = el.value + '%'; });
+  v.on('change', '[data-music-volume]', el => { api.saveMusic({volume: Number(el.value) / 100}); });
   v.on('change', '[data-source-on]', el => { const list = structuredClone(state().sources); list[Number(el.dataset.sourceOn)].enabled = el.checked; try { saveSources(list); } catch (error) { ctx.notify(error.message, {error: true}); renderSettings(); } });
+  v.on('change', '[data-field=bgmTagMode]', el => { api.saveMusic({bgmTagMode: el.value}); ctx.notify(el.value === 'separate' ? '已设为回复后单独请求挑背景音乐（可与配音/音效合并一次出）' : '已设为随正文一起写背景音乐'); });
   v.on('change', '[data-field=rule]', el => { api.saveMusic({rule: el.value || DEFAULT_BGM_RULE}); const note = el.closest('details')?.querySelector('.fold-note'); if (note) note.textContent = state().rule === DEFAULT_BGM_RULE ? '默认' : '改过'; ctx.notify('点歌规则保存好了'); });
   v.on('change', '[data-field=duck],[data-field=share],[data-field=taste]', el => api.saveMusic({[el.dataset.field]: el.checked}));
   v.on('click', '[data-action]', async el => {
@@ -592,7 +780,7 @@ export function musicApp(ctx) {
     if (el.dataset.action.startsWith('write-')) return writer.click(el);
     switch (el.dataset.action) {
       case 'tab': tab = el.dataset.tab; picked = null; addedNote = null; render(); break;
-      case 'kind': kind = el.dataset.kind; results = []; groups = []; more = false; searchErrors = []; searchNote = ''; if (query) search(); else render(); break;
+      case 'kind': searchTicket++; searching = false; kind = el.dataset.kind; results = []; groups = []; more = false; searchErrors = []; searchNote = ''; if (query) search(); else render(); break;
       case 'more-results': page++; search(true); break;
       case 'open-group': group = {g: groups[i], songs: [], page: 0, more: false, loading: false, error: ''}; mode = 'group'; loadGroup(); break;
       case 'group-more': group.page++; loadGroup(); break;
@@ -623,7 +811,11 @@ export function musicApp(ctx) {
       case 'new-list': listDialog(); break;
       case 'list-menu': { const p = lists.find(x => x.id === shelf); if (p) listDialog(p); break; }
       case 'heard-save': try { await keepHeard(heard[i]); } catch (error) { ctx.notify(error.message, {error: true}); } break;
-      case 'heard-forget': await api.forgetHeard?.([heard[i].id]); render(); break;
+      case 'heard-forget': {
+        const song = heard[i];
+        if (song && await ctx.confirm(`移除「${song.title}」的点歌记录？`, '这首歌会从「正文点的歌」里移除。') && !v.disposed) { await api.forgetHeard?.([song.id]); render(); }
+        break;
+      }
       case 'heard-clear': if (await ctx.confirm('清空正文点的歌？', '只是清掉这个列表，歌单不受影响。')) { await api.clearHeard?.(); render(); } break;
       case 'music-mode': {
         const m = PLAY_MODES[(PLAY_MODES.indexOf(state().mode) + 1) % PLAY_MODES.length];
@@ -640,8 +832,17 @@ export function musicApp(ctx) {
       case 'music-next': api.musicNext?.(); break;
       case 'music-prev': api.musicPrev?.(); break;
       case 'music-stop': api.musicStop?.(); break;
-      case 'lyrics': showLyrics = !showLyrics; refreshNow(); break;
+      case 'lyrics': showLyrics = !showLyrics; follow = true; refreshNow(); break;
       case 'lyric-seek': api.musicSeek?.(Number(el.dataset.at)); break;
+      // 「回到当前歌词」: the box goes back to the line being sung and follows it again.
+      case 'lyric-follow': {
+        follow = true;
+        const box = v.root.querySelector('[data-music-lyrics]'), cur = box?.querySelector('.now'), back = v.root.querySelector('[data-action=lyric-follow]');
+        if (box) box.dataset.fastScroll = 'off';
+        if (back) back.hidden = true;
+        if (box && cur && box.clientHeight) { box.dataset.centered = cur.dataset.i; centerLine(box, cur, true); }
+        break;
+      }
       case 'save-song': {
         const s = (el.dataset.list === 'group' ? group.songs : results)[i];
         await keep([{title: s.title, artist: s.artist, source: s.source, songId: s.id}], `「${s.title}」`);
@@ -681,7 +882,7 @@ export function musicApp(ctx) {
         break;
       }
       case 'go-qr': {
-        const login = GO_LOGINS.find(l => l.id === el.dataset.login);
+        const login = goLoginMethods(goLogin?.ways).find(l => l.id === el.dataset.login);
         const way = login && (login.qr.length > 1 ? await pickWay(login) : login.qr[0]);
         if (way) qrLogin(login, way);
         break;
@@ -708,10 +909,17 @@ export function musicApp(ctx) {
         try {
           const {songs: got} = await api.groupSongs(g.source, 'playlist', g.id);
           if (!got.length) throw Error(`「${g.name}」里没读到歌`);
-          const list = await api.savePlaylist({name: g.name});
+          const cleanName = String(g.name || '').trim().slice(0, 40);
+          const existing = (await api.listPlaylists()).find(p => p.name === cleanName);
+          const list = existing || await api.savePlaylist({name: g.name});
           const {kept} = await api.addSongsTo(list.id, got.map(s => ({title: s.title, artist: s.artist, source: s.source, songId: s.id})));
           a.done.add(i);
-          ctx.notify(`「${g.name}」导入了 ${kept} 首，在「歌单」里`);
+          const partial = g.count > 0 && got.length < g.count ? `（后端返回 ${got.length}/${g.count} 首）` : '';
+          if (existing) {
+            ctx.notify(kept ? `「${g.name}」已补充导入 ${kept} 首，在「歌单」里${partial}` : `「${g.name}」已是最新（共 ${existing.songs.length} 首）${partial}`);
+          } else {
+            ctx.notify(`「${g.name}」导入了 ${kept} 首，在「歌单」里${partial}`);
+          }
         } catch (error) { ctx.notify(error.message, {error: true}); }
         a.importing = undefined;
         if (!v.disposed && mode === 'source') renderSource();
@@ -728,8 +936,23 @@ export function musicApp(ctx) {
       case 'discover-category': if (!discover) break; discover.category = el.dataset.c; discover.lists = null; render(); loadDiscover('category', {platform: discover.platform, category: discover.category}); break;
       case 'open-discover': { const g = discoverList()[i]; if (g) { group = {g, songs: [], page: 0, more: false, loading: false, error: ''}; mode = 'group'; loadGroup(); } break; }
       case 'bgm': api.saveMusic({bgm: el.dataset.mode}); renderSettings(); break;
-      case 'reset-rule': api.saveMusic({rule: DEFAULT_BGM_RULE}); renderSettings(); break;
+      case 'reset-rule':
+        if (await ctx.confirm('恢复默认点歌规则？', '你编辑过的规则会被默认规则替换。') && !v.disposed && mode === 'settings') {
+          api.saveMusic({rule: DEFAULT_BGM_RULE}); renderSettings();
+        }
+        break;
       case 'add-source': goAccount = {}; editing = {index: -1, draft: normalizeSource({name: '', search: '', url: ''}, state().sources.length)}; editing.draft.name = ''; test = null; mode = 'source'; render(); break;
+      case 'enable-companion-music': {
+        const h = await api.companionHealth({force: true}).catch(() => null);
+        if (h?.connected && h.capabilities?.includes('music')) {
+          api.companionEnableMusic(true);
+          render();
+          ctx.notify('已接入伴侣多平台音源（网易云 / QQ / 酷我 / 咪咕 / B 站 / 5sing / Jamendo）');
+        } else {
+          openCompanionSheet(ctx, {over: true, onChanged: nh => { if (nh?.connected) render(); }});
+        }
+        break;
+      }
       case 'edit-source': goAccount = {}; editing = {index: i, draft: structuredClone(state().sources[i])}; test = null; mode = 'source'; render(); break;
       case 'fill-template': {
         const t = SELF_HOSTED.find(x => x.id === el.dataset.template), box = v.root.querySelector(`[data-field="base-${t?.id}"]`);
@@ -764,7 +987,9 @@ export function musicApp(ctx) {
             result = {songs: found.songs};
             const song = found.songs[0];
             if (song) { try { result.link = await api.musicLink(draft, song.id, {title: song.title, artist: song.artist}); } catch (error) { result.linkError = error.message; } }
-            if (!found.songs.length) result.error = '连上了，但没读出歌：检查「搜索结果列表在哪」「歌曲 ID 在哪」「歌名在哪」';
+            if (!found.songs.length) result.error = isGoMusic(draft)
+              ? 'Go Music 已响应，这次没有返回歌曲。可以在「搜哪些平台」里勾选另一个平台，再试一次。'
+              : '连上了，但没读出歌：检查「搜索结果列表在哪」「歌曲 ID 在哪」「歌名在哪」';
           } catch (error) { result = {error: error.message}; }
           if (!current()) return;
           test = result;

@@ -1,6 +1,29 @@
 const engines=['fish','mini','eleven','mimo','doubao','custom'];
 const MAX_APPEARANCE_PRESETS = 20;
-const makePresetId = () => 'ap-' + crypto.randomUUID();
+export const ROLE_PROMPT_LIMITS = Object.freeze({appearance: 32768, negative: 32768});
+const makePresetId = () => 'ap-' + Math.random().toString(36).slice(2, 10);
+
+export function assertRoutePrompts(route) {
+  if (!route || typeof route !== 'object') return;
+  if (typeof route.appearance === 'string' && route.appearance.length > ROLE_PROMPT_LIMITS.appearance) {
+    throw Error(`角色外貌 tag 超出本地保存上限（当前 ${route.appearance.length} 字符，上限 ${ROLE_PROMPT_LIMITS.appearance} 字符），已保留原内容未覆盖`);
+  }
+  if (typeof route.negative === 'string' && route.negative.length > ROLE_PROMPT_LIMITS.negative) {
+    throw Error(`角色固定负面超出本地保存上限（当前 ${route.negative.length} 字符，上限 ${ROLE_PROMPT_LIMITS.negative} 字符），已保留原内容未覆盖`);
+  }
+  if (Array.isArray(route.appearances)) {
+    for (const preset of route.appearances) {
+      if (!preset || typeof preset !== 'object') continue;
+      const label = String(preset.name || '').trim() ? `外貌方案「${String(preset.name).trim()}」` : '外貌方案';
+      if (typeof preset.appearance === 'string' && preset.appearance.length > ROLE_PROMPT_LIMITS.appearance) {
+        throw Error(`${label}的外貌 tag 超出本地保存上限（当前 ${preset.appearance.length} 字符，上限 ${ROLE_PROMPT_LIMITS.appearance} 字符），已保留原内容未覆盖`);
+      }
+      if (typeof preset.negative === 'string' && preset.negative.length > ROLE_PROMPT_LIMITS.negative) {
+        throw Error(`${label}的固定负面超出本地保存上限（当前 ${preset.negative.length} 字符，上限 ${ROLE_PROMPT_LIMITS.negative} 字符），已保留原内容未覆盖`);
+      }
+    }
+  }
+}
 
 /** Sanitizes a role's saved appearance presets list (up to 20 entries). */
 export function cleanAppearancePresets(value) {
@@ -13,8 +36,8 @@ export function cleanAppearancePresets(value) {
     if (seen.has(id)) continue;
     seen.add(id);
     const name = String(raw.name || '').trim().slice(0, 40) || `外貌 ${out.length + 1}`;
-    const appearance = String(raw.appearance ?? '').slice(0, 2000);
-    const negative = String(raw.negative ?? '').slice(0, 1000);
+    const appearance = String(raw.appearance ?? '').slice(0, ROLE_PROMPT_LIMITS.appearance);
+    const negative = String(raw.negative ?? '').slice(0, ROLE_PROMPT_LIMITS.negative);
     out.push({id, name, appearance, ...(negative.trim() ? {negative} : {})});
     if (out.length >= MAX_APPEARANCE_PRESETS) break;
   }
@@ -26,8 +49,8 @@ export function syncActiveAppearancePreset(route) {
   if (!route || !Array.isArray(route.appearances) || !route.activeAppearance) return route;
   const active = route.appearances.find(p => p.id === route.activeAppearance);
   if (!active) return route;
-  active.appearance = String(route.appearance ?? '').slice(0, 2000);
-  const neg = String(route.negative ?? '').slice(0, 1000);
+  active.appearance = String(route.appearance ?? '');
+  const neg = String(route.negative ?? '');
   if (neg.trim()) active.negative = neg;
   else delete active.negative;
   return route;
@@ -58,6 +81,7 @@ export function selectAppearancePreset(route, presetId) {
  */
 export function addAppearancePreset(route, {name = '', appearance, negative, copyCurrent = false} = {}) {
   if (!route) return null;
+  assertRoutePrompts({appearance: appearance !== undefined ? String(appearance) : route.appearance, negative: negative !== undefined ? String(negative) : route.negative});
   route.appearances = cleanAppearancePresets(route.appearances);
   if (route.appearances.length >= MAX_APPEARANCE_PRESETS) throw Error(`最多保存 ${MAX_APPEARANCE_PRESETS} 套外貌方案`);
   syncActiveAppearancePreset(route);
@@ -65,8 +89,8 @@ export function addAppearancePreset(route, {name = '', appearance, negative, cop
     route.appearances.push({
       id: makePresetId(),
       name: '默认外貌',
-      appearance: String(route.appearance || '').slice(0, 2000),
-      ...(String(route.negative || '').trim() ? {negative: String(route.negative).slice(0, 1000)} : {}),
+      appearance: String(route.appearance || '').slice(0, ROLE_PROMPT_LIMITS.appearance),
+      ...(String(route.negative || '').trim() ? {negative: String(route.negative).slice(0, ROLE_PROMPT_LIMITS.negative)} : {}),
     });
   }
   const taken = new Set(route.appearances.map(p => p.name));
@@ -77,8 +101,8 @@ export function addAppearancePreset(route, {name = '', appearance, negative, cop
       if (!taken.has(cand)) { finalName = cand; break; }
     }
   }
-  const nextAppearance = appearance !== undefined ? String(appearance).slice(0, 2000) : (copyCurrent ? String(route.appearance || '').slice(0, 2000) : '');
-  const nextNegative = negative !== undefined ? String(negative).slice(0, 1000) : (copyCurrent ? String(route.negative || '').slice(0, 1000) : '');
+  const nextAppearance = appearance !== undefined ? String(appearance).slice(0, ROLE_PROMPT_LIMITS.appearance) : (copyCurrent ? String(route.appearance || '').slice(0, ROLE_PROMPT_LIMITS.appearance) : '');
+  const nextNegative = negative !== undefined ? String(negative).slice(0, ROLE_PROMPT_LIMITS.negative) : (copyCurrent ? String(route.negative || '').slice(0, ROLE_PROMPT_LIMITS.negative) : '');
   const created = {
     id: makePresetId(),
     name: finalName,
@@ -123,7 +147,70 @@ export function deleteAppearancePreset(route, presetId) {
   return true;
 }
 
-export function normalizeRoute(value){const route=structuredClone(value);const presets=cleanAppearancePresets(route.appearances);if(presets.length){route.appearances=presets;if(!activeAppearancePreset(route))delete route.activeAppearance;}else{delete route.appearances;delete route.activeAppearance;}if(route.aliases!==undefined){const list=cleanAliases(route.aliases,route.name);if(list.length)route.aliases=list;else delete route.aliases;}route.bindings=Object.fromEntries(engines.filter(e=>value.bindings?.[e]).map(e=>[e,{voice:String(value.bindings[e].voice||''),model:String(value.bindings[e].model||'')}]));if(engines.includes(route.engine)){route.voice=String(route.voice??route.bindings[route.engine]?.voice??'');route.model=String(route.model??route.bindings[route.engine]?.model??'');route.bindings[route.engine]={voice:route.voice,model:route.model};}return route;}
+/** Per-character playback volume multiplier (0.2–2.0, default 1). */
+export function roleVolume(route) {
+  const n = Number(route?.volume);
+  if (!Number.isFinite(n) || n < 0.2 || n > 2) return 1;
+  return Math.round(n * 100) / 100;
+}
+
+export function normalizeRoute(value) {
+ const route = structuredClone(value);
+ if (route.storyAppearance !== true) delete route.storyAppearance;
+ if (route.volume !== undefined) {
+  const n = Number(route.volume);
+  if (Number.isFinite(n) && n >= 0.2 && n <= 2 && Math.abs(n - 1) > 0.001) route.volume = Math.round(n * 100) / 100;
+  else delete route.volume;
+ }
+ if (route.appearances !== undefined) {
+  const presets = cleanAppearancePresets(route.appearances);
+  if (presets.length) {
+   route.appearances = presets;
+   const active = presets.find(p => p.id === route.activeAppearance);
+   if (active) route.activeAppearance = active.id;
+   else delete route.activeAppearance;
+  } else {
+   delete route.appearances;
+   delete route.activeAppearance;
+  }
+ } else {
+  delete route.activeAppearance;
+ }
+ if (route.aliases !== undefined) {
+  const list = cleanAliases(route.aliases, route.name);
+  if (list.length) route.aliases = list;
+  else delete route.aliases;
+ }
+ if (route.pronunciationGroups !== undefined) {
+  const clean = {};
+  if (route.pronunciationGroups && typeof route.pronunciationGroups === 'object' && !Array.isArray(route.pronunciationGroups)) {
+   for (const [gid, mode] of Object.entries(route.pronunciationGroups)) {
+    const id = String(gid ?? '').trim().slice(0, 80);
+    if (!id || id === '__proto__' || id === 'constructor' || id === 'prototype') continue;
+    if (mode !== 'on' && mode !== 'off') continue;
+    clean[id] = mode;
+    if (Object.keys(clean).length >= 120) break;
+   }
+  }
+  if (Object.keys(clean).length) route.pronunciationGroups = clean;
+  else delete route.pronunciationGroups;
+ }
+ route.bindings = {};
+ for (const engine of engines) {
+  const binding = value.bindings?.[engine];
+  if (!binding) continue;
+  const {speed} = binding;
+  route.bindings[engine] = {voice: String(binding.voice || ''), model: String(binding.model || ''),
+   ...(Number.isFinite(speed) && speed >= 0.5 && speed <= 2 ? {speed: Math.round(speed * 100) / 100} : {})};
+ }
+ if (engines.includes(route.engine)) {
+  const binding = route.bindings[route.engine];
+  route.voice = String(route.voice ?? binding?.voice ?? '');
+  route.model = String(route.model ?? binding?.model ?? '');
+  route.bindings[route.engine] = {...binding, voice: route.voice, model: route.model};
+ }
+ return route;
+}
 export function switchRouteEngine(value,engine){if(!engines.includes(engine))throw Error('引擎无效');const route=normalizeRoute(value);if(engine===route.engine)return route;route.engine=engine;route.voice=route.bindings[engine]?.voice||'';route.model=route.bindings[engine]?.model||'';return route;}
 export function removeRoute(settings,id){const next=structuredClone(settings),index=next.routes.findIndex(r=>r.id===id);if(index<0)return next;next.routes.splice(index,1);if(next.selected===id)next.selected=next.routes[Math.min(index,next.routes.length-1)]?.id||'';return next;}
 // ---------- 别名 ----------
@@ -170,3 +257,23 @@ export const roleStore=r=>r?.ownKey||r?.name||'';
 export const ownKeyFor=(name,id)=>`${String(name).slice(0,30)}#${String(id).replace(/[^0-9a-z]/gi,'').slice(0,8)}`;
 /** The person a key of roleStore is about. */
 export const storeName=key=>String(key).replace(/#[0-9a-z]{1,8}$/i,'');
+/** Whether a role sits inside a manually created non-card group (e.g. a drawing-only group like 「群u画图」). */
+export function isCustomRoleGroup(route, roleGroups = []) {
+  if (!route?.group || !Array.isArray(roleGroups) || !roleGroups.length) return false;
+  const g = roleGroups.find(x => x && x.id === route.group);
+  return Boolean(g && !g.card);
+}
+/**
+ * Whether a role is a drawing/non-story entry (placed in a manual non-card group, or an uncarded appearance-only
+ * entry with neither voice nor chat persona) so prose substring scans and default story phone rules never pull it
+ * into unrelated cards unless it is a card member, spoke in the story, or has an active phone chat.
+ */
+export function isNonStoryRole(route, roleGroups = []) {
+  if (!route) return false;
+  if (isCustomRoleGroup(route, roleGroups)) return true;
+  const hasCards = Array.isArray(route.cards) && route.cards.length > 0;
+  const hasVoice = Boolean(String(route.voice || '').trim());
+  const hasPersona = Boolean(String(route.persona || '').trim());
+  const hasLook = Boolean(String(route.appearance || '').trim());
+  return !hasCards && !hasVoice && !hasPersona && hasLook;
+}

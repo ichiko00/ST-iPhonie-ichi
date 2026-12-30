@@ -5,8 +5,8 @@
 import {esc} from './common.js';
 import {icon} from './icons.js';
 import {createFx} from '../vn-fx.js';
-import {parseBookBeats, scanOpeningMood} from '../core/book-theater.js';
-import {VN_SPEEDS} from '../core/vn.js';
+import {parseBookBeats, scanOpeningMood, extractChapterDialogueSlots, theaterCastPrompt, parseTheaterCastReply} from '../core/book-theater.js';
+import {VN_SPEEDS, transitionOf} from '../core/vn.js';
 
 const STYLE_ID = 'st-book-theater-style';
 const SPEEDS = [
@@ -15,8 +15,8 @@ const SPEEDS = [
   {id: 3, label: '快', per: VN_SPEEDS[2]},
   {id: 4, label: '瞬间', per: 0},
 ];
-const PAUSE = {'，': 3, ',': 3, '、': 2, '；': 3.5, ';': 3.5, '：': 2.8, '。': 5.5, '.': 4.5, '！': 5.5, '!': 4.5, '？': 5.5, '?': 4.5, '…': 3.8, '—': 2.4};
-const PACE = {shout: 0.54, whisper: 1.32, tremble: 1.05, slow: 1.36, bounce: 0.86};
+const PAUSE = {'，': 3.5, ',': 3.5, '、': 2.2, '；': 4.5, ';': 4.5, '：': 3.2, '。': 6.4, '.': 5.0, '！': 7.0, '!': 5.8, '？': 7.0, '?': 5.8, '…': 6.5, '—': 5.2, '～': 2.4, '~': 2.4};
+const PACE = {shout: 0.52, whisper: 1.4, tremble: 1.14, slow: 1.46, bounce: 0.85};
 
 const BACKDROPS = [
   ['auto', '自动感应'], ['night', '星月夜'], ['crimson', '血月诡夜'], ['temple', '古刹幽林'],
@@ -312,7 +312,7 @@ const CSS = `
 .bt-top button:hover{background:rgba(255,255,255,.16)}
 .bt-top button[aria-pressed=true]{background:rgba(246,194,126,.24);border-color:rgba(246,194,126,.68);color:#ffe4be}
 .bt-top button .icon{width:15px;height:15px}
-.bt-meta{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;padding:0 4px;cursor:pointer;text-align:left;border:0 !important;background:none !important;color:inherit;height:auto !important}
+.bt-top .bt-meta{flex:1 1 0;min-width:0;overflow:hidden;display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:0 4px;cursor:pointer;text-align:left;border:0 !important;background:none !important;color:inherit;height:auto !important}
 .bt-meta strong{font-size:12.5px;font-weight:700;letter-spacing:.04em;color:rgba(245,241,234,.95);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:"PingFang SC",system-ui,sans-serif;max-width:100%}
 .bt-meta small{font-size:10.5px;color:rgba(255,214,166,.84);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-family:"PingFang SC",system-ui,sans-serif;max-width:100%}
 
@@ -416,14 +416,48 @@ const CSS = `
 .bt-card[data-kind=impact] .bt-text{font-size:clamp(28px,7.8vw,42px);font-weight:900;line-height:1.35;letter-spacing:.14em;color:#fff7ec}
 .bt-card[data-kind=sfx] .bt-text{display:inline-block;padding:10px 24px;border-radius:14px;background:radial-gradient(ellipse at center,rgba(255,176,92,.22),transparent 72%);font-size:clamp(32px,8.8vw,48px);font-weight:900;line-height:1.25;letter-spacing:.16em;color:#ffe6b8;transform:rotate(-3deg);text-shadow:0 4px 22px rgba(255,112,68,.55)}
 
-/* Mode 6: Chapter Curtain & Time Skip Intertitle */
+/* Mode 6: Hardbound Editorial Chapter Curtain & Interlude Title-Plate */
 .bt-card[data-kind=title],
-.bt-card[data-kind=skip]{padding:28px 10px;text-align:center;display:grid;justify-items:center;gap:12px}
+.bt-card[data-kind=skip]{padding:28px 18px;border-radius:16px;background:radial-gradient(ellipse at 50% 40%,rgba(240,194,123,.09),rgba(10,12,24,.64) 78%);border:1px solid rgba(240,194,123,.28);box-shadow:inset 0 0 0 4px rgba(10,12,24,.45),inset 0 0 0 5px rgba(240,194,123,.14),0 22px 48px -18px rgba(0,0,0,.62);text-align:center;display:grid;justify-items:center;gap:12px}
 .bt-card[data-kind=title]::before,.bt-card[data-kind=title]::after,
-.bt-card[data-kind=skip]::before,.bt-card[data-kind=skip]::after{content:'';width:min(220px,56%);height:1px;background:linear-gradient(90deg,transparent,rgba(240,194,123,.78),transparent)}
-.bt-eyebrow{font:800 10.5px/1 "PingFang SC",system-ui,sans-serif;letter-spacing:.28em;color:rgba(240,194,123,.84);text-transform:uppercase}
+.bt-card[data-kind=skip]::before,.bt-card[data-kind=skip]::after{content:'';width:min(220px,62%);height:1px;background:linear-gradient(90deg,transparent,rgba(240,194,123,.78),transparent)}
+.bt-folio-crest{width:34px;height:34px;color:rgba(240,194,123,.88);opacity:.92;animation:bt-enter .5s cubic-bezier(.22,1,.36,1) both}
+.bt-folio-crest svg{display:block;width:100%;height:100%}
+.bt-eyebrow{font:800 10.5px/1 "PingFang SC",system-ui,sans-serif;letter-spacing:.28em;color:rgba(240,194,123,.86);text-transform:uppercase}
+.bt-folio-sub{font:600 11.5px/1.3 "PingFang SC",system-ui,sans-serif;letter-spacing:.14em;color:rgba(243,240,234,.68)}
 .bt-card[data-kind=title] .bt-text,
 .bt-card[data-kind=skip] .bt-text{font-size:clamp(22px,5.8vw,30px);font-weight:800;letter-spacing:.18em;line-height:1.45;color:#fff8ee}
+
+/* Dual-Stage Opposite Speaker Echo (dimmed presence on opposite side during exchanges) */
+.bt-stage-echo{display:flex;align-items:center;gap:8px;margin-bottom:8px;opacity:.52;pointer-events:none;transition:opacity .28s ease;animation:bt-echo-in .32s cubic-bezier(.22,1,.36,1) both}
+.bt-stage-echo[data-side=right]{justify-content:flex-end}
+.bt-stage-echo[data-side=right] .bt-echo-crest{order:2}
+.bt-echo-crest{width:24px;height:24px;border-radius:50%;display:grid;place-items:center;font:800 11px/1 "PingFang SC",system-ui,sans-serif;color:#fff;background:hsla(var(--bt-hue,342),60%,46%,.55);border:1px solid hsla(var(--bt-hue,342),80%,76%,.45)}
+.bt-echo-pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:rgba(16,18,34,.62);border:1px solid hsla(var(--bt-hue,342),70%,72%,.34);color:hsla(var(--bt-hue,342),80%,86%,.88);font:700 11.5px/1.2 "PingFang SC",system-ui,sans-serif;letter-spacing:.06em}
+.bt-echo-pill small{font-size:10px;opacity:.68;font-weight:600}
+@keyframes bt-echo-in{from{opacity:0;transform:translateY(4px)}to{opacity:.52;transform:none}}
+
+/* Semantic Cinema Transition Curtain (eyelid blink, diagonal wipe, camera shutter) */
+.bt-curtain{position:absolute;inset:0;pointer-events:none;z-index:16;overflow:hidden;opacity:0}
+.bt-curtain[data-kind]{opacity:1}
+.bt-curtain i,.bt-curtain b{position:absolute;display:block;pointer-events:none;will-change:transform,opacity}
+.bt-curtain .bt-lid-t,.bt-curtain .bt-lid-b{left:0;right:0;height:54%;background:#04050a;opacity:0}
+.bt-curtain .bt-lid-t{top:0;transform-origin:50% 0;box-shadow:0 22px 32px #04050a}
+.bt-curtain .bt-lid-b{bottom:0;transform-origin:50% 100%;box-shadow:0 -22px 32px #04050a}
+.bt-curtain[data-kind=eyelid-open] .bt-lid-t,
+.bt-curtain[data-kind=eyelid-open] .bt-lid-b{animation:bt-lid-open 1.2s cubic-bezier(.22,1,.36,1) forwards}
+@keyframes bt-lid-open{0%{opacity:1;transform:scaleY(1.06)}25%{opacity:1;transform:scaleY(.62)}46%{opacity:1;transform:scaleY(.76)}100%{opacity:0;transform:scaleY(0)}}
+.bt-curtain[data-kind=eyelid-close] .bt-lid-t,
+.bt-curtain[data-kind=eyelid-close] .bt-lid-b{animation:bt-lid-close 1.4s cubic-bezier(.4,0,.2,1) forwards}
+@keyframes bt-lid-close{0%{opacity:0;transform:scaleY(0)}42%{opacity:1;transform:scaleY(1.08)}70%{opacity:1;transform:scaleY(1.08)}100%{opacity:0;transform:scaleY(0)}}
+.bt-curtain .bt-wipe{inset:-10% -25%;background:linear-gradient(104deg,transparent 0%,rgba(8,10,20,.96) 22%,rgba(240,196,130,.28) 49%,rgba(8,10,20,.96) 54%,transparent 82%);opacity:0}
+.bt-curtain[data-kind=wipe] .bt-wipe{animation:bt-wipe-sweep .9s cubic-bezier(.24,.88,.32,1) forwards}
+@keyframes bt-wipe-sweep{0%{opacity:0;transform:translateX(-105%)}15%{opacity:1}85%{opacity:1}100%{opacity:0;transform:translateX(105%)}}
+.bt-curtain .bt-shutter{inset:0;background:radial-gradient(ellipse at center,rgba(255,252,244,.92),rgba(255,244,220,.68) 55%,rgba(12,10,18,.88) 100%);opacity:0}
+.bt-curtain[data-kind=shutter] .bt-shutter{animation:bt-shutter-flash .76s cubic-bezier(.16,1,.3,1) forwards}
+@keyframes bt-shutter-flash{0%{opacity:0;transform:scale(1.05)}14%{opacity:.9;transform:scale(1)}46%{opacity:.32;transform:scale(1)}100%{opacity:0;transform:scale(.99)}}
+.bt-ai-btn{background:linear-gradient(135deg,rgba(240,194,123,.28),rgba(255,155,181,.24)) !important;border-color:rgba(240,194,123,.55) !important;color:#fff4dc !important}
+.bt-ai-note{font-size:11px;color:rgba(243,240,234,.58);line-height:1.45;margin:0}
 
 /* Kinetic per-character reveal (pure GPU transform + opacity ONLY) */
 .bt-text{margin:0;white-space:pre-wrap;overflow-wrap:anywhere}
@@ -444,6 +478,12 @@ const CSS = `
 .bt-foot{display:flex;align-items:center;gap:7px;padding:8px 12px max(14px,env(safe-area-inset-bottom,14px));background:linear-gradient(0deg,rgba(5,6,14,.9),transparent);font:700 11.5px/1 "PingFang SC",system-ui,sans-serif;color:rgba(243,240,234,.78);transition:transform .32s cubic-bezier(.22,1,.36,1),opacity .28s ease}
 .bt-stage[data-wide] .bt-foot{max-width:740px;width:100%;margin:0 auto;padding:12px 36px 20px}
 .bt-foot button{display:inline-flex;align-items:center;gap:3px;min-height:32px;padding:0 10px;border:1px solid rgba(255,255,255,.15);border-radius:999px;background:rgba(16,18,34,.76);color:#f3f0ea;font:700 11.5px/1 "PingFang SC",system-ui,sans-serif;cursor:pointer;white-space:nowrap}
+.bt-stage[data-voices] .bt-foot button{min-height:38px;padding:0 9px}
+.bt-stage[data-voices] .bt-foot button[aria-pressed=true]{background:#f0c27b;color:#1b1308;border-color:transparent}
+.bt-stage[data-compact] .bt-foot{gap:4px;padding-inline:8px}
+.bt-stage[data-compact] .bt-foot button{padding:0 7px}
+.bt-stage[data-compact] .bt-next-hint,.bt-stage[data-speaking] .bt-next-hint{display:none}
+.bt-stage[data-voices] .bt-prog-meta{white-space:nowrap;overflow:hidden}
 .bt-foot button:disabled{opacity:.35;cursor:default}
 .bt-prog-wrap{flex:1;display:grid;gap:4px;min-width:0}
 .bt-prog-meta{display:flex;justify-content:space-between;font-size:10.5px;color:rgba(243,240,234,.66)}
@@ -482,7 +522,8 @@ const CSS = `
 
 @media (prefers-reduced-motion:reduce){
   .bt-stage,.bt-bg,.bt-spot,.bt-chyron,.bt-sfx-pill,.bt-ff-pill,.bt-prog-fill,.bt-bars::before,.bt-bars::after,.bt-scenery-svg,[data-bt-active]{transition:none}
-  .bt-card,.bt-ch,.bt-lines,.bt-clash,.bt-tint,.bt-flash,.bt-shell,.bt-emote,.bt-crest::before,.bt-stars-a,.bt-stars-b,.bt-cloud-a,.bt-cloud-b,.bt-candle-glow,.bt-lanterns,.bt-sheen::after,.bt-q-sfx{animation:none !important}
+  .bt-card,.bt-ch,.bt-lines,.bt-clash,.bt-tint,.bt-flash,.bt-shell,.bt-emote,.bt-crest::before,.bt-stars-a,.bt-stars-b,.bt-cloud-a,.bt-cloud-b,.bt-candle-glow,.bt-lanterns,.bt-sheen::after,.bt-q-sfx,.bt-stage-echo,.bt-folio-crest,.bt-curtain i,.bt-curtain b{animation:none !important}
+  .bt-curtain{display:none !important}
   .bt-ch{opacity:1 !important}
 }
 `;
@@ -490,6 +531,7 @@ const CSS = `
 /** Multi-layer Audio Engine: 350+ shipped sound library + zero-latency Web Audio tactile foley (page/impact/heartbeat). */
 function createBookAudio(api, win) {
   let audioCtx = null, rows = null, loading = null, enabled = true, tactile = true, disposed = false;
+  let ducked = false;
   let ambName = '', ambNode = null, ambGain = null, pendingAmb = '';
   const buffers = new Map(), sfxCool = new Map();
 
@@ -572,7 +614,7 @@ function createBookAudio(api, win) {
       src.buffer = buf; src.loop = true;
       const t = ac.currentTime;
       gain.gain.setValueAtTime(0.001, t);
-      gain.gain.linearRampToValueAtTime(0.36, t + 1.5);
+      gain.gain.linearRampToValueAtTime(ducked ? 0.12 : 0.36, t + 1.5);
       src.connect(gain); gain.connect(ac.destination);
       src.start(0, Math.random() * Math.max(0, buf.duration * 0.4));
       ambName = name; ambNode = src; ambGain = gain;
@@ -648,12 +690,25 @@ function createBookAudio(api, win) {
   return {
     get enabled() { return enabled; },
     get tactile() { return tactile; },
+    duck(on) {
+      if (ducked === on) return;
+      ducked = on;
+      if (!ambGain || !audioCtx) return;
+      const gain = ambGain.gain, now = audioCtx.currentTime;
+      if (gain.cancelAndHoldAtTime) gain.cancelAndHoldAtTime(now);
+      else {
+        const value = gain.value;
+        gain.cancelScheduledValues(now);
+        gain.setValueAtTime(value, now);
+      }
+      gain.linearRampToValueAtTime(on ? 0.12 : 0.36, now + (on ? 0.12 : 0.38));
+    },
     get ambience() { return ambName; },
     unlock: () => ensureCtx(),
     setEnabled(on) { enabled = !!on; if (!enabled) stopAmbience(0.35); else ensureCtx(); },
     setTactile(on) { tactile = !!on; },
-    suspend() { try { audioCtx?.suspend?.()?.catch(() => {}); } catch {} },
-    resume() { if (enabled && !disposed) try { audioCtx?.resume?.()?.catch(() => {}); } catch {} },
+    suspend() { try { audioCtx?.suspend?.(); } catch {} },
+    resume() { if (enabled && !disposed) try { audioCtx?.resume?.(); } catch {} },
     playAmbience,
     cue(sound, {ambienceOverride = 'auto', onSfx} = {}) {
       if (!enabled) return;
@@ -664,7 +719,7 @@ function createBookAudio(api, win) {
     dispose() {
       disposed = true;
       stopAmbience(0.1);
-      try { audioCtx?.close?.()?.catch(() => {}); } catch {}
+      try { audioCtx?.close?.(); } catch {}
       audioCtx = null;
       buffers.clear();
     },
@@ -683,9 +738,9 @@ function pieces(text) {
 }
 
 export function openBookTheater({
-  win, doc, host, api, bookTitle = '', chapterIndex = 0, chapterCount = 1,
+  win, doc, host, api, bookId = '', bookTitle = '', chapterIndex = 0, chapterCount = 1,
   initialChapter, startPara = 0, loadChapter, isFull = () => false, onToggleFull = null,
-  onProgress = () => {}, onExit = () => {},
+  onProgress = () => {}, onExit = () => {}, voice = null, voiceOn = false,
 }) {
   if (!doc.getElementById(STYLE_ID)) {
     const style = doc.createElement('style');
@@ -702,12 +757,13 @@ export function openBookTheater({
 
   const root = doc.createElement('section');
   root.className = 'bt-stage';
+  if (voice) root.setAttribute('data-voices', '');
   if (lite) root.setAttribute('data-lite', '');
   root.setAttribute('role', 'dialog');
   root.setAttribute('aria-modal', 'true');
   root.setAttribute('aria-label', `${bookTitle} · 文字剧场`);
   root.tabIndex = -1;
-  root.innerHTML = `<div class="bt-bg"></div>${SCENERY_SVG}<div class="bt-spot"></div><div class="bt-rays"></div><div class="bt-lines"></div><div class="bt-clash"></div><div class="bt-tint"></div><div class="bt-flash"></div><div class="bt-bars"></div><div class="bt-edge-back"></div><div class="bt-edge-next"></div>
+  root.innerHTML = `<div class="bt-bg"></div>${SCENERY_SVG}<div class="bt-spot"></div><div class="bt-rays"></div><div class="bt-lines"></div><div class="bt-clash"></div><div class="bt-tint"></div><div class="bt-flash"></div><div class="bt-curtain" aria-hidden="true"><i class="bt-lid-t"></i><i class="bt-lid-b"></i><b class="bt-wipe"></b><b class="bt-shutter"></b></div><div class="bt-bars"></div><div class="bt-edge-back"></div><div class="bt-edge-next"></div>
     <div class="bt-chyron"><span></span></div>
     <div class="bt-sfx-pill"></div>
     <div class="bt-ff-pill" aria-hidden="true">快进中</div>
@@ -734,6 +790,7 @@ export function openBookTheater({
         </div>
         <button type="button" data-bt="encore" aria-label="重演本句">重演</button>
         <button type="button" data-bt="auto" aria-pressed="false" aria-label="自动演读">自动</button>
+        ${voice ? '<button type="button" data-bt="voice" aria-pressed="false" aria-label="配音">配音</button>' : ''}
       </footer>
     </div>
     <div class="bt-console" hidden><div class="bt-console-sheet" data-bt-console-body></div></div>
@@ -745,7 +802,7 @@ export function openBookTheater({
   const titleEl = $('[data-bt-title]'), envEl = $('[data-bt-env]'), countEl = $('[data-bt-count]');
   const progEl = $('.bt-prog-fill'), zenProgEl = $('.bt-zen-prog i'), logEl = $('.bt-log'), chyronEl = $('.bt-chyron');
   const sfxPillEl = $('.bt-sfx-pill'), consoleEl = $('.bt-console'), consoleBody = $('[data-bt-console-body]');
-  const prevBtn = $('[data-bt=prev]'), fullBtn = $('[data-bt=full]'), edgeBack = $('.bt-edge-back'), edgeNext = $('.bt-edge-next'), spotEl = $('.bt-spot'), clashEl = $('.bt-clash');
+  const prevBtn = $('[data-bt=prev]'), fullBtn = $('[data-bt=full]'), edgeBack = $('.bt-edge-back'), edgeNext = $('.bt-edge-next'), spotEl = $('.bt-spot'), clashEl = $('.bt-clash'), curtainEl = $('.bt-curtain');
 
   const fx = reduced ? null : createFx({doc, host: root, after: scenerySvg, lite});
   const audio = createBookAudio(api, win);
@@ -765,6 +822,7 @@ export function openBookTheater({
     root.toggleAttribute('data-full', onFull);
     if (fullBtn) fullBtn.setAttribute('aria-pressed', String(onToggleFull ? onFull : zen));
     const w = root.clientWidth || host.clientWidth || 0;
+    root.toggleAttribute('data-compact', Boolean(voice && w < 380));
     root.toggleAttribute('data-wide', w >= 660);
     fx?.resize();
   }
@@ -775,20 +833,64 @@ export function openBookTheater({
   syncLayout();
 
   let curChapter = chapterIndex, curTitle = initialChapter?.title || bookTitle, curParas = initialChapter?.paras || [], totalParas = Math.max(1, curParas.length);
+  const castStoreKey = 'stiphonie.bt.cast.' + String(bookId || bookTitle || 'default').slice(0, 64);
   const bookCast = new Set(), customAliases = new Map(), hiddenNames = new Set();
-  const buildChapterBeats = (paras, title, fromPara = 0) => {
-    const out = parseBookBeats(paras || [], {chapterTitle: title, startPara: fromPara, bookCast, aliasMap: customAliases, hiddenNames});
+  const chapterOverrides = new Map(); // chapterIndex -> Object({[quoteKey]: speaker})
+  const aiRefinedChapters = new Set();
+  try {
+    const saved = JSON.parse(win.localStorage?.getItem(castStoreKey) || 'null');
+    if (saved && typeof saved === 'object') {
+      for (const [k, v] of Object.entries(saved.aliases || {})) if (k && v) customAliases.set(k, v);
+      for (const n of saved.hidden || []) if (n) hiddenNames.add(n);
+      for (const [ch, map] of Object.entries(saved.overrides || {})) {
+        if (map && typeof map === 'object') chapterOverrides.set(Number(ch), {...map});
+      }
+      for (const ch of saved.ai || []) aiRefinedChapters.add(Number(ch));
+    }
+  } catch { /* storage unavailable */ }
+  function persistCastPrefs() {
+    try {
+      const ovObj = {};
+      for (const [ch, map] of [...chapterOverrides.entries()].slice(-16)) ovObj[String(ch)] = map;
+      win.localStorage?.setItem(castStoreKey, JSON.stringify({
+        aliases: Object.fromEntries(customAliases),
+        hidden: [...hiddenNames],
+        overrides: ovObj,
+        ai: [...aiRefinedChapters].slice(-24),
+      }));
+    } catch { /* ignore quota */ }
+  }
+  const buildChapterBeats = (paras, title, fromPara = 0, chIdx = curChapter) => {
+    const out = parseBookBeats(paras || [], {
+      chapterTitle: title, startPara: fromPara, bookCast,
+      aliasMap: customAliases, hiddenNames,
+      speakerOverrides: chapterOverrides.get(chIdx) || null,
+    });
     for (const n of out.cast || []) bookCast.add(n);
     return out.length ? out : [{kind: 'narrate', text: '本章暂无可演出的文字内容。', speaker: '', stageDir: '', side: 'center', hue: 38, feel: '', tone: '', mark: '', burst: '', bars: false, fx: {}, sound: {}, paraIndex: 0}];
   };
   const opening = scanOpeningMood(curParas.slice(Math.max(0, startPara)), curTitle);
-  let beats = buildChapterBeats(curParas, curTitle, startPara);
+  let beats = buildChapterBeats(curParas, curTitle, startPara, curChapter);
 
   let index = 0, typed = true, typingRaf = 0, spans = [], auto = false, autoTimer = 0, speedIdx = 2, fxEnabled = !reduced;
-  let backdropPref = 'auto', weatherPref = 'auto', ambiencePref = 'auto', editingCast = '';
+  let backdropPref = 'auto', weatherPref = 'auto', ambiencePref = 'auto', editingCast = '', aiBusy = false, aiStatus = '';
   let curGrade = opening.grade, curWeather = opening.weather, curAmbience = opening.ambience;
   let closed = false, loadingNext = false, lastSpokenName = '', lastSpokenIntense = false;
-  let chyronTimer = 0, sfxPillTimer = 0, flashTimer = 0, tintTimer = 0, linesTimer = 0, clashTimer = 0, shakeTimer = 0, edgeTimer = 0, ffHoldTimer = 0, ffStepTimer = 0;
+  let stageSides = {left: null, right: null}, narrSinceDialogue = 0, lastCurtainAt = 0;
+  let chyronTimer = 0, sfxPillTimer = 0, flashTimer = 0, tintTimer = 0, linesTimer = 0, clashTimer = 0, shakeTimer = 0, edgeTimer = 0, curtainTimer = 0, ffHoldTimer = 0, ffStepTimer = 0;
+
+  function playCurtain(kind) {
+    if (!kind || !fxEnabled || reduced || !curtainEl) return;
+    const now = Date.now();
+    if (now - lastCurtainAt < 900) return;
+    lastCurtainAt = now;
+    delete curtainEl.dataset.kind;
+    void curtainEl.offsetWidth;
+    curtainEl.dataset.kind = kind;
+    win.clearTimeout(curtainTimer);
+    const ms = kind === 'eyelid-close' ? 1450 : kind === 'eyelid-open' ? 1250 : kind === 'wipe' ? 940 : 800;
+    curtainTimer = win.setTimeout(() => { delete curtainEl.dataset.kind; }, ms);
+  }
 
   function applyStageOverrides() {
     const g = backdropPref === 'auto' ? (curGrade || 'night') : backdropPref;
@@ -837,6 +939,144 @@ export function openBookTheater({
     timerSetter(win.setTimeout(() => el.removeAttribute(attr), ms));
   }
 
+  let speaking = false, speechToken = 0, voiceFails = 0, paused = false;
+  let voiced = false;
+  const voiceBtn = $('[data-bt=voice]');
+  const canSpeak = b => b && b.kind !== 'skip' && b.kind !== 'sfx' && /[\p{L}\p{N}]/u.test(b.text);
+  function segment(b) {
+    const dialogue = b.kind === 'dialogue' || b.kind === 'thought';
+    return {text: b.text, kind: dialogue ? 'dialogue' : 'narration',
+      speaker: dialogue ? b.speaker : '', emotion: b.feel || 'calm', paraIndex: b.paraIndex};
+  }
+
+  function voicePending(on) {
+    if (!voiceBtn) return;
+    voiceBtn.textContent = on ? '准备中' : '配音';
+    voiceBtn.setAttribute('aria-busy', String(on));
+    voiceBtn.disabled = on;
+  }
+
+  function stopSpeech() {
+    speechToken++;
+    if (voiceBtn?.disabled) voicePending(false);
+    if (!speaking) return;
+    speaking = false;
+    root.removeAttribute('data-speaking');
+    voice.stop();
+    countEl.textContent = (index + 1) + ' / ' + beats.length;
+    audio.duck(false);
+    if (!typed) finishTyping();
+  }
+
+  function markVoice(on) {
+    voiced = on;
+    voiceBtn?.setAttribute('aria-pressed', String(on));
+  }
+
+  async function setVoice(on, autoStart = true) {
+    if (!voice || closed) return;
+    stopSpeech();
+    if (!on) { markVoice(false); planAuto(); return; }
+    const token = speechToken;
+    setAuto(false);
+    markVoice(false);
+    voice.unlock(root);
+    voicePending(true);
+    try {
+      await voice.detect();
+      if (closed || token !== speechToken || !await voice.confirmPaid({dual: true})) return;
+      if (closed || token !== speechToken) return;
+      markVoice(true);
+      voiceFails = 0;
+      setAuto(autoStart);
+      renderBeat(index);
+    } catch (err) {
+      if (!closed && token === speechToken) voice.notify(err.message || '配音准备失败', {error: true});
+    } finally {
+      if (token === speechToken) voicePending(false);
+    }
+  }
+
+  async function editVoice() {
+    const token = speechToken;
+    await voice.detect();
+    if (closed || token !== speechToken || consoleEl.hidden) return;
+    voice.openSettings({
+      cast: castInChapter().map(([name]) => name), showDualToggle: false, showAutoNext: false,
+      onApply() {
+        if (closed) return;
+        consoleEl.hidden = true;
+        if (voiced) setVoice(true, false);
+      },
+    });
+  }
+
+  async function speakBeat(b, when, total) {
+    const token = ++speechToken;
+    const isCurrent = () => !closed && voiced && token === speechToken;
+    const seg = segment(b);
+    speaking = true;
+    root.setAttribute('data-speaking', '');
+    const waiting = win.setTimeout(() => {
+      if (isCurrent()) countEl.textContent = '准备配音…';
+    }, 400);
+    const ready = () => {
+      win.clearTimeout(waiting);
+      if (isCurrent()) countEl.textContent = (index + 1) + ' / ' + beats.length;
+    };
+    win.clearTimeout(autoTimer);
+    try {
+      const res = await voice.fetch(seg, {dual: true});
+      if (!isCurrent()) return;
+      const ok = await voice.play(res, seg, {isCurrent, onStart(duration) {
+        if (!isCurrent()) return;
+        ready();
+        audio.duck(true);
+        if (!typed) startTyping(when, duration && total ? duration * 0.92 / total : 1);
+        for (let i = index + 1; i < beats.length; i++) {
+          if (!canSpeak(beats[i])) continue;
+          voice.fetch(segment(beats[i]), {dual: true}).catch(() => {});
+          break;
+        }
+      }});
+      if (!isCurrent()) return;
+      ready();
+      if (!ok) throw Error('播放中断');
+      voiceFails = 0;
+    } catch (err) {
+      ready();
+      if (!isCurrent()) return;
+      speaking = false;
+      root.removeAttribute('data-speaking');
+      audio.duck(false);
+      if (++voiceFails >= 2) {
+        markVoice(false);
+        voice.notify('配音连续失败，已关闭配音。' + (err.message || '请检查语音设置'), {error: true});
+      }
+      if (typed) planAuto();
+      else if (!typingRaf) startTyping(when);
+      return;
+    }
+    if (!typed) finishTyping();
+    speaking = false;
+    root.removeAttribute('data-speaking');
+    audio.duck(false);
+    if (auto) next();
+  }
+
+  function startTyping(when, scale = 1) {
+    const startAt = nowMs();
+    let shown = 0;
+    const tick = now => {
+      if (closed) return;
+      const gone = (now - startAt) / 1000;
+      while (shown < spans.length && when[shown] * scale <= gone) spans[shown++].classList.add('on');
+      if (shown < spans.length) typingRaf = raf(tick);
+      else finishTyping();
+    };
+    typingRaf = raf(tick);
+  }
+
   function finishTyping() {
     caf(typingRaf); typingRaf = 0;
     typed = true;
@@ -847,7 +1087,7 @@ export function openBookTheater({
 
   function planAuto() {
     win.clearTimeout(autoTimer);
-    if (!auto || !typed || closed) return;
+    if (!auto || !typed || closed || speaking || (paused && !voiced)) return;
     const len = (beats[index]?.text || '').length;
     const waitMs = Math.max(1200, Math.min(4800, 950 + len * 45));
     autoTimer = win.setTimeout(() => { if (auto && typed && !closed) next(); }, waitMs);
@@ -869,15 +1109,49 @@ export function openBookTheater({
   }
 
   function rebuildWithCastEdits() {
+    persistCastPrefs();
     const curBeat = beats[index];
     const curParaIdx = curBeat?.paraIndex ?? 0;
     const curText = curBeat?.text || '';
     const curKind = curBeat?.kind || '';
-    beats = buildChapterBeats(curParas, curTitle, curChapter === chapterIndex ? startPara : 0);
+    beats = buildChapterBeats(curParas, curTitle, curChapter === chapterIndex ? startPara : 0, curChapter);
     let nextIdx = beats.findIndex(b => b.paraIndex === curParaIdx && b.text === curText);
     if (nextIdx < 0) nextIdx = beats.findIndex(b => b.paraIndex >= curParaIdx && (curKind === 'title' || b.kind !== 'title'));
     renderBeat(nextIdx >= 0 ? nextIdx : Math.min(index, beats.length - 1), {quiet: true});
     renderConsole();
+  }
+
+  async function refineChapterCastWithAi() {
+    if (aiBusy || !api?.theaterRefineCast) return;
+    const {slots, cast} = extractChapterDialogueSlots(curParas, {chapterTitle: curTitle, bookCast, aliasMap: customAliases, hiddenNames});
+    if (!slots.length) { aiStatus = '本章没有需要校对的人物对白'; renderConsole(); return; }
+    aiBusy = true;
+    aiStatus = `正在用文字模型精校本章 ${slots.length} 句对白……`;
+    renderConsole();
+    try {
+      const prompt = theaterCastPrompt({title: curTitle, slots, cast});
+      const reply = await api.theaterRefineCast(prompt);
+      if (closed) return;
+      const parsed = parseTheaterCastReply(reply, slots);
+      if (!parsed.resolved && !Object.keys(parsed.aliases).length) {
+        aiStatus = '模型返回里没有可读的台词校对结果，请重试';
+        aiBusy = false;
+        renderConsole();
+        return;
+      }
+      for (const [from, to] of Object.entries(parsed.aliases)) customAliases.set(from, to);
+      const merged = {...(chapterOverrides.get(curChapter) || {}), ...parsed.overrides};
+      chapterOverrides.set(curChapter, merged);
+      aiRefinedChapters.add(curChapter);
+      aiBusy = false;
+      aiStatus = `已完成精校：标定 ${parsed.resolved} 句对白${Object.keys(parsed.aliases).length ? `、合并 ${Object.keys(parsed.aliases).length} 组别名` : ''}（已本地缓存）`;
+      rebuildWithCastEdits();
+    } catch (error) {
+      if (closed) return;
+      aiBusy = false;
+      aiStatus = '精校失败：' + (error?.message || '请检查文字模型连接');
+      renderConsole();
+    }
   }
 
   function renderConsole() {
@@ -885,19 +1159,32 @@ export function openBookTheater({
     if (editingCast && !cast.some(([n]) => n === editingCast)) editingCast = '';
     const others = editingCast ? cast.filter(([n]) => n !== editingCast) : [];
     const castEditor = editingCast
-      ? `<div class="bt-cast-editor"><small>调整「${esc(editingCast)}」的识别归属（整本书生效）：</small><div class="bt-pills">${others.slice(0, 8).map(([n]) => `<button type="button" class="bt-pill" data-bt-merge="${esc(n)}">归入「${esc(n)}」</button>`).join('')}<button type="button" class="bt-pill" data-bt="cast-hide">隐藏此名牌</button></div></div>`
+      ? `<div class="bt-cast-editor"><small>调整「${esc(editingCast)}」的识别归属（整本书生效并自动记住）：</small><div class="bt-pills">${others.slice(0, 8).map(([n]) => `<button type="button" class="bt-pill" data-bt-merge="${esc(n)}">归入「${esc(n)}」</button>`).join('')}<button type="button" class="bt-pill" data-bt="cast-hide">隐藏此名牌</button></div></div>`
       : '';
-    const hasCustom = customAliases.size > 0 || hiddenNames.size > 0;
+    const curBeat = beats[index];
+    const lineChoices = [...new Set([...cast.map(([n]) => n), ...(beats.cast || []), ...bookCast])].filter(n => n && !hiddenNames.has(n));
+    const lineFixHtml = curBeat?.kind === 'dialogue' && curBeat.quoteKey
+      ? `<div class="bt-cast-editor"><small>当前对白说话人：${curBeat.speaker ? `「${esc(curBeat.speaker)}」` : '未标名'}（点选即改并自动记住）</small><div class="bt-pills">${lineChoices.slice(0, 12).map(n => `<button type="button" class="bt-pill" data-bt-line-speaker="${esc(n)}" aria-pressed="${curBeat.speaker === n}">${esc(n)}</button>`).join('')}<button type="button" class="bt-pill" data-bt-line-speaker="__none__" aria-pressed="${!curBeat.speaker}">无名牌</button></div></div>`
+      : '';
+    const hasAi = typeof api?.theaterRefineCast === 'function';
+    const aiDone = aiRefinedChapters.has(curChapter);
+    const hasCustom = customAliases.size > 0 || hiddenNames.size > 0 || chapterOverrides.has(curChapter);
     consoleBody.innerHTML = `<div class="bt-console-head"><strong>文字剧场 · 导演台</strong><button type="button" data-bt="console-close">完成</button></div>
+      ${voice ? '<div class="bt-sec"><span>配音声线</span><div class="bt-pills"><button type="button" class="bt-pill" data-bt="voice-settings">旁白、角色与语速</button></div></div>' : ''}
       <div class="bt-sec"><span>画面氛围（12 景别）</span><div class="bt-pills">${BACKDROPS.map(([k, l]) => `<button type="button" class="bt-pill" data-bt-bg="${k}" aria-pressed="${backdropPref === k}">${l}</button>`).join('')}</div></div>
       <div class="bt-sec"><span>天气粒子</span><div class="bt-pills">${WEATHERS.map(([k, l]) => `<button type="button" class="bt-pill" data-bt-weather="${k}" aria-pressed="${weatherPref === k}">${l}</button>`).join('')}</div></div>
       <div class="bt-sec"><span>环境底音（内置 350+ 音效库）</span><div class="bt-pills">${AMBIENCES.map(([k, l]) => `<button type="button" class="bt-pill" data-bt-amb="${k}" aria-pressed="${ambiencePref === k}">${l}</button>`).join('')}</div></div>
       <div class="bt-sec"><span>文字节奏与特效</span><div class="bt-pills">${SPEEDS.map((s, i) => `<button type="button" class="bt-pill" data-bt-speed="${i}" aria-pressed="${speedIdx === i}">${s.label}</button>`).join('')}<button type="button" class="bt-pill" data-bt="toggle-fx" aria-pressed="${fxEnabled}">视觉特效</button><button type="button" class="bt-pill" data-bt="toggle-tactile" aria-pressed="${audio.tactile}">翻页与冲击音</button><button type="button" class="bt-pill" data-bt="toggle-zen" aria-pressed="${zen}">隐藏上下栏（沉浸）</button></div></div>
-      ${cast.length || hasCustom ? `<div class="bt-sec"><span>本章人物词表（${cast.length} 位 · 点名牌可合名或隐藏）</span><div class="bt-pills">${cast.map(([name, hue]) => `<button type="button" class="bt-cast-chip" data-bt-cast="${esc(name)}" aria-pressed="${editingCast === name}" style="--bt-hue:${hue}"><i></i>${esc(name)}</button>`).join('')}${hasCustom ? `<button type="button" class="bt-pill" data-bt="cast-reset">恢复默认词表</button>` : ''}</div>${castEditor}</div>` : ''}`;
+      <div class="bt-sec"><span>本章人物词表（${cast.length} 位 · 点名牌可合名或隐藏）</span>
+        <div class="bt-pills">${hasAi ? `<button type="button" class="bt-pill bt-ai-btn" data-bt="ai-cast" ${aiBusy ? 'disabled' : ''}>${aiBusy ? '精校中…' : aiDone ? '已 AI 精校 · 重校本章' : 'AI 精校本章人物'}</button>` : ''}${cast.map(([name, hue]) => `<button type="button" class="bt-cast-chip" data-bt-cast="${esc(name)}" aria-pressed="${editingCast === name}" style="--bt-hue:${hue}"><i></i>${esc(name)}</button>`).join('')}${hasCustom ? `<button type="button" class="bt-pill" data-bt="cast-reset">恢复默认词表</button>` : ''}</div>
+        ${aiStatus ? `<p class="bt-ai-note">${esc(aiStatus)}</p>` : hasAi ? '<p class="bt-ai-note">默认零消耗本地识别；复杂多角色章节可点一次「AI 精校本章人物」，结果按章本地缓存不重复花额度。</p>' : ''}
+        ${castEditor}${lineFixHtml}
+      </div>`;
   }
 
   function renderBeat(i, {quiet = false, fromBack = false} = {}) {
     if (closed || !beats.length) return;
+    stopSpeech();
     index = Math.max(0, Math.min(beats.length - 1, i));
     const b = beats[index];
     titleEl.textContent = curTitle || bookTitle;
@@ -938,6 +1225,10 @@ export function openBookTheater({
     if (fxEnabled) fx?.weather(weatherPref === 'auto' ? curWeather : weatherPref === 'none' ? '' : weatherPref);
 
     if (!quiet && fxEnabled) {
+      if (b.kind === 'narrate' || b.kind === 'skip' || b.kind === 'thought') {
+        const curtain = transitionOf(b.text, bf);
+        if (curtain) playCurtain(curtain);
+      }
       if (bf.flash === 'lightning') {
         fx?.lightning?.();
         const fl = $('.bt-flash'); fl.dataset.kind = '';
@@ -983,8 +1274,38 @@ export function openBookTheater({
     }
     envLabel();
 
+    // Update dual-stage opposite speaker presence (clears on scene cuts or long narration)
+    let echoHtml = '';
+    if (b.kind === 'title' || b.kind === 'skip' || bf.place) {
+      stageSides = {left: null, right: null};
+      narrSinceDialogue = 0;
+    } else if (b.kind === 'dialogue' && b.speaker) {
+      narrSinceDialogue = 0;
+      const mySide = b.side === 'right' ? 'right' : 'left';
+      const oppSide = mySide === 'left' ? 'right' : 'left';
+      if (stageSides[oppSide]?.name === b.speaker) stageSides[oppSide] = null;
+      stageSides[mySide] = {name: b.speaker, hue: b.hue};
+      const opp = stageSides[oppSide];
+      if (opp && opp.name !== b.speaker) {
+        const oppInit = [...opp.name][0] || '·';
+        echoHtml = `<div class="bt-stage-echo" data-side="${oppSide}" style="--bt-hue:${opp.hue}" aria-hidden="true"><span class="bt-echo-crest">${esc(oppInit)}</span><span class="bt-echo-pill">${esc(opp.name)}<small>对戏中</small></span></div>`;
+      }
+    } else {
+      narrSinceDialogue++;
+      if (narrSinceDialogue >= 3) stageSides = {left: null, right: null};
+    }
+
     // Render active storyboard card
-    const eyebrow = b.kind === 'title' ? '<span class="bt-eyebrow">CHAPTER</span>' : b.kind === 'skip' ? '<span class="bt-eyebrow">INTERLUDE</span>' : '';
+    const folioCrest = (b.kind === 'title' || b.kind === 'skip')
+      ? `<span class="bt-folio-crest" aria-hidden="true"><svg viewBox="0 0 36 36" fill="none"><path d="M18 3 22 14 33 18 22 22 18 33 14 22 3 18 14 14Z" stroke="currentColor" stroke-width="1.3" fill="rgba(240,194,123,.12)"/><circle cx="18" cy="18" r="2.6" fill="currentColor"/></svg></span>`
+      : '';
+    const eyebrow = b.kind === 'title' ? `${folioCrest}<span class="bt-eyebrow">CHAPTER · 幕启</span>` : b.kind === 'skip' ? `${folioCrest}<span class="bt-eyebrow">INTERLUDE · 幕间</span>` : '';
+    const folioSub = (b.kind === 'title' || b.kind === 'skip')
+      ? (() => {
+        const meta = [bf.place, GRADE_LABEL[curGrade], WEATHER_LABEL[curWeather?.split?.('+')[0]]].filter(Boolean).slice(0, 2).join(' · ');
+        return meta ? `<span class="bt-folio-sub">${esc(meta)}</span>` : '';
+      })()
+      : '';
     let headHtml = '';
     if (b.kind === 'dialogue') {
       const sheen = fxEnabled ? '<div class="bt-sheen" aria-hidden="true"></div>' : '';
@@ -1006,13 +1327,14 @@ export function openBookTheater({
       `style="--bt-hue:${b.hue}"`,
     ].filter(Boolean).join(' ');
     const partPill = b.partCount > 1 ? `<span class="bt-part-pill" aria-label="长台词第${b.partIndex}段，共${b.partCount}段">${b.partIndex}/${b.partCount}</span>` : '';
-    activeEl.innerHTML = `<article class="bt-card" ${attrs}>${eyebrow}${headHtml}<p class="bt-text"></p>${partPill}</article>`;
+    activeEl.innerHTML = `${echoHtml}<article class="bt-card" ${attrs}>${eyebrow}${headHtml}<p class="bt-text"></p>${folioSub}${partPill}</article>`;
     const textEl = activeEl.querySelector('.bt-text');
 
     caf(typingRaf); typingRaf = 0;
     win.clearTimeout(autoTimer);
     const sp = SPEEDS[speedIdx] || SPEEDS[2];
     const inlineSfx = b.inlineSfx && b.text.includes(b.inlineSfx.quote) ? b.inlineSfx : null;
+    const shouldSpeak = voiced && !quiet && canSpeak(b);
     if (quiet || reduced || !fxEnabled || !sp.per || b.kind === 'title' || b.kind === 'skip' || b.kind === 'sfx') {
       if (inlineSfx) {
         const at = b.text.indexOf(inlineSfx.quote);
@@ -1024,7 +1346,8 @@ export function openBookTheater({
       spans = [];
       typed = true;
       root.setAttribute('data-done', '');
-      planAuto();
+      if (shouldSpeak) speakBeat(b, [], 0);
+      else planAuto();
     } else {
       typed = false;
       root.removeAttribute('data-done');
@@ -1066,16 +1389,8 @@ export function openBookTheater({
         textEl.innerHTML = pushSegment(b.text);
       }
       spans = [...textEl.querySelectorAll('.bt-ch')];
-      const startAt = nowMs();
-      let shown = 0;
-      const tick = now => {
-        if (closed) return;
-        const gone = (now - startAt) / 1000;
-        while (shown < spans.length && when[shown] <= gone) spans[shown++].classList.add('on');
-        if (shown < spans.length) typingRaf = raf(tick);
-        else finishTyping();
-      };
-      typingRaf = raf(tick);
+      if (shouldSpeak) speakBeat(b, when, t);
+      else startTyping(when);
     }
     onProgress({chapterIndex: curChapter, fraction: currentFraction()});
   }
@@ -1083,7 +1398,9 @@ export function openBookTheater({
   async function next() {
     audio.unlock();
     if (closed || loadingNext) return;
-    if (!typed) { finishTyping(); return; }
+    if (speaking) stopSpeech();
+    else if (!typed) { finishTyping(); return; }
+    win.clearTimeout(autoTimer);
     if (index + 1 < beats.length) { renderBeat(index + 1); return; }
     if (curChapter + 1 >= chapterCount || !loadChapter) {
       setAuto(false);
@@ -1091,15 +1408,22 @@ export function openBookTheater({
       return;
     }
     loadingNext = true;
+    const token = speechToken;
     try {
       const ch = await loadChapter(curChapter + 1);
-      if (closed || !ch) return;
+      if (closed || token !== speechToken || !ch) return;
       curChapter++;
       curTitle = ch.title || bookTitle;
       curParas = ch.paras || [];
       totalParas = Math.max(1, curParas.length);
-      beats = buildChapterBeats(curParas, curTitle, 0);
+      aiStatus = '';
+      beats = buildChapterBeats(curParas, curTitle, 0, curChapter);
       renderBeat(0);
+    } catch (err) {
+      if (!closed && token === speechToken) {
+        setAuto(false);
+        envEl.textContent = '下一章加载失败，轻点重试';
+      }
     } finally { loadingNext = false; }
   }
 
@@ -1137,6 +1461,7 @@ export function openBookTheater({
 
   function openLog() {
     setAuto(false);
+    stopSpeech();
     const ol = logEl.querySelector('ol');
     ol.innerHTML = beats.slice(0, index + 1).map((b, i) => `<li data-jump="${i}" style="--bt-hue:${b.hue}">${b.speaker ? `<b>${esc(b.speaker)}</b>` : ''}${esc(b.text)}</li>`).join('');
     logEl.hidden = false;
@@ -1152,6 +1477,7 @@ export function openBookTheater({
   function close({silent = false} = {}) {
     if (closed) return;
     closed = true;
+    stopSpeech();
     stopFastForward();
     caf(typingRaf);
     win.clearTimeout(autoTimer);
@@ -1163,12 +1489,14 @@ export function openBookTheater({
     win.clearTimeout(clashTimer);
     win.clearTimeout(shakeTimer);
     win.clearTimeout(edgeTimer);
+    win.clearTimeout(curtainTimer);
     resizeObs?.disconnect();
     doc.removeEventListener('fullscreenchange', onFsChange);
     doc.removeEventListener('keydown', onKey, true);
     fx?.dispose();
     audio.dispose();
     const pos = {chapterIndex: curChapter, fraction: currentFraction()};
+    if (voice) Object.assign(pos, {paraIndex: beats[index]?.paraIndex ?? 0, voice: voiced});
     root.remove();
     if (!silent) onExit(pos);
   }
@@ -1193,6 +1521,7 @@ export function openBookTheater({
         fastForwarding = true;
         suppressClick = true;
         setAuto(false);
+        stopSpeech();
         root.setAttribute('data-ff', '');
         const step = () => {
           if (closed || !fastForwarding) return;
@@ -1250,7 +1579,7 @@ export function openBookTheater({
     const aPick = e.target.closest('[data-bt-amb]');
     if (aPick) { ambiencePref = aPick.dataset.btAmb; applyStageOverrides(); renderConsole(); return; }
     const spPick = e.target.closest('[data-bt-speed]');
-    if (spPick) { speedIdx = Number(spPick.dataset.btSpeed) || 2; renderConsole(); return; }
+    if (spPick) { const v = Number(spPick.dataset.btSpeed); speedIdx = Number.isFinite(v) ? v : 2; renderConsole(); return; }
     const castPick = e.target.closest('[data-bt-cast]');
     if (castPick) { editingCast = editingCast === castPick.dataset.btCast ? '' : castPick.dataset.btCast; renderConsole(); return; }
     const mergePick = e.target.closest('[data-bt-merge]');
@@ -1258,6 +1587,16 @@ export function openBookTheater({
       customAliases.set(editingCast, mergePick.dataset.btMerge);
       editingCast = '';
       rebuildWithCastEdits();
+      return;
+    }
+    const lineSpPick = e.target.closest('[data-bt-line-speaker]');
+    if (lineSpPick) {
+      const curBeat = beats[index];
+      if (curBeat?.quoteKey) {
+        const nextMap = {...(chapterOverrides.get(curChapter) || {}), [curBeat.quoteKey]: lineSpPick.dataset.btLineSpeaker};
+        chapterOverrides.set(curChapter, nextMap);
+        rebuildWithCastEdits();
+      }
       return;
     }
 
@@ -1270,18 +1609,25 @@ export function openBookTheater({
       if (act === 'close') close();
       else if (act === 'prev') prev();
       else if (act === 'encore') encore();
+      else if (act === 'voice') setVoice(!voiced);
+      else if (act === 'voice-settings') editVoice().catch(err => voice.notify(err.message, {error: true}));
       else if (act === 'auto') setAuto(!auto);
       else if (act === 'full') toggleFull();
       else if (act === 'zen-exit') setZen(false);
       else if (act === 'toggle-zen') { setZen(!zen); consoleEl.hidden = true; }
-      else if (act === 'cast-hide' && editingCast) {
+      else if (act === 'ai-cast') {
+        refineChapterCastWithAi();
+      } else if (act === 'cast-hide' && editingCast) {
         hiddenNames.add(editingCast);
         editingCast = '';
         rebuildWithCastEdits();
       } else if (act === 'cast-reset') {
         customAliases.clear();
         hiddenNames.clear();
+        chapterOverrides.delete(curChapter);
+        aiRefinedChapters.delete(curChapter);
         editingCast = '';
+        aiStatus = '';
         rebuildWithCastEdits();
       } else if (act === 'sound') {
         audio.setEnabled(!audio.enabled);
@@ -1289,6 +1635,7 @@ export function openBookTheater({
         envLabel();
       } else if (act === 'console') {
         setAuto(false);
+        stopSpeech();
         renderConsole();
         consoleEl.hidden = false;
       } else if (act === 'console-close') {
@@ -1324,7 +1671,7 @@ export function openBookTheater({
   });
 
   const onKey = e => {
-    if (closed) return;
+    if (closed || doc.querySelector('.overlay:not(.overlay-out)')) return;
     if (e.key === 'Escape') {
       e.preventDefault(); e.stopPropagation();
       if (!consoleEl.hidden) consoleEl.hidden = true;
@@ -1346,18 +1693,20 @@ export function openBookTheater({
   doc.addEventListener('keydown', onKey, true);
 
   renderBeat(0);
+  if (voice && voiceOn) setVoice(true);
   raf(() => root.setAttribute('data-in', ''));
   root.focus({preventScroll: true});
 
-  let paused = false;
   function pause() {
     if (closed || paused) return;
     paused = true;
+    fx?.pause?.();
+    if (voiced && auto) return;
+    stopSpeech();
     fastForwarding = false;
     stopFastForward();
     win.clearTimeout(autoTimer); autoTimer = 0;
     caf(typingRaf); typingRaf = 0;
-    fx?.pause?.();
     audio.suspend?.();
   }
   function resume() {
@@ -1365,13 +1714,14 @@ export function openBookTheater({
     paused = false;
     fx?.resume?.();
     audio.resume?.();
+    if (speaking || (voiced && auto)) return;
     if (!typed) finishTyping();
     else planAuto();
   }
 
   return {
     get closed() { return closed; },
-    get state() { return {chapterIndex: curChapter, index, total: beats.length, beat: beats[index] || null, auto, sound: audio.enabled, full: Boolean(isFull()), zen, ambience: curAmbience, weather: curWeather, grade: curGrade, backdropPref, weatherPref, ambiencePref}; },
+    get state() { return {chapterIndex: curChapter, index, total: beats.length, beat: beats[index] || null, auto, voice: voiced, sound: audio.enabled, full: Boolean(isFull()), zen, ambience: curAmbience, weather: curWeather, grade: curGrade, backdropPref, weatherPref, ambiencePref}; },
     next, prev, encore, toggleFull, setZen, pause, resume, close,
   };
 }

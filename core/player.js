@@ -1,6 +1,7 @@
+import {roleVolume} from './routes.js';
 import {MediaElementAudio,prefersMediaAudio} from './media-audio.js';
 import { buildRequest } from './providers.js';
-import { TTSParameters } from './parameters.js';
+import { TTSParameters, playbackRateFor } from './parameters.js';
 import { findRoute } from './routes.js';
 import { requestHash } from './cache.js';
 import { effectChain, lineEffect } from './voice-fx.js';
@@ -113,7 +114,7 @@ export class BrowserAudio {
  setRate(rate) { if(this.clock){this.clock.offset=this.position();this.clock.at=this.context.currentTime;this.clock.rate=rate;}if(this.source)this.source.playbackRate.value=rate; }
 
  /** effect: 'phone' | 'inner' | '' (core/voice-fx.js), put between the line and the volume. */
- async play(blob, signal = new AbortController().signal, { effect = '', offset = 0, rate = 1 } = {}) {
+ async play(blob, signal = new AbortController().signal, { effect = '', offset = 0, rate = 1, gain=1, onStart } = {}) {
   signal.throwIfAborted();
   const ctx = this.context;
   if (!ctx) throw Error('请再点一次播放，允许浏览器开启声音');
@@ -133,7 +134,8 @@ export class BrowserAudio {
   check();
   if(ctx.state!=='running'&&!this.pausedByUser){let timer;try{await Promise.race([ctx.resume(),new Promise(resolve=>{timer=setTimeout(resolve,2000);})]);}catch{}finally{clearTimeout(timer);}check();if(ctx.state!=='running')throw Error('音频设备已暂停或被系统打断，请回到页面再点一次播放');}
   return new Promise((resolve, reject) => {
-   const source = ctx.createBufferSource(), fx = effectChain(ctx, effect, this.gain);
+   const source=ctx.createBufferSource(),level=ctx.createGain(),fx=effectChain(ctx,effect,level);
+   level.gain.value=gain;level.connect(this.gain);
    let settled = false;
    const finish = error => {
     if (settled) return;
@@ -154,7 +156,7 @@ export class BrowserAudio {
    };
    try {
     source.buffer = buffer;
-    source.connect(fx ? fx.input : this.gain);
+    source.connect(fx ? fx.input : level);
     this.source = source;
     this.finish = finish;
     source.onended = () => finish();
@@ -276,7 +278,7 @@ export class DialoguePlayer {
  async lineKey(line) {
   const s = this.settings(), route = findRoute(s.routes, line.role);
   if (!route) return null;
-  return requestHash(buildRequest(route.engine, s.connections[route.engine], { ...route, language: route.language || s.general.defaultLanguage }, line, this.providers.references));
+  return requestHash(this.buildVoiceRequest(route.engine, s.connections[route.engine], { ...route, language: route.language || s.general.defaultLanguage }, line));
  }
  async lineState(line) {
   try {
@@ -314,11 +316,14 @@ export class DialoguePlayer {
   this.emit('idle', message);
  }
  /** ahead: while a line plays, the next one is already being made (a call: no pause between its sentences). */
- start(lines, valid = () => true, settingsOverride = null, {ahead = false, stepwise = false, prebuffer = false, startIndex = 0, offset = 0, session = null} = {}) {
+ start(lines, valid = () => true, settingsOverride = null, {ahead = false, stepwise = false, prebuffer = false, onStart, onFailure, startAt=0, startIndex = startAt, offset = 0, session = null} = {}) {
   this.stop();
   this.settingsOverride = settingsOverride;
   this.lookahead = ahead;
-  this.prebuffer = prebuffer;
+  this.onFailure=onFailure;
+  this.onLineStart=onStart;
+  const config=settingsOverride||this.settings();
+  this.prebuffer=prebuffer||!!(ahead && lines.some(line=>this.isFishFreeLine(findRoute(config.routes,line.role),config)));
   this.startupBuffer = prebuffer && !session;
   this.buffering = false;this.playNow = false;
   this.stepwise = stepwise;
@@ -345,7 +350,7 @@ export class DialoguePlayer {
   return {index,position,duration:durations[index]||0,durations,totalSeconds,elapsed:totalSeconds?durations.slice(0,index).reduce((a,b)=>a+b,0)+position:position,rate:this.rate,system,phase:this.phase,
    buffering:!!this.buffering,bufferSeconds:this.bufferSeconds||0,ready:lines.filter(l=>this.sessionAudio.has(this.lineId(l))).length,total:lines.length};
  }
- setRate(rate) { this.rate=Math.max(.75,Math.min(2,Number(rate)||1));this.sink.setRate?.(this.rate);this.change(this.snapshot()); }
+ setRate(rate) { this.rate=Math.max(.75,Math.min(2,Number(rate)||1));this.sink.setRate?.(this.rate*(this.localRate||1));this.change(this.snapshot()); }
  jump(index,offset=0) {
   if(!this.history?.[index] || !this.valid()) return;
   const lines=this.history,valid=this.valid,settings=this.settingsOverride,session={audio:this.sessionAudio,durations:this.durations};
@@ -365,9 +370,19 @@ export class DialoguePlayer {
   while(offset>=t.durations[index]&&t.durations[index]>0&&index<t.durations.length-1&&t.durations[index+1]){offset-=t.durations[index];index++;}
   this.jump(index,Math.max(0,Math.min(offset,Math.max(0,t.durations[index]-.05))));return true;
  }
+ // A voice can be changed while the queue is paused or prebuffering. Text alone
+ // cannot identify session audio: never reuse a previous binding for this speaker.
+ sameVoice(audio, route, s) {
+  const was=audio?.effective;
+  if(!was||!route)return false;
+  const model=r=>r.model||s.connections[r.engine]?.model||'';
+  return was.engine===route.engine && was.voice===route.voice && model(was)===model(route)
+   && (was.language||s.general.defaultLanguage)===(route.language||s.general.defaultLanguage);
+ }
  async bufferedMake(line,route,s,signal,found=()=>{},still=()=>!signal.aborted) {
   const id=this.lineId(line),saved=this.sessionAudio.get(id);
-  if(saved){found(true,saved.key);return saved;}
+  if(saved&&this.sameVoice(saved,route,s)){found(true,saved.key);return saved;}
+  if(saved){this.sessionAudio.delete(id);this.durations.delete(id);}
   const audio=this.sessionAudio,durations=this.durations;
   const made=await this.make(line,route,s,signal,found,still);
   if(made&&still()){
@@ -404,14 +419,28 @@ export class DialoguePlayer {
    const parts = depth < 4 && tooLong(error) ? halves(line.text) : null;
    if (!parts) throw error;
    const audio = [];
-   for (const text of parts) { const part = { ...line, text }; audio.push(await this.say(engine, connection, route, part, buildRequest(engine, connection, route, part, this.providers.references), signal, depth + 1)); }
+   for (const text of parts) { const part = { ...line, text }; audio.push(await this.say(engine, connection, route, part, this.buildVoiceRequest(engine, connection, route, part), signal, depth + 1)); }
    return joinAudio(audio);
   }
  }
  /** A line's audio: from the cache, or made and kept. found(fromCache, key) is told before any making starts. */
+ buildVoiceRequest(engine, connection, route, line, pronunciation = this.settings?.()?.pronunciation) {
+  // Which way this Fish line is paid for: the channel the user chose, or (for a connection saved before the choice
+  // existed) the subscription while it is connected. Every entry — 正式配音, 试听, 提前生成, a role following the
+  // engine or naming its own model — is built here, so they all agree.
+  const channel = engine === 'fish' ? TTSParameters.fishChannel(connection, !!this.providers.fishMcp?.status().connected) : '';
+  return buildRequest(engine, connection, route, line, this.providers.references, {fishSubscription: channel === 'subscription', channel, pronunciation});
+ }
+ isFishFreeLine(route, s) {
+  if (!route || route.engine !== 'fish') return false;
+  const conn = s?.connections?.fish;
+  const model = route.model || conn?.model || '';
+  if (!TTSParameters.isFishFreeModel(model)) return false;
+  return TTSParameters.fishChannel(conn, !!this.providers.fishMcp?.status().connected) !== 'subscription';
+ }
  async make(line, route, s, signal, found = () => {}, still = () => !signal.aborted) {
   const effective = { ...structuredClone(route), language: route.language || s.general.defaultLanguage, model: route.model || s.connections[route.engine].model };
-  let request = buildRequest(route.engine, s.connections[route.engine], effective, line, this.providers.references);
+  let request = this.buildVoiceRequest(route.engine, s.connections[route.engine], effective, line);
   const key = await requestHash(request);
   if (!still()) return null;
   const cacheEpoch = this.cache.epoch;
@@ -432,7 +461,7 @@ export class DialoguePlayer {
      if (route.engine === 'fish' && TTSParameters.fishNative({ ...s.connections.fish, model: effective.model })) {
       await this.providers.fishCatalog?.();
       if (!still()) return null;
-      request = buildRequest(route.engine, s.connections[route.engine], effective, line, this.providers.references);
+      request = this.buildVoiceRequest(route.engine, s.connections[route.engine], effective, line);
      }
      const audio = await this.say(route.engine, s.connections[route.engine], effective, line, request, signal);
      // Made anew, not from the cache: what the 账本 counts.
@@ -509,9 +538,9 @@ export class DialoguePlayer {
    if (systemNarration(line, s)) continue;
    const route = findRoute(s.routes, line.role);
    if (!route?.voice?.trim() && !(route?.engine === 'fish' && s.connections.fish.params.references.length) && !(route?.engine === 'mini' && s.connections.mini.params.timbre_weights.length)) continue;
-   if (++window > 4) break;
+   if (++window > (this.isFishFreeLine(route,s)?5:4)) break;
    if (state.entries.has(line)) continue;
-   if (state.active >= 2) break;
+   if (state.active >= (this.isFishFreeLine(route,s)?5:2)) break;
    state.active++;
    const entry = {};
    state.entries.set(line, entry);
@@ -554,7 +583,8 @@ export class DialoguePlayer {
    while (this.index < this.queue.length) {
     if (!this.canContinue(epoch)) return;
     if (this.prebuffer) this.fillBuffer(epoch, signal);
-    const s = this.settingsOverride || this.settings(), line = this.queue[this.index];
+    let s = this.settingsOverride || this.settings();
+    const line = this.queue[this.index];
     // 旁白 with 系统朗读: the browser says it, nothing is made or kept. Without one, the story goes on to the next line.
     if (systemNarration(line,s)) {
      this.line = line; this.speaker = line.role; this.engine = 'system'; this.requestKey = null; this.pending = null;
@@ -574,7 +604,7 @@ export class DialoguePlayer {
      if (!await this.finishedLine(epoch)) return;
      continue;
     }
-    const route = findRoute(s.routes, line.role);
+    let route = findRoute(s.routes, line.role);
     this.line = line;
     this.speaker = line.role;
     this.engine = route?.engine || '';
@@ -605,12 +635,20 @@ export class DialoguePlayer {
     } else early = this.ahead?.index === this.index ? await this.ahead.made.catch(() => null) : null;
     this.ahead = null;
     if (!this.canContinue(epoch)) return;
+    // Re-read after waiting: saving a role replaces the settings object.
+    s=this.settingsOverride||this.settings();route=findRoute(s.routes,line.role);
+    if(!route)continue;
+    this.engine=route.engine;
+    // A ready lookahead entry may have been made before the user changed a voice.
+    if(early&&!this.sameVoice(early,route,s))early=null;
     const made = early || await this.bufferedMake(line, route, s, signal, (fromCache, key) => {
      if (!this.canContinue(epoch)) return;
      this.requestKey = key;
      this.emit(this.phase === 'paused' ? 'paused' : 'generating', (fromCache ? '读取缓存 · ' : '正在生成 · ') + line.role);
     }, () => this.canContinue(epoch));
     if (!made || !this.canContinue(epoch)) return;
+    const latest=this.settingsOverride||this.settings();
+    if(!this.sameVoice(made,findRoute(latest.routes,line.role),latest))continue;
     const { key, blob, fromCache, effective, request } = made;
     this.requestKey = key;
     await this.prepared({ key, blob, line: copyLine(line), route: structuredClone(effective), request: structuredClone(request), fromCache });
@@ -618,7 +656,10 @@ export class DialoguePlayer {
     if (!await this.waitForResume(epoch)) return;
     this.emit('playing', '正在播放 · ' + line.role + (fromCache ? ' · 缓存' : ''));
     const offset=this.seekOffset||0;this.seekOffset=0;
-    await this.sink.play(blob, signal, { effect: lineEffect(line), offset, rate:this.rate });
+    const fishSubscription = route.engine === 'fish' && TTSParameters.fishChannel(s.connections.fish, !!this.providers.fishMcp?.status().connected) === 'subscription';
+    const rate = playbackRateFor(effective, s.connections[route.engine], { fishSubscription });
+    this.localRate=rate;
+    await this.sink.play(blob,signal,{effect:lineEffect(line),offset,rate:rate*this.rate,gain:roleVolume(route),onStart:this.onLineStart});
     if (!this.canContinue(epoch)) return;
     this.played.add(key);
     try{globalThis.localStorage?.setItem('myphone-heard-audio-v1',JSON.stringify([...this.played].slice(-5000)));}catch{}
@@ -638,6 +679,8 @@ export class DialoguePlayer {
  }
  fail(epoch, signal, error) {
   if (!this.current(epoch) || signal.aborted) return;
+  if(this.valid()) this.onFailure?.(this.index,this.queue);
+  this.onFailure=null;
   this.controller?.abort();
   this.buffered?.clear();
   this.queue = [];

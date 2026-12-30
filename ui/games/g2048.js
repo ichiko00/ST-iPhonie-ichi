@@ -3,18 +3,18 @@ import {swipes, ARROWS, rand} from './kit.js';
 
 const N = 4;
 /** One row slid to the left: {row, gained, moved}. */
-export function slideRow(row) {
+export function slideRow(row, onMerge) {
   const tiles = row.filter(Boolean), out = [];
   let gained = 0;
   for (let i = 0; i < tiles.length; i++) {
-    if (tiles[i] === tiles[i + 1]) { out.push(tiles[i] * 2); gained += tiles[i] * 2; i++; }
+    if (tiles[i] === tiles[i + 1]) { onMerge?.(out.length); out.push(tiles[i] * 2); gained += tiles[i] * 2; i++; }
     else out.push(tiles[i]);
   }
   while (out.length < row.length) out.push(0);
   return {row: out, gained, moved: out.some((x, i) => x !== row[i])};
 }
 /** The board after a move ('left' | 'right' | 'up' | 'down'): {board, gained, moved}. The board is rows of numbers. */
-export function move(board, dir) {
+export function move(board, dir, onMerge) {
   const n = board.length, get = (r, c) => board[r][c];
   const lines = [];
   for (let i = 0; i < n; i++) {
@@ -27,7 +27,7 @@ export function move(board, dir) {
   const next = board.map(r => [...r]);
   let gained = 0, moved = false;
   for (const line of lines) {
-    const done = slideRow(line.map(([r, c]) => get(r, c)));
+    const done = slideRow(line.map(([r, c]) => get(r, c)), i => onMerge?.(...line[i]));
     gained += done.gained; moved ||= done.moved;
     line.forEach(([r, c], k) => { next[r][c] = done.row[k]; });
   }
@@ -44,7 +44,7 @@ function addTile(board) {
 }
 
 export default {
-  id: '2048', name: '2048', icon: '2048', colors: ['#ffd27a', '#f08a3c'], note: '合出 2048',
+  id: '2048', name: '2048', icon: 'grid', art: '🎲', accent: '#f29638', accentLight: '#fff3c4', note: '合出 2048',
   how: '滑动（或方向键）让方块一起移动，相同的数字撞在一起合成一个。',
   make({doc, host, api, saved}) {
     let board, score, won, fresh = null;
@@ -62,12 +62,17 @@ export default {
     }
     function go(dir) {
       if (!canMove(board)) return;
-      const done = move(board, dir);
+      const cells = [];
+      const done = move(board, dir, (r,c) => cells.push(r*N+c));
       if (!done.moved) return;
       board = done.board; score += done.gained;
       api.sound?.(done.gained ? 'merge' : 'slide', {value: done.gained});
       fresh = addTile(board);
       draw();
+      if (cells.length && !api.lightMotion?.()) {
+        for (const i of cells) el.children[i]?.animate?.([{transform:'scale(.82)'},{transform:'scale(1.09)'},{transform:'none'}],{duration:225,easing:'ease-out'});
+        api.flyScore?.(el.children[cells[0]], done.gained);
+      }
       if (!won && board.flat().includes(2048)) { won = true; api.over({score, win: true, goOn: true, text: '合出了 2048！可以接着玩，冲更高分。'}); }
       else if (!canMove(board)) api.over({score, text: '没地方走了'});
     }

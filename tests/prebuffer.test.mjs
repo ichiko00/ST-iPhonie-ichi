@@ -134,6 +134,31 @@ test('both directions can be switched repeatedly without restarting the queue',a
  await f.player.setStepwise(false);await tick();finish();await job;assert.deepEqual(output(f),['play:one','play:two','play:three']);
 });
 
+test('session cache follows changed speaker binding, retaining other speakers',async()=>{
+ const f=fixture();f.settings.routes.push({name:'B',engine:'fish',voice:'woman'});
+ f.player.make=async(line,route)=>({key:route.voice,blob:new Blob([route.voice]),effective:structuredClone(route),request:{}});
+ const signal=new AbortController().signal;
+ const first=await f.player.bufferedMake(lines[0],f.settings.routes[0],f.settings,signal);
+ const other={role:'B',text:'hello'},b=await f.player.bufferedMake(other,f.settings.routes[1],f.settings,signal);
+ f.settings.routes[0].voice='new-man';
+ const next=await f.player.bufferedMake(lines[0],f.settings.routes[0],f.settings,signal);
+ assert.equal(first.key,'v');assert.equal(next.key,'new-man');assert.equal(await f.player.bufferedMake(other,f.settings.routes[1],f.settings,signal),b);
+});
+test('prebuffer made with an old binding cannot play after voice change',async()=>{
+ const f=fixture();let finish;
+ f.player.make=async(line,route)=>{const voice=route.voice;return {key:voice+line.text,blob:new Blob([voice+':'+line.text]),effective:structuredClone(route),request:{}};};
+ f.player.sink.play=async blob=>{const text=await blob.text();f.events.push('play:'+text);if(text==='v:one')await new Promise(r=>finish=r);};
+ const job=f.player.start(lines,()=>true,null,{prebuffer:true});await tick();await tick();
+ f.settings.routes=[{name:'A',voice:'new-man',engine:'fish'}];finish();await job;
+ assert.deepEqual(output(f),['play:v:one','play:new-man:two','play:new-man:three']);
+});
+test('a binding changed while synthesis is pending is checked again before playback',async()=>{
+ const f=fixture();let release;
+ f.player.make=async(line,route)=>{const effective=structuredClone(route);if(effective.voice==='v')await new Promise(r=>release=r);return {key:effective.voice,blob:new Blob([effective.voice]),effective,request:{}};};
+ const job=f.player.start([lines[0]]);await tick();f.settings.routes=[{name:'A',voice:'new-man',engine:'fish'}];release();await job;
+ assert.deepEqual(output(f),['play:new-man']);
+});
+
 test('a stalled duration probe does not hold back ready audio or synthesis slots', async () => {
  const f = fixture();
  f.player.sink.duration = () => new Promise(() => {});

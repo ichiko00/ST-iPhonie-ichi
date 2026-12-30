@@ -21,7 +21,7 @@ export class MediaElementAudio{
   if(this.measured.has(blob))return this.measured.get(blob);
   const job=new Promise(resolve=>{const a=this.create(),url=this.urls.createObjectURL(blob);let timer,finished=false;const done=()=>{if(finished)return;finished=true;clearTimeout(timer);const value=Number(a.duration);a.removeAttribute('src');a.load();this.urls.revokeObjectURL(url);resolve(Number.isFinite(value)?value:0);};a.addEventListener('loadedmetadata',done,{once:true});a.addEventListener('error',done,{once:true});timer=setTimeout(done,1500);a.preload='metadata';a.src=url;});this.measured.set(blob,job);return job;
  }
- play(blob,signal=new AbortController().signal,{offset=0,rate=1}={}){
+ play(blob,signal=new AbortController().signal,{offset=0,rate=1,gain=1,onStart}={}){
   if(signal.aborted)return Promise.reject(aborted());this.epoch++;this.audio.pause();this.finish?.(aborted());this.unlocked=true;
   if(this.primeUrl){this.urls.revokeObjectURL(this.primeUrl);this.primeUrl=null;}
   const url=this.urls.createObjectURL(blob),audio=this.audio,request=++this.playRequest;
@@ -33,7 +33,7 @@ export class MediaElementAudio{
    if(signal.aborted){cancel();return;}
    const start=async()=>{
     for(let attempt=0;attempt<2;attempt++){
-     try{await audio.play();return;}
+     try{audio.volume=Math.min(1,this.volume*gain);audio.preservesPitch=true;await audio.play();if(!signal.aborted)onStart?.();return;}
      catch(error){
       if(ended||request!==this.playRequest)return;
       if(error.name==='AbortError'&&attempt===0)continue;

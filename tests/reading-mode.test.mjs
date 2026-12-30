@@ -4,6 +4,48 @@ import {readFileSync} from 'node:fs';
 import {chatVoicePreferences,initializeChatReadTranslations,saveChatReadTranslations} from '../core/chat-voice-preferences.js';
 import {createQuickSwitches,registerQuickSwitchButton,QUICK_SWITCH_BUTTON} from '../host-quick-switches.js';
 const source=readFileSync(new URL('../index.js',import.meta.url),'utf8');
+function storyPlayer(){
+ const ctx={chat:[{mes:'正在读的正文',swipe_id:0},{mes:'下一篇',swipe_id:0}],chatId:'a'};
+ const events=[];
+ const deps={
+  context:()=>ctx,active:true,storyReply:m=>!!m&&!m.is_user,settings:{general:{}},
+  player:{stop:msg=>events.push(msg),start:(queue,valid,_,options)=>{events.push([queue[0],options.startIndex]);return Promise.resolve();}},
+  sameSpokenLines:(a,b)=>a===b,messageLines:m=>m.raw.split('<img>')[0],
+  windowQueue:snap=>snap.raw?[snap.raw,'小剧场']:[],primeSpokenQueue:()=>{},
+  playbackKey:snap=>'progress'+snap.id,readingProgress:()=>1
+ };
+ const extract=(first,last)=>source.slice(source.indexOf('function '+first+'('),source.indexOf('function '+last+'('));
+ const model=Function(...Object.keys(deps),
+  'let selectedMessage,playbackMessage=currentMessage(0),readingKey,voiceWindowStep=false;'+
+  extract('currentMessage','latestLines')+extract('playbackFloor','originalVoiceWindowLines')+
+  extract('playWindowFull','playWindowLine')+
+  'return {id:playbackFloor,change:storyPlaybackChanged,play:playWindowFull};'
+ )(...Object.values(deps));
+ return {...model,events,ctx};
+}
+test('story controls keep the current chapter on another swipe, deletion or non-spoken edit',()=>{
+ const p=storyPlayer();
+ p.ctx.chat[1].swipe_id++;
+ p.change('MESSAGE_SWIPED',1);
+ p.ctx.chat.pop();p.change('MESSAGE_DELETED',1);
+ p.ctx.chat[0].mes+='<img>later patch';p.change('MESSAGE_EDITED',0);
+ assert.equal(p.id(),0);assert.deepEqual(p.events,[]);
+});
+test('changing the playing swipe, spoken text, chat or removing the playing message unpins audio',()=>{
+ for(const event of ['MESSAGE_SWIPED','MESSAGE_EDITED','CHAT_CHANGED','MESSAGE_DELETED']){
+  const p=storyPlayer();
+  if(event==='MESSAGE_EDITED')p.ctx.chat[0].mes='重写正文';
+  if(event==='MESSAGE_DELETED')p.ctx.chat.shift();
+  p.change(event,0);assert.equal(p.id(),-1);assert.deepEqual(p.events,['消息已变化']);
+ }
+});
+test('normal play resumes, explicit replay and next start at zero, empty chapter never interrupts',()=>{
+ const p=storyPlayer();
+ p.play(0);p.play(0,true);
+ p.ctx.chat[1].mes='';p.play(1,true);assert.equal(p.id(),0);
+ p.ctx.chat[1].mes='新楼';p.play(1,true);assert.equal(p.id(),1);
+ assert.deepEqual(p.events,[['正在读的正文',1],['正在读的正文',0],['新楼',0]]);
+});
 const code=source.slice(source.indexOf('function switchVoiceMode('),source.indexOf('function playWindowFull('));
 const intro={role:'旁白',narration:true,text:'intro',readingIndex:0};
 const a={role:'A',text:'one',uiIndex:0,readingIndex:1};

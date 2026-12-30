@@ -3,7 +3,7 @@
 // searched for), 购物 (their cart), and 电话, 日历, 音乐, 天气, 时钟, 设置, 相机 (ui/peek-apps.js). Every app opens.
 // Everything shown comes from one snapshot (core/peek.js) or from the owner's name and the day; nothing here talks to
 // the model.
-import {esc, avatarPicture} from './common.js';
+import {esc, resolveAvatarPicture} from './common.js';
 import {peekApps} from './peek-apps.js';
 
 const WEEK = '日一二三四五六';
@@ -70,7 +70,8 @@ const tile = (index, text) => { const h = (hash(text) + index * 47) % 360; retur
  * plays a song of theirs on the user's phone; close() is called when the user puts the phone down. Returns
  * {update(snap), back(), close()}.
  */
-export function peekPhone(ctx, {host, snap, canDraw, draw, photo, view, play = () => {}, close}) {
+// see (0.9.35, 查手机 × 聊天): told each part of the phone opened (消息, 相册 …; 'home' once it is unlocked).
+export function peekPhone(ctx, {host, snap, canDraw, draw, photo, view, play = () => {}, close, see = () => {}}) {
   const doc = ctx.doc, layer = doc.createElement('div');
   layer.className = 'peek-phone';
   layer.setAttribute('role', 'dialog');
@@ -82,9 +83,9 @@ export function peekPhone(ctx, {host, snap, canDraw, draw, photo, view, play = (
   const own = l => l.from === snap.name;
   const unread = c => { let n = 0; for (let i = c.lines.length - 1; i >= 0 && !own(c.lines[i]); i--) n++; return n; };
   const chats = () => snap.chats.map((c, i) => ({...c, index: i, when: stamp(snap.at, AGO[i] ?? 60 * 24 * (i + 1)), unread: unread(c)}));
-  // People in this phone: their tavern picture when they have one, else a coloured square with their first letter.
+  // People in this phone: their tavern/chosen picture, else a sticky built-in default avatar, else a coloured initial square.
   const face = (name, size) => {
-    const picture = avatarPicture(name), h = hash(name) % 360;
+    const picture = resolveAvatarPicture(name, {kind: 'person', name}), h = hash(name) % 360;
     return `<span class="pp-avatar" style="--s:${size}px;background:${picture ? '#ddd' : `linear-gradient(135deg, hsl(${h} 62% 66%), hsl(${(h + 30) % 360} 58% 52%))`}">${picture ? `<img src="${esc(picture)}" alt="">` : esc([...String(name || '?').trim()][0] || '?')}</span>`;
   };
 
@@ -196,7 +197,11 @@ export function peekPhone(ctx, {host, snap, canDraw, draw, photo, view, play = (
   }
   // Pictures load after the page is drawn; a phone closed meanwhile (or a backend gone) just leaves them out.
   const repaint = () => { paint().catch(() => {}); };
-  function go(next, index = -1, how = 'pp-anim-open') { page = next; item = index; enter = how; repaint(); layer.scrollTop = 0; }
+  function go(next, index = -1, how = 'pp-anim-open') {
+    page = next; item = index; enter = how; repaint(); layer.scrollTop = 0;
+    const part = next === 'home' ? 'home' : APPS[next]?.label || {thread: '消息', photo: '相册', note: '备忘录'}[next];
+    if (part) { try { see(part); } catch { /* the app's own business */ } }
+  }
   function shake(el) { el.classList.remove('pp-shake'); void el.offsetWidth; el.classList.add('pp-shake'); }
   function back() {
     if (closed) return false;
@@ -223,7 +228,7 @@ export function peekPhone(ctx, {host, snap, canDraw, draw, photo, view, play = (
       case 'thread': go('thread', index); break;
       case 'photo': go('photo', index); break;
       case 'note': go('note', index); break;
-      case 'zoom': { const img = el.querySelector('img'); if (img?.src) view(img); break; }
+      case 'zoom': { const img = el.querySelector('img'); if (img?.src) {const p=album()[item];view(img,p?.key);} break; }
       case 'draw': await draw([el.dataset.key === 'wallpaper' ? 'wallpaper' : Number(el.dataset.key)]); break;
       case 'draw-all': await draw(album().filter(p => p.tags && !p.photoId && p.state !== 'waiting').map(p => p.key)); break;
       case 'song': { const song = snap.songs?.[index]; if (song) play(song); break; }

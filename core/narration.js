@@ -284,3 +284,5 @@ export function browserSpeech(win = globalThis) {
     stop() { try { synth.cancel(); } catch {} },
   };
 }
+
+export {OTHER_PICTURES} from './story-scope.js';

@@ -1,6 +1,18 @@
 import {icon} from './icons.js';
 import {cutBackground, clearEdges, eraseAt, restoreAt, restoreStroke} from '../core/vn.js';
 
+/** Reuse the VN automatic cutout, preserving existing alpha, and always encode PNG. */
+export async function automaticCutout(blob, doc = globalThis.document) {
+  const win = doc.defaultView, url = win.URL.createObjectURL(blob);
+  try {
+    const img = new win.Image();
+    await new Promise((resolve, reject) => { img.onload = resolve; img.onerror = () => reject(Error('衣服图片读不出来')); img.src = url; });
+    const canvas = doc.createElement('canvas');
+    cutoutRenderer(img, canvas)({cut: true, strength: 40, taps: []});
+    return await new Promise((resolve, reject) => canvas.toBlob(b => b ? resolve(b) : reject(Error('透明图片保存失败')), 'image/png'));
+  } finally { win.URL.revokeObjectURL(url); }
+}
+
 // Store editing commands rather than full-size pixel buffers. A new edit drops the redo branch.
 export function cutoutHistory(initial = {cut: true, strength: 40, taps: []}) {
   let states = [structuredClone(initial)], index = 0;
@@ -49,7 +61,7 @@ export function cutoutRenderer(img, canvas) {
 }
 
 const CSS = `
-.myphone-cutout{position:fixed;left:0;top:0;box-sizing:border-box;margin:0;padding:0;border:0;max-width:none;max-height:none;width:100vw;height:100vh;height:100dvh;z-index:40001;background:#111522;color:#fff;touch-action:none;overscroll-behavior:contain;user-select:none;-webkit-user-select:none;font:14px/1.4 system-ui,sans-serif}
+.myphone-cutout{position:fixed;left:0;top:0;box-sizing:border-box;margin:0;padding:0;border:0;max-width:none;max-height:none;width:100vw;height:100vh;height:100dvh;z-index:2147482100;background:#111522;color:#fff;touch-action:none;overscroll-behavior:contain;user-select:none;-webkit-user-select:none;font:14px/1.4 system-ui,sans-serif}
 .myphone-cutout::backdrop{background:transparent}
 .myphone-cutout-stage{position:absolute;inset:64px 0 88px;overflow:hidden;touch-action:none}
 .myphone-cutout-stage canvas{position:absolute;left:0;top:0;display:block;max-width:none;max-height:none;transform-origin:0 0;cursor:crosshair;touch-action:none;background:conic-gradient(#cbd0da 25%,#fff 0 50%,#cbd0da 0 75%,#fff 0) 0 0/16px 16px}
@@ -72,18 +84,21 @@ export function openCutoutEditor({doc, canvas, history, onErase, onRestore = () 
   try { while (doc.defaultView.parent !== doc.defaultView && doc.defaultView.parent.document.body) doc = doc.defaultView.parent.document; } catch {}
   const win = doc.defaultView, controller = new win.AbortController();
   const listen = (el, name, fn, options = {}) => el.addEventListener(name, fn, {...options, signal: controller.signal});
-  if (!doc.getElementById('myphone-cutout-style')) {
-    const style = doc.createElement('style'); style.id = 'myphone-cutout-style'; style.textContent = CSS; doc.head.append(style);
+  let style = doc.getElementById('myphone-cutout-style');
+  if (!style) {
+    style = doc.createElement('style'); style.id = 'myphone-cutout-style'; doc.head.append(style);
   }
+  if (style.textContent !== CSS) style.textContent = CSS;
   const placeholder = canvas.ownerDocument.createComment('cutout-preview'), oldStyle = canvas.getAttribute('style');
   canvas.before(placeholder);
-  // The phone itself uses showModal() on mobile: a z-index overlay in body is always behind that top layer.
+  // The phone itself uses showModal() or high z-index on mobile: mark owned so full-screen phone isolation never hides it.
   const root = doc.createElement(typeof win.HTMLDialogElement?.prototype.showModal === 'function' ? 'dialog' : 'div');
-  root.className = 'myphone-cutout'; root.tabIndex = -1;
+  root.className = 'myphone-cutout'; root.dataset.myphoneOwned = 'cutout'; root.tabIndex = -1;
   root.setAttribute('role', 'dialog'); root.setAttribute('aria-modal', 'true'); root.setAttribute('aria-label', '编辑去背景');
   const button = (action, label, art) => `<button type="button" data-cutout="${action}" aria-label="${label}" title="${label}">${art}</button>`;
   root.innerHTML = `<div class="myphone-cutout-stage"></div><div class="myphone-cutout-modes" role="group" aria-label="点一下做什么"><button type="button" data-cutout-mode="erase" aria-pressed="true">去掉</button><button type="button" data-cutout-mode="keep" aria-pressed="false">补回</button></div><p class="myphone-cutout-tip" aria-live="polite"></p><div class="myphone-cutout-top">${button('close', '完成', icon('check'))}</div><div class="myphone-cutout-bar">${button('undo', '撤回', icon('undo'))}${button('redo', '重做', icon('undo'))}${button('out', '缩小', '−')}<output></output>${button('in', '放大', '+')}${button('download', '下载', icon('download'))}</div>`;
   const stage = root.querySelector('.myphone-cutout-stage'); doc.body.append(root);
+  root.removeAttribute('data-myphone-panel-hidden');
   try { root.showModal?.(); }
   catch (error) { root.remove(); placeholder.remove(); throw error; }
   // Only take the preview out after the editor has successfully entered the visible layer.
@@ -120,7 +135,7 @@ export function openCutoutEditor({doc, canvas, history, onErase, onRestore = () 
     canvas.style.transform = `translate(${x}px,${y}px) scale(${scale})`;
     root.querySelector('output').textContent = `${Math.round(scale * 100)}%`;
   }
-  function home() { const {w, h} = size(); fit = Math.min(w / canvas.width, h / canvas.height); scale = fit; x = y = 0; apply(); }
+  function home() { const {w, h} = size(); fit = Math.min(w / Math.max(1, canvas.width), h / Math.max(1, canvas.height)); scale = fit; x = y = 0; apply(); }
   function zoom(next, px, py) {
     next = Math.max(fit, Math.min(Math.max(12, fit * 12), next));
     x = px - (px - x) * next / scale; y = py - (py - y) * next / scale; scale = next;
@@ -203,7 +218,7 @@ export function openCutoutEditor({doc, canvas, history, onErase, onRestore = () 
     }
     refresh();
   });
-  listen(root, 'keydown', e => {
+  const onKeyDown = e => {
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); return; }
     if ((e.ctrlKey || e.metaKey) && ['z', 'y'].includes(e.key.toLowerCase())) {
       e.preventDefault(); e.stopPropagation();
@@ -213,7 +228,9 @@ export function openCutoutEditor({doc, canvas, history, onErase, onRestore = () 
       const buttons = [...root.querySelectorAll('button')].filter(b => !b.disabled), i = buttons.indexOf(doc.activeElement);
       e.preventDefault(); buttons[(i + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length].focus();
     }
-  });
+  };
+  listen(root, 'keydown', onKeyDown);
+  listen(doc, 'keydown', e => { if (e.key === 'Escape' && !root.contains(e.target)) onKeyDown(e); });
   const cancelGesture = () => { dropStroke(); pointers.clear(); gesture = null; };
   listen(win, 'blur', cancelGesture);
   listen(win, 'resize', () => { cancelGesture(); home(); });

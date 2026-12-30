@@ -2,7 +2,7 @@
 // Post: {id, author:'me'|name, text, at, source:'manual'|'auto'|'me'|'chat', photoId?, imageTags?, imageState?:'waiting'|'done'|'failed',
 //        imageNote?, imageVersions?:[photoId] (every picture drawn for it, to swipe through), likes:[name|'me'],
 //        comments:[{id, from:'me'|name, to?:'me'|name, text, at}]}
-import {MOMENTS_LIMITS} from './moments.js';
+import {MOMENTS_LIMITS, normalizeVisibility} from './moments.js';
 import {connectionLost, lostError, breath} from './idb.js';
 
 const fail = (message, code = 'INVALID') => Object.assign(new Error(message), {code});
@@ -15,18 +15,24 @@ function cleanComment(c, id, at) {
   if (!from || !said) throw fail('评论内容为空');
   return {id, from, ...(person(c.to) ? {to: person(c.to)} : {}), text: said, at};
 }
-function cleanPost(p, id, at) {
+function cleanPost(p, id, at, {stored = false} = {}) {
   const author = person(p?.author), said = clip(p?.text, MOMENTS_LIMITS.text).trim();
   if (!author) throw fail('动态缺少发布人');
-  if (!said && !p?.photoId) throw fail('动态内容为空');
+  if (!said && !p?.photoId && !stored) throw fail('动态内容为空');
   const out = {id, author, text: said, at, source: ['manual', 'auto', 'me', 'chat'].includes(p.source) ? p.source : 'manual', likes: [], comments: []};
+  if (p.phoneReceipt) out.phoneReceipt = clip(p.phoneReceipt, 600);
   if (p.photoId) out.photoId = clip(p.photoId, 512);
+  if (p.imageRemoved || (stored && !said && !p.photoId)) out.imageRemoved = true;
+  if (Number.isFinite(p.imageUpdatedAt)) out.imageUpdatedAt = p.imageUpdatedAt;
   if (p.imageTags) out.imageTags = clip(p.imageTags, 600);
+  if (p.imageCaption) out.imageCaption = clip(p.imageCaption, 300).trim();
   if (versionList(p.imageVersions).length) out.imageVersions = versionList(p.imageVersions);
   if (['waiting', 'done', 'failed'].includes(p.imageState)) out.imageState = p.imageState;
   if (p.imageNote) out.imageNote = clip(p.imageNote, 200);
   if (p.space) out.space = clip(p.space, 300);
   if (p.save) out.save = clip(p.save, 400);
+  const vis = normalizeVisibility(p.visibility);
+  if (vis) out.visibility = vis;
   out.likes = [...new Set((Array.isArray(p.likes) ? p.likes : []).map(person).filter(Boolean))].slice(0, 50);
   return out;
 }
@@ -106,10 +112,11 @@ export class MomentStore {
     const rows = posts.map((p, i) => ({scope: this.#scope, ...cleanPost(p, this.#id(), now + i),
       comments: (p.comments || []).slice(0, MOMENTS_LIMITS.comments).map((c, k) => cleanComment(c, this.#id(), now + i + k + 1))}));
     return this.#tx('readwrite', (store, done) => this.#all(store, existing => {
-      for (const row of rows) store.put(row);
-      const all = [...existing, ...rows].sort((a, b) => b.at - a.at);
+      const fresh = rows.filter(row => !row.phoneReceipt || !existing.some(p => p.phoneReceipt === row.phoneReceipt));
+      for (const row of fresh) store.put(row);
+      const all = [...existing, ...fresh].sort((a, b) => b.at - a.at);
       for (const old of all.slice(MOMENTS_LIMITS.posts)) store.delete([this.#scope, old.id]);
-      done(rows.map(row => this.#public(row)));
+      done(fresh.map(row => this.#public(row)));
     }));
   }
   async like(id, who, on = true) {
@@ -133,10 +140,22 @@ export class MomentStore {
     return {post, comment: added};
   }
   async removeComment(id, commentId) { return this.#change(id, row => { row.comments = row.comments.filter(c => c.id !== commentId); }); }
+  /** Updates who can see a post ('all'/null clears the restriction back to public). */
+  async updateVisibility(id, visibility) {
+    return this.#change(id, row => {
+      const vis = normalizeVisibility(visibility);
+      if (vis) row.visibility = vis;
+      else delete row.visibility;
+    });
+  }
   /** The picture of a post: {photoId, imageState, imageNote, imageTags, imageVersions}. */
   async setImage(id, {photoId, imageState, imageNote, imageTags, imageVersions} = {}) {
     return this.#change(id, row => {
-      if (photoId !== undefined) { if (photoId) row.photoId = clip(photoId, 512); else delete row.photoId; }
+      if (photoId !== undefined) {
+        row.imageUpdatedAt = Math.max(this.#now(), (row.imageUpdatedAt || 0) + 1);
+        if (photoId) { row.photoId = clip(photoId, 512); delete row.imageRemoved; }
+        else { delete row.photoId; row.imageRemoved = true; }
+      }
       if (imageTags !== undefined && String(imageTags).trim()) row.imageTags = clip(String(imageTags).trim(), 600);
       if (imageVersions !== undefined) { const list = versionList(imageVersions); if (list.length) row.imageVersions = list; else delete row.imageVersions; }
       if (imageState !== undefined) row.imageState = imageState;
@@ -153,15 +172,21 @@ export class MomentStore {
 
   /** Every post, for a backup. */
   async exportPosts() { return this.list(); }
-  /** Puts backup posts back with their ids, checked like new ones, in one transaction. replace: other posts go. */
-  async importPosts(posts, {replace = false, merge} = {}) {
+  /** Validates before a multi-store restore writes its first part. No transaction or storage changes. */
+  checkImport(posts) { this.#preparePosts(posts); }
+  #preparePosts(posts) {
     if (!Array.isArray(posts)) throw fail('备份里的朋友圈无效');
-    const now = this.#now(), prepare = values => values.slice(0, MOMENTS_LIMITS.posts).map(p => {
+    const now = this.#now();
+    return [...posts].sort((a,b)=>(Number(b?.at)||0)-(Number(a?.at)||0)||String(a?.id).localeCompare(String(b?.id))).slice(0, MOMENTS_LIMITS.posts).map(p => {
       if (!p || typeof p !== 'object' || !p.id) throw fail('备份里的朋友圈无效');
       const at = Number.isFinite(p.at) ? p.at : now;
-      return {scope: this.#scope, ...cleanPost(p, clip(p.id, 512), at),
+      return {scope: this.#scope, ...cleanPost(p, clip(p.id, 512), at, {stored: true}),
         comments: (Array.isArray(p.comments) ? p.comments : []).slice(-MOMENTS_LIMITS.comments).map(c => cleanComment(c, clip(c?.id || this.#id(), 512), Number.isFinite(c?.at) ? c.at : at))};
     });
+  }
+  /** Puts backup posts back with their ids, checked like new ones, in one transaction. replace: other posts go. */
+  async importPosts(posts, {replace = false, merge} = {}) {
+    const prepare = values => this.#preparePosts(values);
     const rows = prepare(posts);
     return this.#tx('readwrite', (store, done, abort) => {
       const write = incoming => { for (const row of incoming) store.put(row); done(incoming.length); };

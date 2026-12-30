@@ -8,11 +8,13 @@ export function createStorySync({context,backend,deliver,notice=()=>{},persist=a
   if(closed||!enabled()||busy())return{delivered:0,deferred:true};const ctx=context();if(!ctx?.chatMetadata?.myPhoneTimeline){const docs=await backend.chats.exportStoryArchives?.()||[];hydrateStoryMetadata(ctx,docs);}
   const view=snapshot();if(!view)return{delivered:0};
   if(view.changed){context()?.saveMetadataDebounced?.();await persist().catch(error=>backend.reportDiagnostic?.('楼层标识保存',error,'warn'));}
-  if(closed||!enabled()||snapshot()?.chatUid!==view.chatUid)return{delivered:0};
+  if(closed||!enabled()||context()?.chatMetadata?.myPhoneTimeline?.chatUid!==view.chatUid)return{delivered:0};
   const before=new Map((await backend.chats.exportThreads()).map(t=>[t.id,t]));
-  if(closed||!enabled()||snapshot()?.chatUid!==view.chatUid)return{delivered:0};
+  // Validate against a single fresh snapshot. Rescanning the entire chat per floor stalls large saves.
+  const verified=snapshot();
+  if(closed||!enabled()||verified?.chatUid!==view.chatUid)return{delivered:0};
   if(busy()){return{delivered:0,deferred:true};}
-  if(view.sources.some(ref=>!current(ref))){schedule({allowEmpty});return{delivered:0,deferred:true};}
+  if(verified.sources.length!==view.sources.length || view.sources.some((ref,i)=>ref.story!==verified.sources[i].story || ref.ver!==verified.sources[i].ver || ref.index!==verified.sources[i].index)){schedule({allowEmpty});return{delivered:0,deferred:true};}
   const result=await backend.chats.syncStory(view,{allowEmpty});
   for(const id of result.changed){const after=await backend.chats.get(id),gone=(before.get(id)?.messages||[]).filter(m=>!(after?.messages||[]).some(n=>n.id===m.id));if(gone.length){backend.noteGone?.('chats',gone.map(m=>`${id}/${m.id}`));await backend.memoryAfterDelete?.(id,before.get(id),after).catch(()=>{});}backend.emit('chat',{threadId:id,storySync:true});}
   const warning=result.warnings.join('；');if(warning&&warning!==lastWarning){notice(warning);lastWarning=warning;}

@@ -59,7 +59,7 @@ class Songs {
     /** Drafts go; the songs made from them stay in the 歌单. */
     async deleteSongDrafts(ids) {
         this.assertOpen();
-        for (const id of ids) { this.songJobs().get(id)?.control.abort(); await this.music.remove(id); }
+        for (const id of ids) { this.cancelSing(id); await this.music.remove(id); }
         this.noteGone('music', ids);
         this.emit('music', { draft: ids[0] || '' });
         return true;
@@ -69,7 +69,7 @@ class Songs {
         const job = this.songJobs().get(id);
         job?.control.abort();
         // On one's own ComfyUI a song given up on stops taking the computer's time.
-        if (job?.engine === 'comfy' && job.task) { const c = this.settings.draw.comfy; stopComfySong({ fetch: this.songFetch, url: c.url, transport: c.loraTransport, task: job.task }).catch(() => {}); }
+        if (job?.engine === 'comfy' && job.task) { const c = job.connection || this.settings.draw.comfy; stopComfySong({ fetch: this.songFetch, url: c.url, transport: c.loraTransport, task: job.task }).catch(() => {}); }
         return true;
     }
     /**
@@ -90,10 +90,10 @@ class Songs {
         return this.runSong(draft, { engine, model });
     }
     /** What a song goes with once it has come: a song row, its lyrics, a place in its draft. */
-    async keepSong(id, draft, blob, lyric = '') {
+    async keepSong(id, draft, blob, lyric = '', {finish = false} = {}) {
         const n = draft.songs.length, seconds = lyric || draft.instrumental ? 0 : await playLength(blob) || songLength(draft);
         const { ids } = await this.storeSongs([{ title: (draft.title || '没有名字的歌') + (n ? ` · 第 ${n + 1} 版` : ''), artist: draft.who || '自己写的', blob, lyric: lyric || (draft.instrumental ? '' : estimateLrc(draft.lyrics, seconds)) }]);
-        await this.music.change(id, d => { d.songs = [...(d.songs || []), ...ids].slice(-SONG_LIMITS.versions); d.updatedAt = Date.now(); delete d.state; delete d.job; delete d.note; });
+        await this.music.change(id, d => { d.songs = [...(d.songs || []), ...ids].slice(-SONG_LIMITS.versions); d.updatedAt = Date.now(); if (finish) { delete d.state; delete d.job; delete d.note; } });
         return ids[0];
     }
     async runSong(draft, { engine, model, task = '' }) {
@@ -103,14 +103,16 @@ class Songs {
             await this.music.change(id, d => { d.state = 'singing'; d.job = { engine, model, task, at: Date.now() }; delete d.note; });
             this.emit('music', { draft: id });
             const c = this.settings.draw.comfy, s = this.settings.music.sing, own = s.comfyOwn && s.comfyWorkflow;
+            job.connection = {url: c.url, loraTransport: c.loraTransport};
+            if (control.signal.aborted) throw Object.assign(Error('已取消'), {name: 'AbortError'});
             const request = { title: draft.title, style: draft.style, lyrics: draft.lyrics, instrumental: draft.instrumental, language: draft.language, seconds: songLength(draft), model,
                 url: engine === 'lyria' ? this.settings.music.sing.lyriaUrl : engine === 'comfy' ? c.url : engine === 'mini' ? miniBase(this.settings.connections.mini) : '', transport: c.loraTransport, ...(engine === 'comfy' && own ? { workflow: s.comfyWorkflow, map: s.comfyMap } : {}) };
             const result = await singSong(engine, request, { fetch: this.songFetch, key: this.songKey(engine), signal: control.signal, task,
                 onStep: (done, of) => this.emit('music', { draft: id, step: [done, of] }),
-                onTask: (taskId, used) => { job.task = taskId; this.music.change(id, d => { if (d.job) { d.job.task = taskId; if (used) d.job.model = used; } }).catch(() => {}); } });
+                onTask: (taskId, used) => { job.task = taskId; if (control.signal.aborted) { this.cancelSing(id); return; } this.music.change(id, d => { if (d.job) { d.job.task = taskId; if (used) d.job.model = used; } }).catch(() => {}); } });
             // A second tab of this tavern goes back to the same job: whoever gets here first keeps the song.
             if (!await this.music.change(id, d => { if (!d.job) throw Error('taken'); delete d.job; }).then(() => true, () => false)) { this.emit('music', { draft: id }); return null; }
-            const songId = await this.keepSong(id, { ...draft, lyrics: draft.lyrics || result.words || '' }, result.blob, result.lyric);
+            const songId = await this.keepSong(id, { ...draft, lyrics: draft.lyrics || result.words || '' }, result.blob, result.lyric, {finish: true});
             this.ledger.song(engine);
             this.emit('music', { draft: id });
             this.notify(`「${draft.title || '写的歌'}」做好了，在歌单里`);
@@ -167,7 +169,7 @@ class Songs {
     /** What ComfyUI made lately that came out as sound: [{id, label, graph}]. */
     async songRecentRuns() {
         this.assertOpen();
-        const c = this.settings.draw.comfy, runs = await comfyRecent({ fetch: this.imageFetch, url: c.url, transport: c.loraTransport });
+        const c = this.settings.draw.comfy, runs = await comfyRecent({ fetch: this.songFetch, url: c.url, transport: c.loraTransport });
         return runs.filter(run => audioOutput(run.graph)).map(run => { const words = describeSongWorkflow(run.graph).fields[0]?.text; return { id: run.id, label: words || run.id.slice(0, 8), graph: JSON.stringify(run.graph) }; });
     }
     /** The page is going: nothing more is asked, and what is being sung stays marked so it can be picked up. */

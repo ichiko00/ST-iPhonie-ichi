@@ -17,9 +17,10 @@
 // the time of day, light rays, lightning, blows that land, glitches, heartbeats, blackouts, memories, and a card when
 // time has passed (第二天清晨). A new CG comes in one of several ways.
 // It brings its own styles, so it works on any theme. Steps come from core/vn.js; vn-host.js feeds them.
-import {VN_SPEEDS, VN_WAITS, lineStage, toneOf, storyFx, coverFits, hashOf} from './core/vn.js';
+import {VN_SPEEDS, VN_WAITS, VN_LAYOUTS, lineStage, toneOf, storyFx, transitionOf, shotOf, coverFits, hashOf} from './core/vn.js';
 import {moveFor} from './core/model-moves.js';
 import {createFx} from './vn-fx.js';
+import {createVnCinema} from './vn-cinema.js';
 import {typedMouth} from './core/model-files.js';
 
 const STYLE_ID = 'myphone-vn-style';
@@ -163,6 +164,8 @@ const CSS = `
 .vn-log li{display:grid;grid-template-columns:7em 1fr auto;gap:12px;padding:10px 0;border-bottom:1px solid rgba(255,255,255,.08);line-height:1.7}
 .vn-log li b{color:#ff9cbc;text-align:right;font-weight:700;overflow-wrap:anywhere}
 .vn-log li[data-narrate] span{color:rgba(244,242,255,.7)}
+.vn-log li[data-jump]{cursor:pointer;transition:background .15s}
+.vn-log li[data-jump]:hover,.vn-log li[data-jump]:active{background:rgba(255,255,255,.07)}
 .vn-log li button{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;background:rgba(255,255,255,.1)}
 .vn-log li button:hover{background:rgba(255,255,255,.2)}
 .vn-title{position:absolute;inset:0;z-index:30;display:grid;place-content:center;justify-items:center;gap:10px;background:#07070d;color:#f4f2ff;text-align:center;transition:opacity .8s}
@@ -340,6 +343,15 @@ const CSS = `
  .vn-log li{grid-template-columns:4.5em 1fr auto;gap:8px}
 }
 @media (prefers-reduced-motion:reduce){.myphone-vn *{animation:none!important;transition-duration:.01s!important}}
+
+/* Older browsers: isolate the translucent background from its fully opaque text. */
+@supports not (color:color-mix(in srgb,#000,#fff)){
+ .myphone-vn[data-box=tavern]{--vn-box:var(--SmartThemeBlurTintColor,#1b1b22);--vn-box2:var(--SmartThemeChatTintColor,var(--SmartThemeBlurTintColor,#24242c))}
+ .myphone-vn[data-box=phone]{--vn-box:var(--vn-p-box);--vn-box2:var(--vn-p-box2);--vn-glow:var(--vn-p-plate)}
+ .myphone-vn[data-box=tavern] .vn-box,.myphone-vn[data-box=phone] .vn-box{background:none}
+ .myphone-vn[data-box=tavern] .vn-box::before,.myphone-vn[data-box=phone] .vn-box::before{content:'';position:absolute;inset:0;z-index:-1;border-radius:inherit;background:linear-gradient(180deg,var(--vn-box),var(--vn-box2));opacity:var(--vn-op);pointer-events:none}
+ .vn-cutin i{background:var(--vn-plate)}
+}
 `;
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const SPOTS = {1: [50], 2: [30, 70], 3: [19, 50, 81]}, NARROW = {1: [50], 2: [27, 73], 3: [16, 50, 84]};
@@ -356,7 +368,7 @@ const quoted = text => /^[「『“"‘（(]/.test(text) ? text : '「' + text +
  * characters with a VRM / Live2D model (vn-model.js) stand as it,
  * their 立绘 only until it is ready; voice.mouth() is the mouth of the voice playing now.
  */
-export function openVnStage({doc = document, source, look, voice, face, sprite, cue = () => {}, send, save = () => {}, title = '', subtitle = '', backdrop = null, scene = '', models = null, onClose = () => {}}) {
+export function openVnStage({doc = document, source, look, voice, face, sprite, preloadSprites = null, cue = () => {}, send, save = () => {}, title = '', subtitle = '', backdrop = null, scene = '', models = null, onClose = () => {}}) {
   const win = doc.defaultView;
   if (!doc.getElementById(STYLE_ID)) { const style = doc.createElement('style'); style.id = STYLE_ID; style.textContent = CSS; doc.head.append(style); }
   const root = doc.createElement('div');
@@ -365,77 +377,219 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
   root.setAttribute('aria-modal', 'true');
   root.setAttribute('aria-label', '视觉小说');
   root.tabIndex = -1;
-  root.innerHTML = `<div class="vn-stage"><div class="vn-bg"><div class="vn-bg-layer"></div><div class="vn-bg-layer"></div><div class="vn-fit"></div></div><div class="vn-cast"></div><div class="vn-grade"></div><div class="vn-rays"></div><div class="vn-lines"></div><div class="vn-tint"></div><div class="vn-bars"></div><div class="vn-cutin"><i><b></b><span></span></i></div><div class="vn-flash"></div><div class="vn-black"></div></div>
-    <div class="vn-box"><nav class="vn-menu" aria-label="视觉小说菜单"><button data-vn="auto" aria-pressed="false">自动</button><button data-vn="skip" aria-pressed="false">快进</button><button data-vn="more" aria-expanded="false" aria-label="更多">⋯</button><div class="vn-more" hidden><button data-vn="back">上一页</button><button data-vn="log">记录</button><button data-vn="voice" aria-pressed="false">语音</button><button data-vn="narrate" aria-pressed="false">旁白</button><button data-vn="hide">隐藏</button><button data-vn="full" aria-pressed="false">全屏</button><button data-vn="close" aria-label="退出视觉小说">退出</button></div></nav><div class="vn-name" hidden><span></span></div><div class="vn-face"></div><span class="vn-voice" aria-hidden="true"><i></i><i></i><i></i><i></i></span><p class="vn-text" aria-live="polite"></p><span class="vn-next" aria-hidden="true">▼</span>
+  root.innerHTML = `<div class="vn-stage"><div class="vn-bg"><div class="vn-bg-layer"></div><div class="vn-bg-layer"></div><div class="vn-fit-hold"></div><div class="vn-fit"></div></div><div class="vn-cast"></div><div class="vn-grade"></div><div class="vn-rays"></div><div class="vn-lines"></div><div class="vn-tint"></div><div class="vn-bars"></div><div class="vn-cutin"><i><b></b><span></span></i></div><div class="vn-flash"></div><div class="vn-black"></div></div>
+    <div class="vn-box"><nav class="vn-menu" aria-label="视觉小说菜单"><button data-vn="auto" aria-pressed="false">自动</button><button data-vn="skip" aria-pressed="false">快进</button><button data-vn="more" aria-expanded="false" aria-label="更多">⋯</button><div class="vn-more" hidden><button data-vn="back">上一页</button><button data-vn="encore">重演这句</button><button data-vn="layout">版式：经典底框</button><button data-vn="log">记录</button><button data-vn="voice" aria-pressed="false">语音</button><button data-vn="narrate" aria-pressed="false">旁白</button><button data-vn="hide">隐藏</button><button data-vn="full" aria-pressed="false">全屏</button><button data-vn="close" aria-label="退出视觉小说">退出</button></div></nav><div class="vn-name" hidden><span></span></div><div class="vn-face"></div><span class="vn-voice" aria-hidden="true"><i></i><i></i><i></i><i></i></span><p class="vn-text" aria-live="polite"></p><span class="vn-next" aria-hidden="true">▼</span><i class="vn-tail" aria-hidden="true"></i>
       <div class="vn-input"><textarea rows="2" placeholder="接下来你要说什么、做什么？空着发送就让故事接着写" aria-label="接下来的剧情"></textarea><button data-vn="send">发送</button></div></div>
     <div class="vn-log" hidden><header><span>记 录</span><button data-vn="log-close">返回</button></header><ol></ol></div>
     <div class="vn-card"><strong></strong></div>
     <div class="vn-title"><small>VISUAL NOVEL</small><strong>${esc(title || '视觉小说')}</strong>${subtitle ? `<em>${esc(subtitle)}</em>` : ''}</div>`;
   const $ = s => root.querySelector(s);
-  const box = $('.vn-box'), nameEl = $('.vn-name'), textEl = $('.vn-text'), faceEl = $('.vn-face'), castEl = $('.vn-cast'), logEl = $('.vn-log'), titleEl = $('.vn-title');
-  const layers = [...root.querySelectorAll('.vn-bg-layer')], input = $('.vn-input textarea');
+  const box = $('.vn-box'), menuEl = $('.vn-menu'), layoutButton = $('[data-vn=layout]'), nameEl = $('.vn-name'), textEl = $('.vn-text'), faceEl = $('.vn-face'), castEl = $('.vn-cast'), logEl = $('.vn-log'), titleEl = $('.vn-title');
+  const layers = [...root.querySelectorAll('.vn-bg-layer')], fitHold = $('.vn-fit-hold'), fitEl = $('.vn-fit'), input = $('.vn-input textarea');
   const focus = doc.activeElement;
   doc.body.append(root);
 
   let steps = [], pos = 0, message = null, lastId = null, step = null, typed = true, typing = 0, closed = false;
-  let auto = false, skip = false, autoTimer = 0, skipTimer = 0, hidden = false, cg = false, layer = 0, bgUrl = '', ended = false, waiting = false, clock = 0, phase = 'idle', titleTimer = 0;
-  const actors = new Map(), log = [], lookOf = new Map(), modelOf = new Map(), lost = new Set();
-  let typedChar = '', typedFrom = 0, loop = 0, lastFrame = 0;
+  let auto = false, skip = false, autoTimer = 0, skipTimer = 0, hidden = false, cg = false, layer = 0, bgUrl = '', fitUrl = '', bgSeq = 0, bgHoldTimer = 0, camTimer = 0, ended = false, waiting = false, clock = 0, phase = 'idle', titleTimer = 0;
+  const actors = new Map(), log = [], lookOf = new Map(), modelOf = new Map(), lost = new Set(), imgCache = new Map();
+  let typedChar = '', typedFrom = 0, loop = 0, lastFrame = 0, lastFaceKey = '';
   let said = '', weatherAge = 0, alone = false, cgPages = 0, lastTint = '', lineNo = 0, lastCut = -9, barsLeft = 0, spans = [], built = '';
-  // A phone (or a small computer): the stage leaves out what costs the most to draw (see data-lite in the styles).
-  const lite = !!win.matchMedia?.('(pointer: coarse)').matches || (win.navigator?.hardwareConcurrency || 8) <= 4;
+  // A phone or tablet (including Android WebView / Desktop-site mode): leave out heavy GPU layers & large decode caches.
+  const ua = String(win.navigator?.userAgent || '');
+  const coarse = !!win.matchMedia?.('(pointer: coarse)').matches
+    || !!win.matchMedia?.('(any-pointer: coarse)').matches;
+  const touchOnly = (win.navigator?.maxTouchPoints || 0) > 0
+    && !win.matchMedia?.('(pointer: fine)').matches;
+  const mobileUa = /Android|iPhone|iPad|iPod|Mobile|Tablet|Silk|WebView|;\s*wv\)/i.test(ua);
+  const mobile = coarse || touchOnly || mobileUa || (win.innerWidth > 0 && win.innerWidth <= 768);
+  const lowMem = Number.isFinite(win.navigator?.deviceMemory) && win.navigator.deviceMemory <= 4;
+  const lite = mobile || lowMem || (win.navigator?.hardwareConcurrency || 8) <= 4;
   root.toggleAttribute('data-lite', lite);
+  root.toggleAttribute('data-mobile', mobile);
   // Over the people and the light of the time of day (fireworks and fireflies are lights themselves), under the edges.
   const fx = createFx({doc, host: $('.vn-stage'), after: $('.vn-rays'), lite});
+  const cinema = createVnCinema({doc, win, root, stageEl: $('.vn-stage'), boxEl: box});
+  const GRADE_SUB = {night: 'NIGHT', dusk: 'DUSK', dawn: 'DAWN', day: 'DAY', warm: 'INDOOR', cold: 'OVERCAST'};
   const fxOn = () => root.hasAttribute('data-fx') && !skip;
   // Pages seen (to go back to) and the messages read so far (going on after going back).
   const seen = [], loaded = [];
   let at = -1;
 
-  function applyLook() {
+  /** Where a comic speech bubble anchors relative to the speaking actor on stage. */
+  function syncSpeakerAnchor(actor = null) {
+    const a = actor || (step?.kind === 'say' && !step.user && !alone ? actors.get(step.role) || null : null);
+    if (!a || ended) { root.dataset.anchor = 'center'; return; }
+    if (actors.size <= 1) { root.dataset.anchor = 'solo'; return; }
+    const left = parseFloat(a.el.style.left) || 50;
+    root.dataset.anchor = left < 44 ? 'left' : left > 56 ? 'right' : 'center';
+  }
+  function applyLook(overrideLayout = '') {
     const s = look();
+    const layout = Object.hasOwn(VN_LAYOUTS, overrideLayout || s.layout) ? (overrideLayout || s.layout) : 'classic';
+    root.dataset.layout = layout;
+    layoutButton.textContent = '版式：' + VN_LAYOUTS[layout];
+    if (layout === 'classic') { if (menuEl.parentElement !== box) box.prepend(menuEl); }
+    else if (menuEl.parentElement !== root) root.append(menuEl);
     root.dataset.box = s.box === 'phone' && !s.palette ? 'day' : s.box;
     for (const [k, c] of Object.entries(s.palette || {})) root.style.setProperty('--vn-p-' + k, c);
     root.style.setProperty('--vn-op', String(s.opacity));
     root.style.setProperty('--vn-size', {s: '16px', m: '19px', l: '22px'}[s.font] || '19px');
     root.toggleAttribute('data-fx', s.effects !== false && !win.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
-    if (!root.hasAttribute('data-fx')) { fx?.clear(); root.removeAttribute('data-memory'); }
+    if (!root.hasAttribute('data-fx')) { fx?.clear(); cinema?.clear(); root.removeAttribute('data-memory'); }
     $('[data-vn=voice]').setAttribute('aria-pressed', String(s.voice && voice.on()));
     $('[data-vn=narrate]').setAttribute('aria-pressed', String(!!s.narrate));
+    syncSpeakerAnchor();
   }
   applyLook();
   const full = $('[data-vn=full]');
   full.hidden = !root.requestFullscreen;
 
-  // ---------- background ----------
+  // ---------- background & zero-flicker preloader ----------
   const cssUrl = url => `url("${String(url).replace(/["\\]/g, '\\$&')}")`;
+  const MAX_IMG_CACHE = lite ? 8 : 32;
+  const MAX_SPRITE_PRELOAD = lite ? 4 : 12;
+  function releaseImgEntry(entry) {
+    if (!entry) return;
+    if (entry.img) {
+      try { entry.img.onload = null; entry.img.onerror = null; entry.img.src = ''; } catch {}
+      entry.img = null;
+    }
+    if (!entry.done) { entry.done = true; entry.resolve?.({ok: false, w: 0, h: 0}); }
+    entry.resolve = null;
+  }
+  function decodeImg(img) {
+    if (typeof img?.decode === 'function') return img.decode().catch(() => {});
+    return Promise.resolve();
+  }
+  function preloadUrl(url) {
+    if (!url) return Promise.resolve({ok: false, w: 0, h: 0});
+    const hit = imgCache.get(url);
+    if (hit) { imgCache.delete(url); imgCache.set(url, hit); return hit.wait; }
+    while (imgCache.size >= MAX_IMG_CACHE) {
+      const oldestKey = imgCache.keys().next().value;
+      const oldest = imgCache.get(oldestKey);
+      imgCache.delete(oldestKey);
+      releaseImgEntry(oldest);
+    }
+    const img = new win.Image();
+    const entry = {img, done: false, ok: false, w: 0, h: 0, wait: null, resolve: null};
+    entry.wait = new Promise(resolve => {
+      entry.resolve = resolve;
+      const finish = ok => {
+        if (entry.done) return;
+        entry.done = true; entry.ok = ok;
+        entry.w = img.naturalWidth || 0; entry.h = img.naturalHeight || 0;
+        const done = entry.resolve;
+        entry.resolve = null;
+        done?.({ok, w: entry.w, h: entry.h});
+      };
+      img.onload = () => decodeImg(img).then(() => finish(true));
+      img.onerror = () => finish(false);
+      img.src = url;
+      if (img.complete && img.naturalWidth > 0) decodeImg(img).then(() => finish(true));
+    });
+    imgCache.set(url, entry);
+    return entry.wait;
+  }
   /** Whether the CG on the stage is seen whole (its shape far from the screen's), from its size once it has loaded. */
   let cgSize = null;
   const fitCg = () => root.toggleAttribute('data-whole', !!cgSize && !coverFits(cgSize[0], cgSize[1], win.innerWidth, win.innerHeight));
   function setBg(url, {soft = false, flash = false, cg: whole = false} = {}) {
     root.toggleAttribute('data-soft', soft);
     root.toggleAttribute('data-cg', whole && !!url);
-    if (whole && url) {
-      const fit = $('.vn-fit');
-      fit.style.backgroundImage = cssUrl(url);
-      cgSize = null; fitCg();
-      const img = new win.Image();
-      img.onload = () => { if (bgUrl === url) { cgSize = [img.naturalWidth, img.naturalHeight]; fitCg(); } };
-      img.src = url;
-      if (!skip) { fit.removeAttribute('data-reveal'); void fit.offsetWidth; fit.setAttribute('data-reveal', revealOf(url)); }
+    if (!whole) {
+      fitHold.removeAttribute('data-hold');
+      fitHold.style.backgroundImage = '';
+      fitEl.style.backgroundImage = '';
+      fitUrl = '';
     }
-    if (url === bgUrl) return;
+    if (url === bgUrl) {
+      if (whole && url && fitUrl !== url) {
+        fitUrl = url;
+        fitEl.style.backgroundImage = cssUrl(url);
+        const hit = imgCache.get(url);
+        if (hit?.done) { cgSize = hit.ok && hit.w && hit.h ? [hit.w, hit.h] : null; fitCg(); }
+        else preloadUrl(url).then(({ok, w, h}) => { if (!closed && bgUrl === url) { cgSize = ok && w && h ? [w, h] : null; fitCg(); } });
+      }
+      return;
+    }
+    const seq = ++bgSeq;
+    win.clearTimeout(bgHoldTimer);
+    const prevUrl = bgUrl, prevFitUrl = fitUrl;
     bgUrl = url;
-    const next = layers[layer = 1 - layer], prev = layers[1 - layer];
-    next.style.backgroundImage = url ? cssUrl(url) : '';
-    next.toggleAttribute('data-on', !!url);
+    const prev = layers[layer], next = layers[layer = 1 - layer];
+    if (!url) {
+      next.style.backgroundImage = ''; next.removeAttribute('data-on'); next.removeAttribute('data-loading'); next.removeAttribute('data-reveal'); next.removeAttribute('data-hold');
+      prev.style.backgroundImage = ''; prev.removeAttribute('data-on'); prev.removeAttribute('data-hold'); prev.removeAttribute('data-loading');
+      fitEl.style.backgroundImage = ''; fitEl.removeAttribute('data-loading'); fitEl.removeAttribute('data-reveal');
+      fitHold.style.backgroundImage = ''; fitHold.removeAttribute('data-hold');
+      fitUrl = ''; cgSize = null; fitCg();
+      return;
+    }
+    // Hold the outgoing background / CG at full opacity underneath until the incoming image finishes decoding.
+    const holdingPrev = !!prevUrl && (prev.hasAttribute('data-on') || prev.hasAttribute('data-hold'));
     prev.removeAttribute('data-on');
-    if (whole && !skip) next.setAttribute('data-reveal', revealOf(url)); else next.removeAttribute('data-reveal');
-    if (whole) win.setTimeout(() => next.removeAttribute('data-reveal'), 1200);
+    if (holdingPrev) prev.setAttribute('data-hold', ''); else { prev.removeAttribute('data-hold'); prev.style.backgroundImage = ''; }
+    if (whole && prevFitUrl && prevFitUrl !== url) {
+      fitHold.style.backgroundImage = cssUrl(prevFitUrl);
+      fitHold.setAttribute('data-hold', '');
+    } else if (!whole) {
+      fitHold.removeAttribute('data-hold');
+      fitHold.style.backgroundImage = '';
+    }
+    next.removeAttribute('data-hold');
+    next.removeAttribute('data-reveal');
+    next.style.backgroundImage = cssUrl(url);
+    next.setAttribute('data-on', '');
+    if (whole) {
+      fitUrl = url;
+      fitEl.removeAttribute('data-reveal');
+      fitEl.style.backgroundImage = cssUrl(url);
+    }
+    const releaseHold = () => {
+      win.clearTimeout(bgHoldTimer);
+      bgHoldTimer = win.setTimeout(() => {
+        if (seq !== bgSeq || closed) return;
+        prev.removeAttribute('data-hold');
+        if (!prev.hasAttribute('data-on')) prev.style.backgroundImage = '';
+        fitHold.removeAttribute('data-hold');
+        fitHold.style.backgroundImage = '';
+      }, whole && !skip ? 1150 : 800);
+    };
+    const revealNow = ({ok, w, h}) => {
+      if (closed || seq !== bgSeq) return;
+      if (whole) { cgSize = ok && w && h ? [w, h] : null; fitCg(); }
+      else { cgSize = null; fitCg(); }
+      const rev = whole && !skip ? revealOf(url) : '';
+      next.removeAttribute('data-loading');
+      if (whole) fitEl.removeAttribute('data-loading');
+      if (rev) {
+        next.setAttribute('data-reveal', rev);
+        fitEl.setAttribute('data-reveal', rev);
+      } else {
+        next.removeAttribute('data-reveal');
+        fitEl.removeAttribute('data-reveal');
+      }
+      releaseHold();
+    };
+    const cached = imgCache.get(url);
+    if (cached?.done) {
+      next.removeAttribute('data-loading');
+      if (whole) fitEl.removeAttribute('data-loading');
+      void next.offsetWidth;
+      revealNow(cached);
+    } else {
+      next.setAttribute('data-loading', '');
+      if (whole) fitEl.setAttribute('data-loading', '');
+      preloadUrl(url).then(info => {
+        if (closed || seq !== bgSeq) return;
+        win.requestAnimationFrame(() => revealNow(info));
+      });
+    }
     if (flash) blink('');
   }
-  /** How a CG comes in: the same picture always the same way, pictures by turns in several ways. */
-  const REVEALS = ['circle', 'wipe', 'diag', 'zoom', 'white'], revealOf = url => REVEALS[hashOf(url) % REVEALS.length];
+  /** How a CG comes in: the same picture always the same way, pictures by turns in several ways (no whiteout flash). */
+  const REVEALS = ['circle', 'wipe', 'diag', 'zoom'], revealOf = url => REVEALS[hashOf(url) % REVEALS.length];
   function blink(kind) { const f = $('.vn-flash'); f.dataset.kind = kind; f.removeAttribute('data-on'); void f.offsetWidth; f.setAttribute('data-on', ''); }
   /** One of the overlays (tint, black) or the stage (shake, a camera move) plays its animation again. */
   function replay(el, attr, value = '', ms = 0) {
@@ -448,6 +602,10 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     if (!cg) return;
     cg = false; alone = false;
     root.removeAttribute('data-cg'); root.removeAttribute('data-whole');
+    fitHold.removeAttribute('data-hold');
+    fitHold.style.backgroundImage = '';
+    fitEl.style.backgroundImage = '';
+    fitUrl = '';
     if (scene) setBg(scene); else root.setAttribute('data-soft', '');
   }
 
@@ -455,6 +613,8 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
   function placeActors() {
     const list = [...actors.values()], spots = (win.innerWidth < 600 ? NARROW : SPOTS)[list.length] || SPOTS[3];
     list.forEach((a, i) => { a.el.style.left = spots[i] + '%'; });
+    cinema.syncSides(actors);
+    syncSpeakerAnchor();
   }
   function leave(name) {
     const a = actors.get(name);
@@ -470,33 +630,91 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
       if (actors.size >= 3) leave([...actors.values()].sort((x, y) => x.last - y.last)[0].name);
       const el = doc.createElement('div');
       el.className = 'vn-actor';
+      let img = null;
       if (model) el.append(model.canvas);
-      else { el.innerHTML = `<img alt="${esc(name)}" draggable="false">`; watch(el.querySelector('img'), name, url); el.querySelector('img').src = url; }
-      el.setAttribute('data-enter', '');
+      else {
+        el.innerHTML = `<img alt="${esc(name)}" draggable="false">`;
+        img = el.querySelector('img');
+        watch(img, name, url);
+        const cached = imgCache.get(url);
+        if (!cached?.done) img.setAttribute('data-loading', '');
+        img.src = url;
+      }
       // Each breathes at a pace of their own.
       el.style.setProperty('--vn-breath', (4.6 + Math.random() * 1.6).toFixed(2) + 's');
       el.style.setProperty('--vn-phase', (-Math.random() * 5).toFixed(2) + 's');
       castEl.append(el);
-      a = {name, el, last: 0, url, model};
+      a = {name, el, last: 0, url, model, swapSeq: 0};
       actors.set(name, a);
       placeActors();
       // In from the side it stands on.
       const left = parseFloat(el.style.left) || 50;
       el.style.setProperty('--vn-from', left < 45 ? '-9%' : left > 55 ? '9%' : '0%');
+      const playEntrance = () => {
+        if (closed || !el.isConnected) return;
+        el.setAttribute('data-enter', '');
+        win.setTimeout(() => el.removeAttribute('data-enter'), 600);
+      };
+      if (img && img.hasAttribute('data-loading')) {
+        const ready = () => {
+          if (closed || a.model || a.url !== url || !img.isConnected) return;
+          decodeImg(img).then(() => {
+            if (closed || a.model || a.url !== url || !img.isConnected) return;
+            img.removeAttribute('data-loading');
+            playEntrance();
+          });
+        };
+        img.onload = ready;
+        if (img.complete && img.naturalWidth > 0) ready();
+      } else {
+        playEntrance();
+      }
       win.requestAnimationFrame(() => el.setAttribute('data-in', ''));
-      win.setTimeout(() => el.removeAttribute('data-enter'), 600);
       if (model) play();
     } else if (model && a.model !== model) putModel(a, model);
     else if (!a.model && a.url !== url) {
-      // Another 表情 or 动作: the new picture under the old one, which fades away.
+      // Zero-flicker sprite swap: hold the current sprite solid in-flow until the new sprite finishes decoding,
+      // then crossfade cleanly and promote the new sprite without collapsing actor width or stacking ghosts.
+      const seq = ++a.swapSeq;
       a.url = url;
-      const img = a.el.querySelector('img:not(.vn-was)'), was = img.cloneNode();
-      was.classList.add('vn-was');
-      a.el.append(was);
-      watch(img, name, url);
-      img.src = url;
-      win.requestAnimationFrame(() => win.requestAnimationFrame(() => was.setAttribute('data-gone', '')));
-      win.setTimeout(() => was.remove(), 450);
+      for (const stale of a.el.querySelectorAll('img.vn-in')) stale.remove();
+      const cur = a.el.querySelector('img:not(.vn-was):not(.vn-in)') || a.el.querySelector('img.vn-was');
+      if (cur) {
+        const w = cur.getBoundingClientRect().width;
+        if (w > 0) a.el.style.minWidth = w.toFixed(1) + 'px';
+        cur.classList.add('vn-was');
+        cur.removeAttribute('data-gone');
+        for (const extra of a.el.querySelectorAll('img.vn-was')) if (extra !== cur) extra.remove();
+      }
+      const nextImg = doc.createElement('img');
+      nextImg.alt = name;
+      nextImg.draggable = false;
+      nextImg.className = 'vn-in';
+      watch(nextImg, name, url);
+      a.el.append(nextImg);
+      let promoted = false;
+      const finishSwap = () => {
+        if (promoted) return;
+        promoted = true;
+        decodeImg(nextImg).then(() => {
+          if (closed || a.model || a.swapSeq !== seq || !nextImg.isConnected) return;
+          win.requestAnimationFrame(() => {
+            if (closed || a.model || a.swapSeq !== seq || !nextImg.isConnected) return;
+            nextImg.setAttribute('data-ready', '');
+            cur?.setAttribute('data-gone', '');
+            win.setTimeout(() => {
+              if (closed || a.model || a.swapSeq !== seq || !nextImg.isConnected) return;
+              nextImg.classList.remove('vn-in');
+              nextImg.removeAttribute('data-ready');
+              cur?.remove();
+              a.el.style.minWidth = '';
+            }, 290);
+          });
+        });
+      };
+      nextImg.onload = finishSwap;
+      nextImg.src = url;
+      if (imgCache.get(url)?.done || (nextImg.complete && nextImg.naturalWidth > 0)) finishSwap();
     }
     a.last = ++clock;
     return a;
@@ -514,6 +732,7 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
       if (step?.kind === 'say' && step.role === name && !step.user) {
         const pic = face(name, false);
         root.setAttribute('data-face', '');
+        lastFaceKey = '';
         faceEl.innerHTML = pic ? `<img src="${esc(pic)}" alt="">` : `<span>${esc([...name][0] || '?')}</span>`;
       }
     };
@@ -521,21 +740,31 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
 
   // ---------- models ----------
   /** A character's model once it is ready (loading starts the first time it is asked for); null without one. */
+  const MAX_CACHED_MODELS = lite ? 2 : 4;
+  function pruneModels(keepName) {
+    if (modelOf.size <= MAX_CACHED_MODELS) return;
+    for (const [k, entry] of [...modelOf.entries()]) {
+      if (modelOf.size <= MAX_CACHED_MODELS) break;
+      if (k === keepName || actors.has(k)) continue;
+      entry.actor?.dispose?.();
+      modelOf.delete(k);
+    }
+  }
   function modelFor(name) {
     if (!name || !models?.has(name)) return null;
     let m = modelOf.get(name);
-    if (!m) {
-      modelOf.set(name, m = {actor: null});
-      Promise.resolve().then(() => models.load(name)).then(actor => {
-        if (closed) { actor.dispose(); return; }
-        m.actor = actor;
-        const on = actors.get(name);
-        // Ready while they stand there (as their 立绘) or speak: the model takes their place.
-        if (on) putModel(on, actor);
-        else if (step?.kind === 'say' && step.role === name && !alone) { enter(name, '', actor); spotlight(name); root.removeAttribute('data-face'); faceEl.innerHTML = ''; }
-        if (step?.kind === 'say' && step.role === name) actor.feel(step.emotion);
-      }).catch(() => { m.failed = true; });
-    }
+    if (m) { modelOf.delete(name); modelOf.set(name, m); return m.actor; }
+    modelOf.set(name, m = {actor: null});
+    pruneModels(name);
+    Promise.resolve().then(() => models.load(name)).then(actor => {
+      if (closed || modelOf.get(name) !== m) { actor.dispose(); return; }
+      m.actor = actor;
+      const on = actors.get(name);
+      // Ready while they stand there (as their 立绘) or speak: the model takes their place.
+      if (on) putModel(on, actor);
+      else if (step?.kind === 'say' && step.role === name && !alone) { const a = enter(name, '', actor); spotlight(name); syncSpeakerAnchor(a); root.removeAttribute('data-face'); lastFaceKey = ''; faceEl.innerHTML = ''; }
+      if (step?.kind === 'say' && step.role === name) actor.feel(step.emotion);
+    }).catch(() => { m.failed = true; });
     return m.actor;
   }
   function putModel(a, model) {
@@ -544,27 +773,38 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     play();
   }
   /** What the speaker's mouth does now: the voice's, the text's while it is typed (no voice coming), else shut. */
+  const voicedNow = s => !!(s?.voiced && !s.user && look().voice && voice.on());
   function mouthNow(now) {
     if (step?.kind !== 'say' || step.user) return null;
     if (phase === 'playing') return voice.mouth?.() || null;
-    if (!typed && typedChar && !(step.voiced && look().voice && voice.on())) return typedMouth(typedChar, (now - typedFrom) / 1000);
+    if (!typed && typedChar && !voicedNow(step)) return typedMouth(typedChar, (now - typedFrom) / 1000);
     return null;
   }
   /** The models on the stage move while it is open (and the page is seen). */
-  function play() { if (!loop && !closed) { lastFrame = 0; loop = win.requestAnimationFrame(frame); } }
+  function play() { if (!loop && !closed && !doc.hidden) { lastFrame = 0; loop = win.requestAnimationFrame(frame); } }
   function frame(now) {
     loop = 0;
     const on = [...actors.values()].filter(a => a.model);
-    if (closed || !on.length) return;
+    if (closed || doc.hidden || !on.length) return;
     const dt = lastFrame ? Math.min(.1, (now - lastFrame) / 1000) : 0;
     lastFrame = now;
-    if (!doc.hidden) for (const a of on) {
+    for (const a of on) {
       const speaking = a.el.hasAttribute('data-speaking');
       a.model.mouth(speaking ? mouthNow(now) : null);
       a.model.tick(dt, speaking);
     }
     loop = win.requestAnimationFrame(frame);
   }
+  const onStageVis = () => {
+    if (doc.hidden) {
+      if (loop) { win.cancelAnimationFrame(loop); loop = 0; }
+      cinema.syncVoice(false);
+    } else {
+      if (!closed && [...actors.values()].some(a => a.model)) play();
+      if (!closed && phase === 'playing') cinema.syncVoice(true, () => voice.mouth?.() ?? null);
+    }
+  };
+  doc.addEventListener('visibilitychange', onStageVis);
 
   function spotlight(name) {
     for (const a of actors.values()) {
@@ -623,7 +863,12 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
   function camera(kind, actor) {
     if (!kind) return;
     focusOn(actor);
-    replay(root, 'data-cam', kind, {push: 2900, snap: 1250, sway: 2300, tilt: 2300, close: 4300, zoom: 1650, pull: 2850, drift: 4100}[kind] || 2000);
+    // On mobile rely on smooth CSS-transition data-shot instead of keyframe resets; on desktop avoid snapping an in-flight camera mid-zoom.
+    if (mobile || root.hasAttribute('data-cam')) return;
+    const ms = {push: 2900, snap: 1250, sway: 2300, tilt: 2300, close: 4300, zoom: 1650, pull: 2850, drift: 4100}[kind] || 2000;
+    root.setAttribute('data-cam', kind);
+    win.clearTimeout(camTimer);
+    camTimer = win.setTimeout(() => { if (!closed && root.getAttribute('data-cam') === kind) root.removeAttribute('data-cam'); }, ms);
   }
   function rush(kind, actor) {
     if (!kind) return;
@@ -643,16 +888,21 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
    * A line acted from its 情绪 (one of several ways for that feeling, the same line always the same way) and from the
    * 动作 the story names around it (motion); the story between the lines brings the weather and the rest.
    */
-  function act(s, actor, motion = '') {
-    if (!fxOn()) { root.removeAttribute('data-bars'); return; }
+  function act(s, actor, motion = '', prevSaid = '') {
+    if (!fxOn()) { root.removeAttribute('data-bars'); cinema.clear(); return; }
     if (s.kind === 'say') {
       if (s.part) return;
       lineNo++;
       const f = lineStage(s.emotion, s.text, `${lastId}:${s.line ?? lineNo}`);
       if (motion && actor && !actor.model) { move(motion, actor); if (!POSES.has(motion)) pose(actor, f.pose); }
       else { move(f.move, actor); if (!POSES.has(f.move)) pose(actor, f.pose); }
+      focusOn(actor);
       camera(f.camera, actor);
+      cinema.setShot(actor ? shotOf(f.feel, f.tone, prevSaid, actors.size) : '');
       rush(f.lines, actor);
+      if (f.mark) cinema.showEmote(f.mark, actor, box);
+      cinema.updateDuo(s.role, f.feel, f.tone, actors);
+      cinema.setThought(f.thought);
       if (f.burst) { const [x, y] = headOf(actor); fx.burst(f.burst, x, y); }
       // The same glow line after line would only tire the eyes: once, until the feeling changes.
       if (f.tint && f.tint !== lastTint) { const t = $('.vn-tint'); t.dataset.tint = f.tint; replay(t, 'data-on', '', 2000); }
@@ -664,7 +914,11 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
       if (f.bars) { barsLeft = 2; root.setAttribute('data-bars', ''); } else if (barsLeft > 0 && --barsLeft === 0) root.removeAttribute('data-bars');
       return;
     }
+    cinema.setThought(false);
+    cinema.setShot('');
     const f = storyFx(s.text);
+    const curtain = transitionOf(s.text, f);
+    if (curtain) cinema.playTransition(curtain);
     root.toggleAttribute('data-memory', f.memory);
     if (f.flash === 'lightning') { blink('lightning'); replay(root, 'data-shake', '', 450); fx.lightning?.(); }
     if (f.flash === 'boom') { blink('boom'); replay(root, 'data-shake', 'big', 780); }
@@ -673,6 +927,7 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     if (f.pulse) { const t = $('.vn-tint'); t.dataset.tint = 'beat'; replay(t, 'data-on', '', 1600); }
     if (f.blackout) replay($('.vn-black'), 'data-on', '', 2400);
     if (f.rays) root.setAttribute('data-rays', '');
+    if (f.place) cinema.showChyron(f.place, GRADE_SUB[f.grade || root.dataset.grade] || 'SCENE');
     if (barsLeft > 0 && --barsLeft === 0) root.removeAttribute('data-bars');
   }
   /** The weather the story names stays a while: until it changes or stops, or two messages go by without it. */
@@ -691,10 +946,12 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     win.cancelAnimationFrame(typing); typing = 0;
     typed = true; typedChar = '';
     const full = textEl.dataset.full || '';
-    // The words typed so far stay as they are (a trembling line keeps trembling); the rest come in at once.
-    if (built === full && spans.length) for (const el of spans) el.classList.add('on');
-    else { textEl.textContent = full; spans = []; built = ''; }
+    // Mark data-done before revealing remaining spans so newly revealed glyphs appear at opacity 1 with zero blink/layer spike.
     root.setAttribute('data-done', '');
+    // The words typed so far stay as they are (a trembling line keeps trembling); the rest come in at once.
+    if (built === full && spans.length) {
+      for (const el of spans) if (!el.classList.contains('on')) el.classList.add('on');
+    } else { textEl.textContent = full; spans = []; built = ''; }
     planAuto();
     talk();
   }
@@ -712,9 +969,9 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     }
     return out;
   }
-  // A pause after a mark (in characters' time), and the pace of each tone.
-  const PAUSE = {'，': 3.5, ',': 3.5, '、': 2.5, '；': 4, ';': 4, '：': 3, ':': 3, '。': 6, '.': 5, '！': 6, '!': 5, '？': 6, '?': 5, '…': 4, '—': 2.5, '～': 2, '~': 2};
-  const PACE = {shout: .6, whisper: 1.35, tremble: 1.1, slow: 1.45, bounce: .9};
+  // Semantic breathing pauses (in characters' time): ellipses breathe deliberately, em-dashes snap-halt, exclamations land crisply.
+  const PAUSE = {'，': 3.5, ',': 3.5, '、': 2.2, '；': 4.5, ';': 4.5, '：': 3.4, ':': 3.4, '。': 6.5, '.': 5.2, '！': 7.0, '!': 5.8, '？': 7.0, '?': 5.8, '…': 6.5, '—': 5.2, '～': 2.4, '~': 2.4};
+  const PACE = {shout: .56, whisper: 1.42, tremble: 1.16, slow: 1.52, bounce: .88};
   function type(text) {
     win.cancelAnimationFrame(typing);
     typed = false;
@@ -730,7 +987,8 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
       const n = [...part].length, end = [...part].pop();
       t += pace * n + (PAUSE[end] ? pace * (PAUSE[end] - 1) : 0);
     }
-    textEl.innerHTML = parts.map(part => /^[\n \u3000]$/.test(part) ? esc(part) : `<span class="vn-ch">${esc(part)}</span>`).join('');
+    let ci = 0;
+    textEl.innerHTML = parts.map(part => /^[\n \u3000]$/.test(part) ? esc(part) : `<span class="vn-ch" style="--vn-ci:${ci++}">${esc(part)}</span>`).join('');
     spans = [...textEl.querySelectorAll('.vn-ch')]; built = text;
     const start = typedFrom = win.performance.now();
     let shown = 0;
@@ -760,7 +1018,7 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     const say = s.kind === 'say', name = say ? s.role : '';
     root.toggleAttribute('data-narrate', !say);
     root.toggleAttribute('data-user', !!s.user);
-    if (say && nameEl.firstElementChild.textContent !== name && !again) replay(nameEl, 'data-pop', '', 450);
+    if (say && !mobile && nameEl.firstElementChild.textContent !== name && !again) replay(nameEl, 'data-pop', '', 450);
     nameEl.hidden = !say;
     nameEl.firstElementChild.textContent = name;
     // A 立绘 when there is one (not for the user): on the stage, or over a CG as a bust in the box; else the avatar.
@@ -776,6 +1034,7 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     const gesture = model && !s.part && !again ? models.move?.(name, {context: said, after: storyAfter(s), names: people()}) : null;
     // The same for a 立绘: the move it can do for a 动作 named around the line.
     const motion = say && !s.user && !model && !s.part && !again ? MOVE_2D[moveFor({context: said, after: storyAfter(s), name, names: people()})?.id] || '' : '';
+    const prevContext = said;
     if (say) said = ''; else said = (said + '\n' + s.text).slice(-400);
     // A new CG is seen alone for two pages; the next one who speaks with a 立绘 brings them back in front of it.
     if (!again && cg) cgPages++;
@@ -789,30 +1048,53 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     if (actor && !s.part) { actor.el.removeAttribute('data-sink'); delete actor.el.dataset.pose; }
     // Whoever speaks is lit; the others dim (all of them when the speaker has no 立绘 on the stage).
     spotlight(say ? name : '');
+    syncSpeakerAnchor(actor);
     const bust = say && !actor && alone ? url : '', pic = say && !actor ? bust || face(name, s.user) : '';
-    root.toggleAttribute('data-face', say && !actor);
-    faceEl.innerHTML = pic ? `<img src="${esc(pic)}" alt=""${bust ? ' class="vn-bust"' : ''}>` : say && !actor ? `<span>${esc([...name][0] || '?')}</span>` : '';
+    const showFace = say && !actor;
+    root.toggleAttribute('data-face', showFace);
+    const faceKey = showFace ? (pic ? `${bust ? 'b' : 'a'}:${pic}` : `t:${[...name][0] || '?'}`) : '';
+    if (faceKey !== lastFaceKey) {
+      lastFaceKey = faceKey;
+      faceEl.innerHTML = pic ? `<img src="${esc(pic)}" alt=""${bust ? ' class="vn-bust"' : ''}>` : showFace ? `<span>${esc([...name][0] || '?')}</span>` : '';
+    }
     weatherFrom(s);
     root.dataset.tone = say ? toneOf(s.text, s.emotion) : '';
     if (!say) root.dataset.feel = '';
     // Time gone by, at the start of a message: a card first.
     if (!say && !again && fxOn() && !steps.slice(0, steps.indexOf(s)).some(x => x.kind === 'say' || x.kind === 'narrate')) { const gone = storyFx(s.text).skip; if (gone) card(gone); }
-    if (!again) act(s, actor, motion);
+    if (!again) act(s, actor, motion, prevContext);
+    else cinema.setThought(say ? lineStage(s.emotion, s.text, `${lastId}:${s.line ?? lineNo}`).thought : false);
+    if (!again && !skip && !s.imageOnly) cinema.pulseBox();
+    const readable = steps.filter(x => x && (x.kind === 'say' || (x.kind === 'narrate' && !x.imageOnly)));
+    const readIdx = readable.indexOf(s);
+    cinema.setProgress(readable.length ? (readIdx >= 0 ? readIdx + 1 : pos) / readable.length : 1);
     // Voice: a line plays from its first page on; anything else stops the one before.
     if (!(say && s.part) || again) voice.stop();
     type(say ? quoted(s.text) : s.text);
     if (again) return;
-    if (say && !s.part && !s.user && !skip && look().voice && voice.on() && s.voiced) voice.play(s);
+    if (say && !s.part && !skip && voicedNow(s)) voice.play(s);
     // 旁白: the story between the lines in the narrator's voice (整篇朗读's).
     if (!say && !s.imageOnly && !skip && look().narrate && look().voice && voice.on()) voice.narrate?.(s);
-    if (!s.imageOnly) log.push({name, text: say ? quoted(s.text) : s.text, step: say && s.voiced && !s.part ? s : null});
+    if (!s.imageOnly) log.push({name, text: say ? quoted(s.text) : s.text, step: say && s.voiced && !s.part ? s : null, s});
     if (log.length > 600) log.shift();
   }
   function nextMessage() {
     let m = loaded[at + 1];
     if (!m) { m = source.next(); if (!m) return false; loaded.push(m); at = loaded.length - 1; } else at++;
     message = m; steps = m.steps; pos = 0; lastId = m.id; said = '';
-    for (const x of steps) if (x.kind === 'say' && !x.user) modelFor(x.role);
+    const speakers = new Set();
+    let bgPreloaded = 0;
+    for (const x of steps) {
+      if (x.kind === 'say' && !x.user) { modelFor(x.role); speakers.add(x.role); }
+      else if (x.kind === 'bg' && x.url && (!lite || bgPreloaded < 1)) { preloadUrl(x.url); bgPreloaded++; }
+    }
+    if (scene) preloadUrl(scene);
+    if (typeof preloadSprites === 'function' && speakers.size) {
+      try {
+        const urls = preloadSprites([...speakers]);
+        if (Array.isArray(urls)) for (const u of urls.slice(0, MAX_SPRITE_PRELOAD)) if (u && !lost.has(u)) preloadUrl(u);
+      } catch {}
+    }
     endCg();
     root.removeAttribute('data-memory'); root.removeAttribute('data-rays'); root.removeAttribute('data-bars'); barsLeft = 0;
     if (++weatherAge > 2) fx.weather('');
@@ -825,13 +1107,23 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
       if (pos >= steps.length && !nextMessage()) { theEnd(); return; }
       const s = steps[pos++];
       if (!s) continue;
-      if (s.kind === 'bg') { cg = true; alone = true; cgPages = 0; clearActors(); setBg(s.url, {flash: !skip, cg: true}); continue; }
+      if (s.kind === 'bg') { cg = true; alone = true; cgPages = 0; clearActors(); setBg(s.url, {flash: false, cg: true}); continue; }
       if (s.kind === 'sound' || s.kind === 'bgm') { try { cue(s, {skipping: skip}); } catch {} continue; }
       ended = false; root.removeAttribute('data-end');
       show(s);
-      seen.push({m: at, pos, s, bg: {url: bgUrl, cg, alone, cgPages, soft: root.hasAttribute('data-soft')}}); if (seen.length > 400) seen.shift();
+      const page = {m: at, pos, s, bg: {url: bgUrl, cg, alone, cgPages, soft: root.hasAttribute('data-soft')}};
+      seen.push(page); if (seen.length > 400) seen.shift();
+      // 记录 knows the page of each line, to go back to it.
+      if (log.at(-1)?.s === s) log.at(-1).page = page;
       return;
     }
+  }
+  /** A page seen before, on the stage again as it was there (its message, background, CG); reading on goes on from it. */
+  function restore(h) {
+    if (h.m !== at && loaded[h.m]) { at = h.m; message = loaded[at]; steps = message.steps; lastId = message.id; }
+    pos = h.pos; ended = false; root.removeAttribute('data-end');
+    if (h.bg) { if (h.bg.url !== bgUrl || h.bg.cg !== cg) clearActors();cg = h.bg.cg;alone = h.bg.alone;cgPages = h.bg.cgPages;setBg(h.bg.url, {cg, soft: h.bg.soft}); }
+    show(h.s, {again: true});
   }
   /** 上一页: the page before again (no voice; going on from there reads on as before). */
   function back() {
@@ -839,11 +1131,23 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     setAuto(false); stopSkip();
     if (!typed) finishTyping();
     seen.pop();
-    const h = seen[seen.length - 1];
-    if (h.m !== at && loaded[h.m]) { at = h.m; message = loaded[at]; steps = message.steps; lastId = message.id; }
-    pos = h.pos; ended = false; root.removeAttribute('data-end');
-    if (h.bg) { if (h.bg.url !== bgUrl || h.bg.cg !== cg) clearActors();cg = h.bg.cg;alone = h.bg.alone;cgPages = h.bg.cgPages;setBg(h.bg.url, {cg, soft: h.bg.soft}); }
-    show(h.s, {again: true});
+    const page = seen.at(-1), i = log.findLastIndex(e => e.page && (e.page.m < page.m || e.page.m === page.m && e.page.pos <= page.pos));
+    log.length = i + 1;
+    restore(page);
+  }
+  /**
+   * 记录: a line tapped is where reading goes on from (as far back as the pages kept for 上一页). What came after it leaves
+   * 记录 and 上一页, as it comes again; the line's voice plays as when it was first read.
+   */
+  function jump(i) {
+    const e = log[i], k = e?.page ? seen.indexOf(e.page) : -1;
+    if (closed || waiting || k < 0) return;
+    setAuto(false); stopSkip();
+    if (!typed) finishTyping();
+    seen.length = k + 1; log.length = i + 1;
+    closeLog();
+    restore(e.page);
+    if (e.step && look().voice && voice.on()) voice.play(e.step);
   }
   function theEnd() {
     stopSkip();
@@ -852,8 +1156,9 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
       voice.stop();
       step = null;
       root.setAttribute('data-end', '');
-      root.removeAttribute('data-face'); root.setAttribute('data-narrate', ''); root.dataset.tone = ''; nameEl.hidden = true;
+      root.removeAttribute('data-face'); lastFaceKey = ''; root.setAttribute('data-narrate', ''); root.dataset.tone = ''; nameEl.hidden = true;
       spotlight('');
+      syncSpeakerAnchor(null);
       textEl.dataset.full = '— 故事写到这里了 —';
       finishTyping();
       root.removeAttribute('data-done');
@@ -880,7 +1185,7 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
       if (!auto || closed) return;
       if (busyVoice()) { autoTimer = win.setTimeout(wait, 250); return; }
       const s = look(), base = VN_WAITS[s.wait] ?? 1.2, len = (textEl.dataset.full || '').length;
-      autoTimer = win.setTimeout(() => { if (auto && typed && !closed) next(); }, (base + (step?.voiced && look().voice ? 0 : Math.min(4, len * 0.035))) * 1000);
+      autoTimer = win.setTimeout(() => { if (!auto || !typed || closed) return; if (busyVoice()) { wait(); return; } next(); }, (base + (voicedNow(step) ? 0 : Math.min(4, len * 0.035))) * 1000);
     };
     wait();
   }
@@ -903,12 +1208,18 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
   // ---------- 记录 ----------
   function openLog() {
     const list = logEl.querySelector('ol');
-    list.innerHTML = log.map((e, i) => `<li${e.name ? '' : ' data-narrate'}><b>${esc(e.name)}</b><span>${esc(e.text)}</span>${e.step && voice.on() ? `<button data-vn="replay" data-i="${i}" aria-label="再听一次"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></button>` : '<i></i>'}</li>`).join('');
+    list.innerHTML = log.map((e, i) => `<li data-i="${i}"${e.name ? '' : ' data-narrate'}${e.page && seen.includes(e.page) ? ' data-jump title="从这句接着看"' : ''}><b>${esc(e.name)}</b><span>${esc(e.text)}</span>${e.step && voice.on() ? `<button data-vn="replay" data-i="${i}" aria-label="再听一次"><svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path d="M8 5.5v13l11-6.5z" fill="currentColor"/></svg></button>` : '<i></i>'}</li>`).join('');
     logEl.hidden = false;
     list.scrollTop = list.scrollHeight;
     setAuto(false); stopSkip();
   }
   function closeLog() { logEl.hidden = true; }
+  // A line tapped (not its replay button, not while picking words to copy) is read again from there.
+  logEl.querySelector('ol').addEventListener('click', e => {
+    const li = e.target.closest('li[data-jump]');
+    if (!li || e.target.closest('button') || win.getSelection?.()?.toString()) return;
+    jump(Number(li.dataset.i));
+  });
 
   // ---------- title ----------
   function dropTitle() {
@@ -938,9 +1249,31 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
   // ---------- events ----------
   const more = $('.vn-more'), moreButton = $('[data-vn=more]');
   function setMore(open) { more.hidden = !open; moreButton.setAttribute('aria-expanded', String(open)); }
+  /** 重演这句: replays the current line's full animation, emote, camera, typewriter and voice without duplicating log. */
+  function encore() {
+    if (closed || waiting || ended || !step) return;
+    setAuto(false); stopSkip();
+    const s = step;
+    const actor = s.kind === 'say' && !s.user ? actors.get(s.role) || null : null;
+    lastTint = '';
+    act(s, actor, '');
+    cinema.pulseBox();
+    voice.stop();
+    type(s.kind === 'say' ? quoted(s.text) : s.text);
+    if (s.kind === 'say' && !s.part && voicedNow(s)) voice.play(s);
+    else if (s.kind === 'narrate' && !s.imageOnly && look().narrate && look().voice && voice.on()) voice.narrate?.(s);
+  }
   const actions = {
     more: () => setMore(more.hidden),
-    back, auto: () => setAuto(!auto), skip: () => skip ? stopSkip() : startSkip(), log: openLog, 'log-close': closeLog, hide: () => setHidden(true),
+    back, encore,
+    layout: () => {
+      const order = Object.keys(VN_LAYOUTS);
+      const cur = Object.hasOwn(VN_LAYOUTS, root.dataset.layout) ? root.dataset.layout : 'classic';
+      const nextLayout = order[(order.indexOf(cur) + 1) % order.length];
+      save({layout: nextLayout});
+      applyLook(look().layout === nextLayout ? '' : nextLayout);
+    },
+    auto: () => setAuto(!auto), skip: () => skip ? stopSkip() : startSkip(), log: openLog, 'log-close': closeLog, hide: () => setHidden(true),
     // On, it is on: also when it was the whole of 正文语音 that was off.
     voice: () => { const on = !(look().voice && voice.on()); if (on && !voice.on()) voice.enable?.(); save({voice: on}); if (!on) voice.stop(); applyLook(); },
     narrate: () => { const on = !look().narrate; save({narrate: on}); if (!on && step?.kind === 'narrate') voice.stop(); applyLook(); },
@@ -948,6 +1281,60 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     close: () => close(), send: () => sendText(),
     replay: el => { const e = log[Number(el.dataset.i)]; if (e?.step) voice.play(e.step); },
   };
+  let vnGesture = null, vnSuppressClick = false, vnHoldTimer = 0, vnHoldingSkip = false;
+  const cancelVnHold = () => {
+    win.clearTimeout(vnHoldTimer); vnHoldTimer = 0;
+    if (vnHoldingSkip) { vnHoldingSkip = false; cinema.setHoldSkip(false); stopSkip(); }
+  };
+  root.addEventListener('pointerdown', e => {
+    if (e.button && e.button !== 0) return;
+    if (e.target.closest('[data-vn], .vn-input, .vn-log, .vn-more')) return;
+    if (!more.hidden || !logEl.hidden) return;
+    const inText = !!e.target.closest('.vn-text');
+    vnGesture = {
+      x: e.clientX, y: e.clientY, moved: false,
+      scrollX: inText && textEl.scrollWidth > textEl.clientWidth + 2,
+      scrollY: inText && textEl.scrollHeight > textEl.clientHeight + 2,
+    };
+    vnSuppressClick = false;
+    cancelVnHold();
+    vnHoldTimer = win.setTimeout(() => {
+      if (!vnGesture || vnGesture.moved || closed || !logEl.hidden || !more.hidden) return;
+      vnHoldingSkip = true;
+      vnSuppressClick = true;
+      cinema.setHoldSkip(true);
+      startSkip();
+    }, 500);
+  });
+  root.addEventListener('pointermove', e => {
+    if (!vnGesture) return;
+    const dx = e.clientX - vnGesture.x, dy = e.clientY - vnGesture.y;
+    if (Math.abs(dx) > 10 || Math.abs(dy) > 10) {
+      vnGesture.moved = true;
+      if (vnHoldingSkip) cancelVnHold();
+      else { win.clearTimeout(vnHoldTimer); vnHoldTimer = 0; }
+    }
+    if (!vnGesture.scrollX && Math.abs(dx) > 14 && Math.abs(dx) > Math.abs(dy) * 1.2) cinema.setSwipe(dx);
+  });
+  root.addEventListener('pointerup', e => {
+    const wasHold = vnHoldingSkip;
+    cancelVnHold();
+    cinema.setSwipe(0);
+    if (!vnGesture) return;
+    const dx = e.clientX - vnGesture.x, dy = e.clientY - vnGesture.y;
+    const {scrollX, scrollY} = vnGesture;
+    vnGesture = null;
+    if (wasHold) { vnSuppressClick = true; return; }
+    if (!scrollX && Math.abs(dx) > 46 && Math.abs(dx) > Math.abs(dy) * 1.2) {
+      vnSuppressClick = true;
+      if (dx > 0) back(); else advance();
+    } else if (!scrollY && Math.abs(dy) > 64 && Math.abs(dy) > Math.abs(dx) * 1.4 && logEl.hidden && more.hidden) {
+      vnSuppressClick = true;
+      if (dy < 0) openLog();
+      else setHidden(!hidden);
+    }
+  });
+  root.addEventListener('pointercancel', () => { cancelVnHold(); cinema.setSwipe(0); vnGesture = null; });
   root.addEventListener('click', e => {
     const b = e.target.closest('[data-vn]');
     if (b && root.contains(b)) {
@@ -959,10 +1346,14 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     // A tap outside the ⋯ menu closes it first.
     if (!more.hidden) { setMore(false); return; }
     if (e.target.closest('.vn-input, .vn-log')) return;
+    if (vnSuppressClick) { vnSuppressClick = false; return; }
     advance();
   });
+  let wheelAt = -Infinity;
   root.addEventListener('wheel', e => {
-    if (!logEl.hidden) { const list = logEl.querySelector('ol'); if (e.deltaY > 0 && list.scrollTop + list.clientHeight >= list.scrollHeight - 2) closeLog(); return; }
+    if (!logEl.hidden) { const list = logEl.querySelector('ol'); if (e.deltaY > 0 && list.scrollTop + list.clientHeight >= list.scrollHeight - 2) { closeLog(); wheelAt = e.timeStamp; } return; }
+    if (!e.deltaY || e.timeStamp - wheelAt < 350) return;
+    wheelAt = e.timeStamp;
     if (e.deltaY < 0) openLog(); else if (e.deltaY > 0) advance();
   }, {passive: true});
   const onKey = e => {
@@ -970,13 +1361,15 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     const typing = e.target.closest?.('textarea, input');
     if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (!more.hidden) setMore(false); else if (!logEl.hidden) closeLog(); else if (hidden) setHidden(false); else if (typing) input.blur(); else close(); return; }
     if (typing) { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendText(); } e.stopPropagation(); return; }
-    if (e.key === 'Control' && !e.repeat) { startSkip(); e.preventDefault(); return; }
+    if (!logEl.hidden && (e.ctrlKey || e.metaKey || e.key === 'Control' || e.key === 'Meta')) { e.stopPropagation(); return; }
+    if (e.key === 'Control' && !e.repeat && logEl.hidden) { startSkip(); e.preventDefault(); return; }
     const k = e.key.toLowerCase();
     if (k === 'arrowleft' || k === 'backspace') { e.preventDefault(); if (logEl.hidden) back(); }
     else if (['enter', ' ', 'arrowright', 'arrowdown', 'pagedown'].includes(k)) { e.preventDefault(); if (!logEl.hidden && k !== 'arrowdown') closeLog(); else if (logEl.hidden) advance(); }
     else if (['arrowup', 'pageup', 'l'].includes(k)) { e.preventDefault(); if (logEl.hidden) openLog(); }
     else if (k === 'a') setAuto(!auto);
     else if (k === 'h') setHidden(!hidden);
+    else if (k === 'r') { if (logEl.hidden) encore(); }
     else if (k === 's') skip ? stopSkip() : startSkip();
     // Nothing reaches the tavern behind (its arrow keys swipe replies).
     e.stopPropagation();
@@ -992,14 +1385,23 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
   function close() {
     if (closed) return;
     closed = true;
-    win.clearTimeout(autoTimer); win.clearTimeout(skipTimer); win.clearTimeout(titleTimer); win.cancelAnimationFrame(typing);
+    cancelVnHold();
+    win.clearTimeout(autoTimer); win.clearTimeout(skipTimer); win.clearTimeout(titleTimer); win.clearTimeout(bgHoldTimer); win.clearTimeout(camTimer); win.cancelAnimationFrame(typing);
+    for (const entry of imgCache.values()) releaseImgEntry(entry);
+    imgCache.clear();
+    for (const l of layers) l.style.backgroundImage = '';
+    fitEl.style.backgroundImage = '';
+    fitHold.style.backgroundImage = '';
+    for (const img of root.querySelectorAll('.vn-actor img, .vn-face img')) { try { img.onload = null; img.onerror = null; img.src = ''; } catch {} }
     voice.stop();
     fx.dispose();
+    cinema.dispose();
     win.cancelAnimationFrame(loop);
     for (const m of modelOf.values()) m.actor?.dispose();
     doc.removeEventListener('keydown', onKey, true);
     doc.removeEventListener('keyup', onKeyUp, true);
     doc.removeEventListener('fullscreenchange', onFull);
+    doc.removeEventListener('visibilitychange', onStageVis);
     win.removeEventListener('resize', onResize);
     if (doc.fullscreenElement === root) doc.exitFullscreen?.().catch?.(() => {});
     root.removeAttribute('data-in');
@@ -1016,7 +1418,13 @@ export function openVnStage({doc = document, source, look, voice, face, sprite, 
     get closed() { return closed; },
     close,
     /** The player's phase: the small wave on the box, and 自动 waits for a line's voice to end. */
-    status(value) { phase = value || 'idle'; root.dataset.voice = phase; talk(); if (auto && typed && !busyVoice()) planAuto(); },
+    status(value) {
+      phase = value || 'idle';
+      root.dataset.voice = phase;
+      talk();
+      cinema.syncVoice(phase === 'playing', () => voice.mouth?.() ?? null);
+      if (auto && typed) planAuto();
+    },
     /** New messages arrived (a reply was written): the story goes on from where it ended. */
     more() { if (closed) return; const was = waiting; waiting = false; if (ended || was) { ended = false; root.removeAttribute('data-end'); next(); } },
     /** The reply could not be written (stopped or failed): back to the box. */

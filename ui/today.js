@@ -13,7 +13,7 @@ import {nudge, moving} from './carry.js';
 import {WIDGETS, SIZE_NAMES, normalizeWidgets, makeWidget} from '../core/widgets.js';
 import {yuan} from '../core/wallet.js';
 
-const KIND_ICONS = {calendar: 'calendar', clock: 'clock', playing: 'wave', chat: 'chat', cast: 'group', photo: 'image', notes: 'book', battery: 'battery', wallet: 'wallet', journal: 'book'};
+const KIND_ICONS = {calendar: 'calendar', clock: 'clock', playing: 'wave', chat: 'chat', cast: 'group', photo: 'image', notes: 'book', battery: 'battery', wallet: 'wallet', journal: 'compass'};
 const WEEK = ['日', '一', '二', '三', '四', '五', '六'];
 const HOLD = 500;
 
@@ -32,7 +32,7 @@ export function todayPage(deps) {
     <div class="today-foot"><button type="button" class="today-edit" data-today="edit">编辑</button></div>`;
   const grid = root.querySelector('.today-grid'), results = root.querySelector('.today-results'), search = root.querySelector('[data-today-search]');
   let list = normalizeWidgets(undefined), editing = false, drag = null, press = null, swallow = 0, ticket = 0, pending = false;
-  const data = {threads: [], notes: [], photo: null, photoKey: '', journal:null};
+  const data = {threads: [], notes: [], photo: null, photoKey: '', photoId: '', journal: null};
 
   // ---------- What each widget shows ----------
   const now = () => new Date();
@@ -118,7 +118,7 @@ export function todayPage(deps) {
       + (meter ? `<div class="tw-jn-bond"><span>${esc(topChar.name)} · ${esc(meter.label)} <b>${esc(meter.display)}</b></span><i class="tw-jn-bar"><em style="width:${pct}%"></em></i></div>`
         : `<small class="tw-dim">${esc(activeQuests ? `进行中任务 ${activeQuests} 项` : `已收录人物 ${j.characters?.length || 0} · 物品 ${j.items?.length || 0}`)}</small>`);
   }
-  const BODIES = {calendar: calendarBody, clock: clockBody, playing: playingBody, chat: chatBody, cast: castBody, photo: photoBody, notes: notesBody, battery: batteryBody, wallet: walletBody, journal:journalBody};
+  const BODIES = {calendar: calendarBody, clock: clockBody, playing: playingBody, chat: chatBody, cast: castBody, photo: photoBody, notes: notesBody, battery: batteryBody, wallet: walletBody, journal: journalBody};
   const body = w => { try { return BODIES[w.kind](w.size); } catch { return `<span class="tw-line">${esc(WIDGETS[w.kind].name)}</span>`; } };
   const widgetHTML = w => `<div class="tw" data-id="${esc(w.id)}" data-kind="${w.kind}" data-size="${w.size}" role="button" tabindex="0" aria-label="${esc(WIDGETS[w.kind].name)}小组件"><div class="tw-body">${body(w)}</div><button type="button" class="tw-remove" data-today="remove" aria-label="移除「${esc(WIDGETS[w.kind].name)}」">−</button></div>`;
 
@@ -145,9 +145,14 @@ export function todayPage(deps) {
     const mine = ++ticket;
     const safe = p => Promise.resolve().then(p).catch(() => null);
     const hour = Math.floor(Date.now() / 3.6e6), small = list.every(w => w.kind !== 'photo' || w.size === 's'), turn = `${hour}|${small}|${albumTurn}`;
-    const [threads, notes, photos, journal] = await Promise.all([has('chat') ? safe(() => api.listThreads()) : null, has('notes') ? safe(() => api.listNotes()) : null, has('photo') && turn !== pickedAt ? safe(() => api.listPhotos()) : null, has('journal') ? safe(() => api.journalSnapshot?.()) : null]);
+    const [threads, notes, photos, journalSnap] = await Promise.all([
+      has('chat') ? safe(() => api.listThreads()) : null,
+      has('notes') ? safe(async () => (await api.listNotes()).filter(n => !n.source)) : null,
+      has('photo') && turn !== pickedAt ? safe(() => api.listPhotos()) : null,
+      has('journal') ? safe(() => api.journalSnapshot?.()) : null,
+    ]);
     if (mine !== ticket) return;
-    data.journal = journal;
+    if (journalSnap) data.journal = journalSnap;
     if (threads) data.threads = [...threads].sort((a, b) => (b.pinned - a.pinned) || ((b.last?.at || b.updatedAt || 0) - (a.last?.at || a.updatedAt || 0)));
     if (notes) data.notes = [...notes].sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
     if (photos) {
@@ -159,7 +164,7 @@ export function todayPage(deps) {
         const blob = pick ? (small && await previewBlob(api, pick)) || (await safe(() => api.getPhoto(pick)))?.blob : null;
         if (mine !== ticket) return;
         if (data.photo) win.URL.revokeObjectURL(data.photo);
-        data.photoKey = key; data.photo = blob ? win.URL.createObjectURL(blob) : null;
+        data.photoKey = key; data.photo = blob ? win.URL.createObjectURL(blob) : null; data.photoId = blob ? pick : '';
       }
       pickedAt = turn;
     }
@@ -229,7 +234,8 @@ export function todayPage(deps) {
         d.close();
         list = [w, ...list];
         edit(true); render(); refresh(); save();
-        root.scrollTo?.({top: 0, behavior: 'smooth'});
+        const reduced = win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+        root.scrollTo?.({top: 0, behavior: reduced ? 'auto' : 'smooth'});
         const el = grid.querySelector(`.tw[data-id="${w.id}"]`);
         nudge(win, el, [{transform: 'scale(.5)', opacity: 0}, {transform: 'scale(1)', opacity: 1}], {duration: 420, easing: 'bounce'});
       }
@@ -278,7 +284,8 @@ export function todayPage(deps) {
     // Buttons inside (a role in 角色) are the phone's to handle.
     if (b) return;
     const app = WIDGETS[tw.dataset.kind]?.app;
-    if (app) open(app, undefined, tw);
+    // The photo widget opens the album on that photo (0.9.47; it used to open the album at its top).
+    if (app) open(app, tw.dataset.kind === 'photo' && data.photoId ? data.photoId : undefined, tw);
     else nudge(win, tw, [{transform: 'scale(1)'}, {transform: 'scale(.96)'}, {transform: 'scale(1)'}], {duration: 260, easing: 'bounce'});
   }, true);
   root.addEventListener('keydown', e => {
@@ -300,38 +307,48 @@ export function todayPage(deps) {
     }, HOLD)};
   });
   const cancelPress = () => { if (press) { win.clearTimeout(press.timer); press = null; } };
+  function snapshotDragLayout() {
+    if (!drag) return;
+    const el = drag.el;
+    drag.gridRect = grid.getBoundingClientRect();
+    drag.origin = {left: el.offsetLeft, top: el.offsetTop};
+    drag.peers = [...grid.querySelectorAll('.tw')].filter(o => o !== el).map(o => ({el: o, rect: o.getBoundingClientRect()}));
+  }
   function lift(e) {
     const el = drag.el, r = el.getBoundingClientRect();
     drag.live = true;
     drag.grab = {x: drag.x0 - r.left, y: drag.y0 - r.top};
+    snapshotDragLayout();
     el.classList.add('tw-lifted');
     try { el.setPointerCapture?.(e.pointerId); } catch { /* a pointer the browser no longer tracks */ }
   }
   function follow(x, y) {
-    const el = drag.el, g = grid.getBoundingClientRect();
+    const el = drag.el;
     // Over another widget: this one takes its place and the rest make room.
-    const hit = [...grid.querySelectorAll('.tw')].find(o => { if (o === el) return false; const r = o.getBoundingClientRect(); return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom; });
+    const hit = (drag.peers || []).find(({rect: r}) => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom)?.el || null;
     if (hit && hit !== drag.over) {
       const before = rects(), all = [...grid.children], after = all.indexOf(hit) > all.indexOf(el);
       grid.insertBefore(el, after ? hit.nextSibling : hit);
       settle(before, el);
+      snapshotDragLayout();
     }
-    drag.over = hit || null;
-    el.style.transform = `translate(${x - g.left - drag.grab.x - el.offsetLeft}px,${y - g.top - drag.grab.y - el.offsetTop}px) scale(1.05)`;
+    drag.over = hit;
+    const g = drag.gridRect || grid.getBoundingClientRect(), o = drag.origin || {left: el.offsetLeft, top: el.offsetTop};
+    el.style.transform = `translate(${x - g.left - drag.grab.x - o.left}px,${y - g.top - drag.grab.y - o.top}px) scale(1.05)`;
   }
   function drop() {
     const d = drag;
     drag = null;
-    if (!d?.live) return;
+    if (!d?.live) { if (pending) { pending = false; render(); } return; }
     swallow = Date.now();
     const el = d.el, from = el.style.transform;
     el.style.transform = '';
     el.classList.remove('tw-lifted');
     nudge(win, el, [{transform: from}, {transform: 'none'}], {duration: 320, easing: 'soft'});
     const order = [...grid.querySelectorAll('.tw')].map(t => t.dataset.id);
-    const next = order.map(id => list.find(w => w.id === id)).filter(Boolean);
+    const next = [...order.map(id => list.find(w => w.id === id)).filter(Boolean), ...list.filter(w => !order.includes(w.id))];
     if (next.map(w => w.id).join() !== list.map(w => w.id).join()) { list = next; save(); }
-    if (pending) { pending = false; paint(); }
+    if (pending) { pending = false; render(); }
   }
   const signal = deps.signal;
   win.addEventListener('pointermove', e => {
@@ -346,7 +363,7 @@ export function todayPage(deps) {
 
   render();
   return {
-    root, setList, refresh, paint, edit, clearJournal() { if (has('journal')) { ticket++; data.journal = null; paint(['journal']); } }, albumChanged: () => { albumTurn++; },
+    root, setList, refresh, paint, edit, albumChanged: () => { albumTurn++; },
     get editing() { return editing; },
     /** Leaving the page: editing and a search end. */
     leave() { edit(false); if (search.value) { search.value = ''; searchFor(''); } },

@@ -1,12 +1,33 @@
-// Same-origin SillyTavern CORS proxy, with an explicit HTTP(S) upstream.
+// Same-origin SillyTavern CORS proxy, with an explicit HTTP(S) upstream (plain or percent-encoded).
+export function proxyUpstream(value) {
+ const raw = String(value || '').trim();
+ if (!raw.startsWith('/proxy/')) return '';
+ const part = raw.slice(7);
+ let target = part;
+ if (/^https?%3a%2f%2f/i.test(part)) {
+  try { target = decodeURIComponent(part); } catch { return ''; }
+ }
+ if (!/^https?:\/\//i.test(target) || /\s/.test(target)) return '';
+ let url; try { url = new URL(target); } catch { return ''; }
+ if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) return '';
+ return target;
+}
+
 export function proxyAddress(value) {
  const raw = String(value || '').trim();
  if (!raw.startsWith('/proxy/')) return null;
- const target = raw.slice(7);
+ const part = raw.slice(7);
+ let target = part;
+ if (/^https?%3a%2f%2f/i.test(part)) {
+  try { target = decodeURIComponent(part); } catch { throw Error('代理地址格式不对，例如 /proxy/https://example.com/v1'); }
+ }
  let url; try { url = new URL(target); } catch { throw Error('代理地址格式不对，例如 /proxy/https://example.com/v1'); }
  if (!/^https?:\/\//i.test(target) || !['http:', 'https:'].includes(url.protocol) || url.username || url.password || /\s/.test(target) || url.hash) throw Error('代理地址需要是 /proxy/http:// 或 /proxy/https:// 开头的网址');
  return raw;
 }
+
+/** Whether a tavern proxy response actually returned a tavern login redirect or HTML login page instead of upstream data. */
+export const isTavernLoginResponse = r => !!r && (r.redirected || (r.status === 401 && /text\/html/i.test(r.headers?.get?.('content-type') || '')));
 
 /**
  * What a tavern with no /proxy/ answers (TauriTavern for now): its own page, or that it knows no such path. Told by what came back and
@@ -74,9 +95,35 @@ export const unauthorizedBack = r => r && r.status === 400 && /^unauthori[sz]ed$
 export function withProxyHeaders(send, tavernHeaders) {
  return (input, init = {}, ...rest) => {
   const raw = String(input);
-  let sameProxy = raw.startsWith('/proxy/');
-  if (!sameProxy && globalThis.location?.origin) { try { const url = new URL(raw); sameProxy = url.origin === globalThis.location.origin && url.pathname.startsWith('/proxy/'); } catch {} }
-  if (!sameProxy) return send(input, init, ...rest);
+  let sameProxy = raw.startsWith('/proxy/'), sameChatBackend = raw.startsWith('/api/backends/chat-completions/');
+  if (!sameProxy && !sameChatBackend && globalThis.location?.origin) {
+   try {
+    const url = new URL(raw);
+    if (url.origin === globalThis.location.origin) {
+     sameProxy = url.pathname.startsWith('/proxy/');
+     sameChatBackend = url.pathname.startsWith('/api/backends/chat-completions/');
+    }
+   } catch {}
+  }
+  if (!sameProxy && !sameChatBackend) return send(input, init, ...rest);
+  if (sameChatBackend) {
+   // Never overwrite the browser's Basic Auth header on SillyTavern's native backend routes,
+   // and keep a plain header object so callers inspecting init.headers['X-CSRF-Token'] work cleanly.
+   const merged = {};
+   const put = src => {
+    if (!src) return;
+    if (typeof Headers !== 'undefined' && src instanceof Headers) {
+     for (const [k, v] of src.entries()) if (k.toLowerCase() !== 'authorization') merged[k] = v;
+    } else if (Array.isArray(src)) {
+     for (const [k, v] of src) if (String(k).toLowerCase() !== 'authorization') merged[k] = v;
+    } else if (typeof src === 'object') {
+     for (const [k, v] of Object.entries(src)) if (k.toLowerCase() !== 'authorization') merged[k] = v;
+    }
+   };
+   put(tavernHeaders?.());
+   put(init.headers);
+   return Promise.resolve(send(input, {...init, credentials: 'same-origin', headers: merged}, ...rest));
+  }
   const headers = new Headers(init.headers);
   for (const [key, value] of new Headers(tavernHeaders?.()).entries()) if (!headers.has(key)) headers.set(key, value);
   // A tavern behind Basic login (common on cloud taverns) needs the browser's own Authorization on every request: a

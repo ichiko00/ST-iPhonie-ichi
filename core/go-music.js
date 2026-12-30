@@ -5,6 +5,7 @@
 // song the backend finds it on another one (/switch). The logins (扫码 or a pasted Cookie) are kept by the backend: the
 // phone sends a Cookie on to it and asks which platforms are logged in, never keeping or showing one.
 // No address ships here: the user types where their backend is. No DOM here.
+import {redactSecrets} from './secrets.js';
 
 export const GO_MUSIC = 'go-music';
 /** The platforms by the backend's own names, as the phone calls them. */
@@ -17,17 +18,21 @@ export const GO_LOGINS = Object.freeze([
   {id: 'bilibili', name: 'B 站', qr: ['bilibili']},
   {id: 'soda', name: '汽水音乐', qr: []}
 ]);
-export const GO_QR_NAMES = Object.freeze({netease: '用网易云音乐扫', qq: '用 QQ 扫', qq_wx: '用微信扫', kugou: '用酷狗音乐扫', bilibili: '用哔哩哔哩扫'});
+export function goLoginMethods(ways) {
+  if (!Array.isArray(ways)) return GO_LOGINS;
+  return GO_LOGINS.map(row => ({...row, qr:(row.id === 'soda' ? ['soda'] : row.qr).filter(key => ways.includes(key))}));
+}
+export const GO_QR_NAMES = Object.freeze({soda:'按音源提示扫描', netease: '用网易云音乐扫', qq: '用 QQ 扫', qq_wx: '用微信扫', kugou: '用酷狗音乐扫', bilibili: '用哔哩哔哩扫'});
 /** The platforms whose own playlists (我喜欢, made, kept) the backend reads once logged in. */
 export const GO_ACCOUNT_LISTS = Object.freeze(['qq', 'netease', 'kugou']);
-export const GO_LIMITS = Object.freeze({songs: 1000, lists: 200});
+export const GO_LIMITS = Object.freeze({songs: 5000, lists: 200});
 export const isGoMusic = source => source?.kind === GO_MUSIC;
 
 const clip = (value, max) => String(value ?? '').slice(0, max);
 /** The address as kept: http(s), without a trailing slash or the /api/v1 (or /swagger…) part someone pasted with it. */
 export function goBase(value) {
   const text = clip(value, 300).trim().replace(/[#?].*$/, '').replace(/\/+$/, '').replace(/\/(?:api\/v1|swagger)(?:\/.*)?$/i, '').replace(/\/+$/, '');
-  return /^https?:\/\/[^\s/]+/i.test(text) ? text : '';
+  return /^(?:https?:\/\/[^\s/]+(?:\/[^\s]*)?|\/(?!\/)[^\s]+)$/i.test(text) ? text : '';
 }
 const query = params => Object.entries(params).flatMap(([k, v]) => v === undefined || v === null || v === '' ? [] : (Array.isArray(v) ? v : [v]).map(x => `${k}=${encodeURIComponent(x)}`)).join('&');
 /** An address of the backend: its REST API under /api/v1. */
@@ -37,7 +42,7 @@ export function goUrl(base, path, params = {}) { const q = query(params); return
  *  platform's own fields and its length — what the backend needs to play it again. An album or a playlist the same. */
 export function goId(item) {
   const extra = item?.extra && typeof item.extra === 'object' && !Array.isArray(item.extra) && Object.keys(item.extra).length ? item.extra : null;
-  return JSON.stringify({p: clip(item?.source, 30), i: clip(item?.id, 200), ...(extra ? {e: extra} : {}), ...(Number(item?.duration) > 0 ? {d: Math.round(Number(item.duration))} : {})});
+  return JSON.stringify({p: clip(item?.source, 30).trim(), i: clip(item?.id, 200).trim(), ...(extra ? {e: extra} : {}), ...(Number(item?.duration) > 0 ? {d: Math.round(Number(item.duration))} : {})});
 }
 export function readGoId(id) {
   try {
@@ -52,24 +57,43 @@ export function goSongParams(song, hint = {}) {
   return {id: song.id, source: song.platform, name: hint.title || '', artist: hint.artist || '', duration: song.duration || '', extra: song.extra ? JSON.stringify(song.extra) : ''};
 }
 
+export function goErrorDetail(json) {
+  const detail = [json?.msg, json?.message, json?.error?.message, json?.error].find(value => typeof value === 'string' && value.trim());
+  return clip(redactSecrets(detail).replace(/\s+/g, ' ').trim(), 200);
+}
 /** The data of a {code, msg, data} answer; a code other than 200 says why. */
 export function goData(json) {
   if (json && typeof json === 'object' && !Array.isArray(json) && 'code' in json) {
-    if (Number(json.code) !== 200) throw Error(clip(json.msg || `后端回答 ${json.code}`, 200));
+    if (Number(json.code) !== 200) {
+      const status = Number(json.code), detail = goErrorDetail(json);
+      throw Object.assign(Error([Number.isInteger(status) ? `后端错误 ${status}` : '后端返回错误', detail].filter(Boolean).join(' · ')), {status});
+    }
     return json.data;
   }
   return json;
 }
+export const goItem = x => (typeof x?.id === 'string' || Number.isFinite(x?.id)) && String(x.id).trim()
+  && typeof x.source === 'string' && x.source.trim().length > 0;
+const namedItem = x => goItem(x) && typeof x.name === 'string' && x.name.trim();
+/** Unified search returns the named array, or null when its Go slice is empty. */
+export function goSearchList(data, key) {
+  const list = Array.isArray(data) ? data : data?.[key];
+  if (list === null) return [];
+  if (!Array.isArray(list) || (list.length && !list.some(namedItem))) {
+    throw Error('Go Music 的搜索结果格式不兼容，请检查音源地址和 Go Music 版本');
+  }
+  return list;
+}
 const platformName = id => GO_PLATFORMS[id] || clip(id, 30);
 /** Songs of an answer as the music app lists them (the platform as where it was found). */
 export function goSongs(source, list, max = GO_LIMITS.songs) {
-  return (Array.isArray(list) ? list : []).filter(x => x && x.id !== undefined && x.id !== '' && String(x.name || '').trim()).slice(0, max).map(x => ({
-    source: source.id, sourceName: platformName(x.source), id: goId(x), title: clip(x.name, 200).trim(), artist: clip(x.artist, 200).trim(), platform: clip(x.source, 30)
+  return (Array.isArray(list) ? list : []).filter(namedItem).slice(0, max).map(x => ({
+    source: source.id, sourceName: platformName(x.source), id: goId(x), title: clip(x.name, 200).trim(), artist: clip(x.artist, 200).trim(), platform: clip(x.source, 30).trim()
   }));
 }
 /** Albums or playlists of an answer as the music app lists them. */
 export function goGroups(source, list, kind) {
-  return (Array.isArray(list) ? list : []).filter(x => x && x.id !== undefined && x.id !== '' && String(x.name || '').trim()).slice(0, GO_LIMITS.lists).map(x => ({
+  return (Array.isArray(list) ? list : []).filter(namedItem).slice(0, GO_LIMITS.lists).map(x => ({
     source: source.id, sourceName: platformName(x.source), kind, id: goId({source: x.source, id: String(x.id), extra: x.extra}), name: clip(x.name, 200).trim(),
     artist: clip(x.creator || x.artist || '', 200).trim(), count: Number(x.track_count) || 0, platform: clip(x.source, 30)
   }));

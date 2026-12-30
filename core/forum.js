@@ -13,6 +13,11 @@ import {promptText} from './prompt-rules.js';
 import {isPlaceholderRole} from './protocol.js';
 
 export const FORUM_LIMITS = Object.freeze({posts: 200, replies: 80, perRefresh: 5, hot: 8, title: 60, text: 2000, reply: 500});
+export const defaultForum = () => ({auto:false,every:8,dailyMax:4,images:true});
+export function normalizeForum(value={}) {
+  const count=(v,min,max,base)=>Number.isFinite(v)?Math.max(min,Math.min(max,Math.round(v))):base;
+  return {auto:value?.auto===true,every:count(value?.every,1,100,8),dailyMax:count(value?.dailyMax,1,30,4),images:value?.images!==false};
+}
 
 const fill = (template, values) => String(template).replace(/\{\{(.+?)\}\}/g, (m, key) => values[key.trim()] ?? m);
 const who = (name, user) => name === 'me' ? user : name;
@@ -21,12 +26,24 @@ const person = value => clip(value, 30).replace(/[|｜]/g, '').trim();
 
 /** A post as the model reads it: author, title, text and the replies under it. label: the name shown for someone. */
 export function postLines(post, user, max = 30, label = name => who(name, user)) {
-  const lines = [`${label(post.author)}｜${post.title || '（无标题）'}｜${post.text}`];
+  const lines = [`${label(post.author)}｜${post.title || '（无标题）'}｜${post.text}${post.photoId || post.imageTags ? '（配了图）' : ''}`];
   for (const r of (post.replies || []).slice(-max)) lines.push(`  ${label(r.from)}${r.to ? ' 回复 ' + label(r.to) : ''}：${r.text}`);
   return lines.join('\n');
 }
 /** How someone shows on the board: the user's 网名 for 'me', a character's 网名, or the name itself. */
 export const screenName = (handles = {}, user = '我') => name => name === 'me' ? handles.me || user : handles[name] || name;
+
+/**
+ * A 网名's picture (0.9.47): its first character on a soft colour that the name always gets — no one's own picture, so
+ * no one is known by it. (0.9.43 drew a pattern; the user found those ugly.)
+ */
+export function forumAvatar(handle) {
+  let seed = 2166136261;
+  for (const ch of String(handle)) seed = Math.imul(seed ^ ch.codePointAt(0), 16777619) >>> 0;
+  const hue = seed % 360, first = [...String(handle).trim()][0] || '?';
+  const glyph = first.replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;'})[c]);
+  return 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="32" fill="hsl(${hue} 52% 86%)"/><text x="32" y="33" text-anchor="middle" dominant-baseline="central" font-family="PingFang SC,Hiragino Sans GB,Microsoft YaHei,Noto Sans CJK SC,sans-serif" font-size="28" font-weight="700" fill="hsl(${hue} 42% 30%)">${glyph}</text></svg>`);
+}
 
 /** Bounded public feed for phone replies; callers apply the chat's card partition before passing posts. */
 export function forumContext(posts, user = '我', handles = {}) {
@@ -38,21 +55,21 @@ export function forumContext(posts, user = '我', handles = {}) {
  * 'react': replies to the user's new post; 'reply': answers to the user's reply. people: [{name, persona, card}].
  */
 
-export function buildForumRequest({prompts = {}, preset, mode = 'posts', people, story = [], user = '我', userPersona = '', recent = [], hot = [], post = null, reply = null, lore = '', earlier = '', handles = {}}) {
+export function buildForumRequest({prompts = {}, preset, mode = 'posts', people, story = [], user = '我', userPersona = '', recent = [], hot = [], post = null, reply = null, lore = '', earlier = '', handles = {}, images = true}) {
   const label = screenName(handles, user), missing = people.filter(p => !handles[p.name]).map(p => p.name);
   const rules = preset.entries.filter(e => e.enabled && e.text.trim() && (e.use || []).includes('forum')).map(e => fill(e.text, {'用户': user}));
   const now = {'刷新': mode === 'posts', '回应': mode === 'react'};
   const system = promptText(prompts, 'forum', 'system', {...now, '预设规则': rules.join('\n\n'), '用户': user,
-    '论坛里的角色': people.map(p => `- ${handles[p.name] ? `网名「${handles[p.name]}」，其实是${p.name}` : p.name}：${(p.persona || p.card || '').trim() || '（没有资料，按剧情里的表现来）'}`).join('\n'),
+    '论坛里的角色': '【仅供作者分配角色，以下身份映射不是论坛公开信息】\n任何角色只能看到帖子里的网名，不能凭这份映射识别他人或用户；仅当剧情明确写过身份公开，才知道真实身份。不得在回复中泄露映射。\n' + people.map(p => `- ${handles[p.name] ? `网名「${handles[p.name]}」（私有角色资料：${p.name}）` : p.name}：${(p.persona || p.card || '').trim() || '（没有资料，按剧情里的表现来）'}`).join('\n') + '\n【私有角色资料结束】',
     '世界书': lore.trim(), '用户设定': userPersona.trim(), '更早的剧情': earlier.trim(), '最近的剧情': story.map(s => `${s.name}：${s.text}`).join('\n'),
     '热搜': mode === 'posts' ? hot.join('\n') : '', '最近的帖子': mode === 'posts' ? recent.map(p => `${label(p.author)}｜${p.title}`).join('\n') : '',
-    '我的网名': label('me'), '没网名的人': missing.join('、')});
-  const ask = promptText(prompts, 'forum', 'ask', {...now, '用户': user, '帖子数': preset.posts + 1, '我的网名': label('me'),
+    '我的网名': label('me'), '没网名的人': missing.join('、'), '出图': images});
+  const ask = promptText(prompts, 'forum', 'ask', {...now, '用户': user, '帖子数': Math.min(preset.posts + 1, FORUM_LIMITS.perRefresh), '我的网名': label('me'),
     '帖子': mode === 'posts' ? '' : postLines(post, user, 30, label), '回复': mode === 'reply' ? reply.text : '', '回复谁': mode === 'reply' && reply.to ? label(reply.to) : ''});
   return [{role: 'system', content: system}, {role: 'user', content: ask}];
 }
 
-const LINE = /^\s*(?:[-*•]\s*)?[【\[]\s*(热搜|帖子|回复|评论|网名)\s*[】\]]\s*(.*)$/;
+const LINE = /^\s*(?:[-*•]\s*)?[【\[]\s*(热搜|帖子|配图|回复|评论|网名)\s*[】\]]\s*(.*)$/;
 const SAID = /^([^:：\n]{1,30}?)\s*(?:回复\s*([^:：\n]{1,30}?))?\s*[:：]\s*(.+)$/;
 const clean = s => String(s).replace(/<[^>]+>/g, '').trim().replace(/^[「“"](.*)[」”"]$/s, '$1').trim();
 
@@ -88,8 +105,10 @@ export function parseForum(reply, {user = '我', mode = 'posts', handles = {}} =
       if (parts.length === 2) parts = [parts[0], '', parts[1]];
       const author = real(person(parts[0].replace(/[:：]$/, ''))), title = clean(parts[1]).slice(0, FORUM_LIMITS.title), text = clean(parts.slice(2).join('｜')).slice(0, FORUM_LIMITS.text);
       if (isUser(author) || !text) continue;
-      post = {author, title, text, replies: []};
+      post = {author, title, text, imageTags: '', replies: []};
       out.posts.push(post);
+    } else if (kind === '配图') {
+      if (post && !post.imageTags) post.imageTags = clean(rest).replace(/[\u4e00-\u9fff]+/g, ' ').split(/[,，]/).map(t => t.replace(/\s+/g, ' ').trim()).filter(Boolean).join(', ').slice(0, 600);
     } else {
       const s = rest.match(SAID), from = s && real(person(s[1]));
       if (!from || isUser(from)) continue;
@@ -103,11 +122,18 @@ export function parseForum(reply, {user = '我', mode = 'posts', handles = {}} =
 /** A post as it is stored. heat: how many have looked (shown as 热度), made up from its replies and likes. */
 export function cleanPost(p, id, at, newId) {
   const author = person(p?.author), title = clip(p?.title, FORUM_LIMITS.title).trim(), text = clip(p?.text, FORUM_LIMITS.text).trim();
+  const photoId = typeof p?.photoId === 'string' && p.photoId.trim() ? clip(p.photoId.trim(), 120) : '';
   if (!author) throw Error('帖子缺少作者');
-  if (!text) throw Error('帖子内容为空');
+  if (!text && !photoId) throw Error('帖子内容为空');
   const replies = (Array.isArray(p.replies) ? p.replies : []).slice(-FORUM_LIMITS.replies).map((r, i) => cleanReply(r, r?.id || newId(), Number.isFinite(r?.at) ? r.at : at + i + 1));
-  return {id, kind: 'forum', author, title, text, at, source: ['auto', 'me'].includes(p.source) ? p.source : 'auto',
-    likes: Math.max(0, Math.round(Number(p.likes) || 0)), liked: p.liked === true, heat: Math.max(0, Math.round(Number(p.heat) || 0)), replies, ...(p.space ? {space: clip(p.space, 300)} : {}), ...(p.save ? {save: clip(p.save, 400)} : {})};
+  const imageTags = typeof p?.imageTags === 'string' && p.imageTags.trim() ? clip(p.imageTags.trim(), 600) : '';
+  const imageVersions = [...new Set([...(Array.isArray(p?.imageVersions) ? p.imageVersions : []), photoId].filter(v => typeof v === 'string' && v.trim()))].slice(-100);
+  const imageState = ['waiting', 'done', 'failed'].includes(p?.imageState) ? p.imageState : '';
+  const imageNote = typeof p?.imageNote === 'string' && p.imageNote.trim() ? clip(p.imageNote.trim(), 200) : '';
+  return {id, kind: 'forum', author, title, text, at, source: ['auto', 'me'].includes(p.source) ? p.source : 'auto', ...(typeof p.autoBatch==='string'&&p.autoBatch?{autoBatch:clip(p.autoBatch,80)}:{}),
+    likes: Math.max(0, Math.round(Number(p.likes) || 0)), liked: p.liked === true, heat: Math.max(0, Math.round(Number(p.heat) || 0)), replies,
+    ...(photoId ? {photoId} : {}), ...(imageTags ? {imageTags} : {}), ...(imageVersions.length ? {imageVersions} : {}), ...(imageState ? {imageState} : {}), ...(imageNote ? {imageNote} : {}), ...(p?.imageRemoved ? {imageRemoved: true} : {}),
+    ...(p.space ? {space: clip(p.space, 300)} : {}), ...(p.save ? {save: clip(p.save, 400)} : {})};
 }
 export function cleanReply(r, id, at) {
   const from = person(r?.from), said = clip(r?.text, FORUM_LIMITS.reply).trim();

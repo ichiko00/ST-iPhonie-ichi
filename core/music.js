@@ -5,6 +5,8 @@
 // A source is two web addresses the user fills in: one that searches ({{query}}) and one that gives a playable link for
 // a song id ({{id}}), plus where in their JSON answers the list, the id, the title, the artist and the link are (dotted
 // paths such as data.list or data.url). A lyrics address is optional.
+export const heardTrack = s => ({title: s.title, artist: s.artist, rowId: s.id, ...(s.lyric ? {lyric: s.lyric} : {}), ...(s.source && s.songId ? {origin: 'source', source: s.source, songId: s.songId} : {})});
+
 import {promptText} from './prompt-rules.js';
 import {normalizeSongForm, normalizeSing} from './song.js';
 import {GO_MUSIC, GO_PLATFORMS, goBase, isGoMusic} from './go-music.js';
@@ -41,7 +43,7 @@ const OLD_RULES = [[...RULE_STEPS, '最近放过：{{最近}}'].join('\n')];
 const sameRule = (a, b) => String(a).replace(/\r\n?/g, '\n').trim() === String(b).trim();
 
 export function defaultMusic() {
-  return {bgm: 'off', rule: DEFAULT_BGM_RULE, volume: 0.6, duck: true, share: true, mode: 'order', taste: true, sources: [], writing: normalizeSongForm(), sing: normalizeSing()};
+  return {bgm: 'off', bgmTagMode: 'inline', rule: DEFAULT_BGM_RULE, volume: 0.6, duck: true, share: true, mode: 'order', taste: true, sources: [], writing: normalizeSongForm(), sing: normalizeSing()};
 }
 const clip = (value, max) => String(value ?? '').slice(0, max);
 const path = value => clip(value, 120).trim().replace(/[^\w.$[\]-]/g, '');
@@ -111,11 +113,12 @@ export function normalizeMusic(value) {
   const seen = new Set();
   return {
     bgm: BGM_MODES.includes(value.bgm) ? value.bgm : base.bgm,
+    bgmTagMode: value.bgmTagMode === 'separate' ? 'separate' : 'inline',
     rule: typeof value.rule === 'string' && value.rule.trim() && !OLD_RULES.some(r => sameRule(value.rule, r)) ? clip(value.rule, MUSIC_LIMITS.rule) : base.rule,
     volume: Number.isFinite(Number(value.volume)) ? Math.min(1, Math.max(0, Number(value.volume))) : base.volume,
     duck: value.duck !== false, share: value.share !== false,
     mode: PLAY_MODES.includes(value.mode) ? value.mode : base.mode, taste: value.taste !== false,
-    sources: sources.map(s => seen.has(s.id) ? {...s, id: s.id + '-' + seen.size} : s).filter(s => seen.add(s.id)),
+    sources: sources.map(s => { let id = s.id, n = 1; while (seen.has(id) || id !== s.id && sources.some(x => x.id === id)) id = s.id.slice(0, 60) + '-' + n++; seen.add(id); return id === s.id ? s : {...s, id}; }),
     writing: normalizeSongForm(value.writing), sing: normalizeSing(value.sing)
   };
 }
@@ -254,13 +257,24 @@ export const SELF_HOSTED = Object.freeze([
 /** LRC text as [{at (seconds), text}], in time order; plain lyrics give none. */
 export function parseLyrics(text) {
   const out = [];
-  for (const line of String(text ?? '').split(/\r?\n/)) {
-    const stamps = [...line.matchAll(/\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]/g)];
-    if (!stamps.length) continue;
-    const words = line.replace(/\[[^\]]*\]/g, '').trim();
-    for (const s of stamps) out.push({at: Number(s[1]) * 60 + Number(s[2].replace(':', '.')), text: words});
+  for (const line of String(text ?? '').split(/\r\n?|\n/)) {
+    // Only leading timestamps repeat a line (e.g. a chorus). Inline and trailing
+    // timestamps mark words within it, not additional copies of the whole line.
+    const prefix = line.match(/^(?:\s*\[[^\]]*\])+/)?.[0];
+    if (!prefix) continue;
+    const words = line.slice(prefix.length).replace(/\[[^\]]*\]|<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g, '').trim();
+    for (const s of prefix.matchAll(/\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]/g)) {
+      out.push({at: Number(s[1]) * 60 + Number(s[2].replace(':', '.')), text: words});
+    }
   }
-  return out.filter(l => Number.isFinite(l.at)).sort((a, b) => a.at - b.at);
+  // Some sources repeat identical entries. Keep translations and later repetitions.
+  const seen = new Set();
+  return out.sort((a, b) => a.at - b.at).filter((line, i, lines) => {
+    if (!i || lines[i - 1].at !== line.at) seen.clear();
+    if (seen.has(line.text)) return false;
+    seen.add(line.text);
+    return true;
+  });
 }
 /** The lyric line playing at `seconds` (index, or -1 before the first). */
 export const lyricAt = (lines, seconds) => { let i = -1; for (let k = 0; k < lines.length && lines[k].at <= seconds + 0.2; k++) i = k; return i; };
@@ -320,7 +334,7 @@ export function listeningNote(track, user = '我', prompts = {}) {
 }
 
 // ---------- Matching ----------
-const loose = value => String(value ?? '').toLowerCase().normalize('NFKC').replace(/[\s\p{P}\p{S}]/gu, '').replace(/(?:feat|ft)\..*$/i, '');
+const loose = value => String(value ?? '').toLowerCase().normalize('NFKC').replace(/(?:^|\s+|[(（\[]\s*)(?:feat|ft)\..*$/i, '').replace(/[\s\p{P}\p{S}]/gu, '');
 /** How well a song matches what was asked (0 none … 3 title and artist). */
 export function matchScore(song, want) {
   const t = loose(song.title), w = loose(want.title);

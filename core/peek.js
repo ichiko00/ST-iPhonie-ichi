@@ -18,6 +18,32 @@
 import {promptText} from './prompt-rules.js';
 import {messageLine} from './chat.js';
 import {songOf} from './music.js';
+import {findRoute, roleStore} from './routes.js';
+
+/** Existing two-party chats are authoritative; names are resolved in the current card's role view. */
+export function sharedPeekChats(name, snapshots, routes = []) {
+  const canonical = n => findRoute(routes, n)?.name || n;
+  const owner = canonical(name), seen = new Map();
+  snapshots = snapshots.filter(p => !p.ownerKey || p.ownerKey === (roleStore(findRoute(routes, p.name)) || canonical(p.name)));
+  for (const snap of [...snapshots].sort((a, b) => a.at - b.at)) {
+    const who = canonical(snap.name), key = roleStore(findRoute(routes, who)) || who;
+    if (snap.ownerKey && snap.ownerKey !== key) continue;
+    for (const chat of snap.chats || []) {
+      const other = canonical(chat.with);
+      if (chat.withKey && chat.withKey !== (roleStore(findRoute(routes, other)) || other)) continue;
+      if (who !== owner && other !== owner) continue;
+      if (who === owner && !snapshots.some(p => canonical(p.name) === other)) continue;
+      const partner = who === owner ? other : who;
+      if (partner === owner || seen.has(partner)) continue;
+      seen.set(partner, {with: partner, withKey: roleStore(findRoute(routes, partner)) || partner, lines: chat.lines.map(l => ({...l, from: canonical(l.from)}))});
+    }
+  }
+  return [...seen.values()];
+}
+
+export function keepSharedPeek(found, shared) {
+  return {...found, chats: [...shared, ...(found.chats || []).filter(c => !shared.some(s => s.with === c.with))]};
+}
 
 export const PEEK_LIMITS = Object.freeze({chats: 5, lines: 24, searches: 12, notes: 5, photos: 9, cart: 8, calls: 10, events: 6, songs: 10, knows: 10, text: 600});
 
@@ -40,14 +66,14 @@ export function buildPeekRequest({prompts = {}, preset, person, story = [], user
   const system = promptText(prompts, 'peek', 'system', {'预设规则': rules.join('\n\n'), '用户': user, '主人': name,
     '主人资料': (person.persona || person.card || '').trim() || '（没有资料，按剧情里的表现来）',
     '世界书': lore.trim(), '用户设定': userPersona.trim(), '更早的剧情': earlier.trim(), '最近的剧情': said.map(s => `${s.name}：${s.text}`).join('\n'),
-    '记忆': memory.trim(), '上次': before ? peekSummary(before) : '', '聊天记录': history.map(m => messageLine(m, user)).filter(Boolean).join('\n'), '出图': images});
+    '记忆': memory.trim(), '上次': before ? peekSummary(before, user) : '', '聊天记录': history.map(m => messageLine(m, user)).filter(Boolean).join('\n'), '出图': images});
   const ask = promptText(prompts, 'peek', 'ask', {'用户': user, '主人': name, '上次': !!before});
   return [{role: 'system', content: system}, {role: 'user', content: ask}];
 }
 /** The phone as last seen, short, for 接着上次看. */
-export function peekSummary(p) {
+export function peekSummary(p, user = '我') {
   const out = [];
-  for (const c of p.chats || []) out.push(`【聊天】${c.with}（最近几句）\n${c.lines.slice(-6).map(l => `${l.from}：${l.text}`).join('\n')}`);
+  for (const c of p.chats || []) out.push(`【聊天】${c.with}（最近几句）\n${c.lines.slice(-6).map(l => `${l.from === 'me' ? user : l.from}：${l.text}`).join('\n')}`);
   if (p.searches?.length) out.push(`【搜索】${p.searches.join('；')}`);
   for (const n of p.notes || []) out.push(`【备忘录】${n.title}｜${n.text.slice(0, 120)}`);
   if (p.photos?.length) out.push(`【相册】${p.photos.map(x => x.text).join('；')}`);
@@ -70,7 +96,7 @@ export function mergePeek(old, found) {
     const at = chats.findIndex(x => x.with === c.with);
     const lines = at >= 0 ? [...chats[at].lines, ...c.lines].slice(-PEEK_LIMITS.lines) : c.lines;
     if (at >= 0) chats.splice(at, 1);
-    chats.unshift({with: c.with, lines});
+    chats.unshift({...c, lines});
   }
   const searches = [...new Set([...(found.searches || []), ...(old.searches || [])])].slice(0, PEEK_LIMITS.searches);
   const notes = [...(found.notes || []), ...(old.notes || []).filter(n => !(found.notes || []).some(x => x.title && x.title === n.title))].slice(0, PEEK_LIMITS.notes);
@@ -153,8 +179,10 @@ export function parsePeek(reply, {name, user = '我'} = {}) {
 export const peekId = (name, space = '') => 'peek:' + (space ? space + ':' : '') + name;
 /** A picture as it is stored: its description, (when it can be drawn) its tags, the drawn picture and how drawing went. */
 function cleanPicture(x) {
-  const photo = {text: clip(x.text, 200).trim(), tags: clip(x.tags, 600).trim()};
+  const photo = {text: clip(x.text, 200).trim(), tags: clip(x.tags, 6000).trim()};
   if (x.photoId) photo.photoId = clip(x.photoId, 512);
+  const versions=[...new Set([...(Array.isArray(x.imageVersions)?x.imageVersions:[]),x.photoId].filter(v=>typeof v==='string' && v.trim()).map(v=>clip(v,512)))].slice(-100);
+  if(versions.length)photo.imageVersions=versions;
   if (['waiting', 'done', 'failed'].includes(x.state)) photo.state = x.state;
   if (x.note) photo.note = clip(x.note, 200);
   return photo;
@@ -163,7 +191,7 @@ function cleanPicture(x) {
 export function cleanPeek(p, at) {
   const name = short(p?.name);
   if (!name) throw Error('不知道是谁的手机');
-  const chats = (Array.isArray(p.chats) ? p.chats : []).slice(0, PEEK_LIMITS.chats).map(c => ({with: short(c?.with),
+  const chats = (Array.isArray(p.chats) ? p.chats : []).slice(0, 200).map(c => ({with: short(c?.with), ...(c?.withKey ? {withKey: clip(c.withKey, 100)} : {}),
     lines: (Array.isArray(c?.lines) ? c.lines : []).slice(0, PEEK_LIMITS.lines).map(l => ({from: short(l?.from), text: clip(l?.text, PEEK_LIMITS.text).trim()})).filter(l => l.from && l.text)})).filter(c => c.with && c.lines.length);
   const list = (value, max, size) => (Array.isArray(value) ? value : []).map(x => clip(x, size).trim()).filter(Boolean).slice(0, max);
   const notes = (Array.isArray(p.notes) ? p.notes : []).slice(0, PEEK_LIMITS.notes).map(n => ({title: clip(n?.title, 40).trim(), text: clip(n?.text, PEEK_LIMITS.text).trim()})).filter(n => n.text);
@@ -175,6 +203,7 @@ export function cleanPeek(p, at) {
   const songs = (Array.isArray(p.songs) ? p.songs : []).slice(0, PEEK_LIMITS.songs).map(s => ({title: clip(s?.title, 120).trim(), artist: clip(s?.artist, 120).trim()})).filter(s => s.title);
   const space = clip(p.space, 300);
   const out = {id: peekId(name, space), kind: 'peek', name, at, chats, searches: list(p.searches, PEEK_LIMITS.searches, 100), notes, photos, cart, calls, events, songs, ...(wall?.text ? {wallpaper: wall} : {}), ...(space ? {space} : {})};
+  if (p.ownerKey) out.ownerKey = clip(p.ownerKey, 100);
   if (!chats.length && !out.searches.length && !notes.length && !out.photos.length && !cart.length && !calls.length && !events.length && !songs.length) throw Error(`没看到${name}手机里的东西，可以再试一次`);
   return out;
 }

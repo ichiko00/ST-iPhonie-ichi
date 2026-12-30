@@ -1,3 +1,4 @@
+/* Mixing fallbacks follow their original rule under @supports not, preserving cascade and shorthand order. */
 /* The drawing app's NovelAI tools: the 参考图 tab (ui/draw-refs.js), the tools under the picture and 导演工具 (ui/draw.js),
    and the brush for 局部重绘 (ui/draw-images.js). */
 /* 用这张图继续: one line under the picture, a grid of tiles when opened */
@@ -50,6 +51,44 @@
 .ref-title small{color:var(--ink2);font-size:12px}
 .ref-kinds{margin:0 0 4px}
 .ref-kinds button{font-size:11.5px;padding:6px 2px;white-space:nowrap}
+.ref-director,.ref-base-card{grid-template-columns:minmax(0,1fr);gap:12px;padding:12px}
+.ref-card-head{display:grid;grid-template-columns:48px minmax(0,1fr) auto;gap:10px;align-items:center}
+.ref-director .ref-card-head .ref-thumb{width:48px;aspect-ratio:1;border-radius:10px}
+.ref-base-card .ref-card-head{grid-template-columns:56px minmax(0,1fr) auto}
+.ref-base-card .ref-title{display:grid;gap:2px;margin:0}
+.ref-base-card .ref-main{grid-template-columns:minmax(0,1fr);gap:8px}
+.ref-base-card .slider{margin-inline:0}
+.ref-base-card .ref-actions .secondary{flex:1 1 130px;min-width:0;white-space:normal;text-align:center}
+.ref-base-card .ref-actions .icon,.ref-base-card .setting-row .switch{flex-shrink:0}
+.ref-director-caption{display:grid;gap:3px;justify-items:start;text-align:left}
+.ref-director-caption label{display:flex;align-items:center;gap:6px;color:var(--ink2);font-size:12px}
+.ref-director-caption .switch{scale:.8;transform-origin:left center;margin:0}
+.ref-remove{display:grid;place-items:center;width:36px;height:36px;padding:0;border:0;border-radius:12px;background:var(--card);color:var(--ink2)}
+.ref-remove .icon{width:18px;height:18px}
+.ref-remove:hover{color:var(--danger);background:var(--danger-soft)}
+.ref-director .ref-main{gap:8px}
+.ref-director .ref-kinds{margin:0}
+.ref-director .ref-kinds button{min-width:0;padding:7px 2px}
+.ref-kinds-v5{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) minmax(0,1.5fr) minmax(0,1fr)}
+.ref-kinds:not(.ref-kinds-v5) button[data-kind=both]{flex:1.35}
+.ref-director .meter-label output{font-variant-numeric:tabular-nums}
+.ref-director .meter-label span{display:inline-flex;align-items:center;gap:4px}
+.ref-outfit{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;font-weight:600}
+.ref-outfit .switch{flex-shrink:0;margin:0}
+.ref-zip{display:grid;gap:6px;margin-top:4px}
+.ref-zip-label{display:flex;align-items:center;gap:5px;color:var(--ink2);font-size:12px}
+.ref-zip-actions{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:8px}
+.ref-zip-actions>*{min-width:0;justify-content:center;text-align:center}
+.ref-zip-actions .icon{flex-shrink:0}
+.ref-base-tools{margin:0;gap:8px}
+.draw-result-actions{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:8px;margin:0 0 12px}
+.draw-result-actions [aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--accent)}
+.thumb[data-pinned]{position:relative}
+.thumb[data-pinned]::before{content:"";position:absolute;top:3px;left:3px;width:7px;height:7px;border-radius:50%;background:var(--accent);border:1px solid var(--card);z-index:1}
+.draw-comparison{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.draw-compare-picture{display:grid;align-content:start;gap:4px;min-width:0;padding:7px;border:1px solid var(--line);border-radius:14px;background:var(--card2);color:var(--ink);text-align:left}
+.draw-compare-picture img{width:100%;aspect-ratio:1;object-fit:contain;border-radius:8px;background:var(--card)}
+.draw-compare-picture small{color:var(--ink2);overflow-wrap:anywhere}
 .ref-actions{margin:2px 0 0;justify-content:flex-start;flex-wrap:wrap;gap:6px}
 .ref-actions .secondary{flex:1 1 100%;justify-content:center}
 .ref-actions .text-button{white-space:nowrap}
@@ -60,6 +99,27 @@
 .director-tools button,.emotion-chips button{padding:8px 13px;border-radius:999px;background:var(--card2);border:1.5px solid var(--line);font-size:14px;font-weight:600;color:var(--ink)}
 .emotion-chips button{padding:6px 11px;font-size:13px}
 .director-tools button[aria-pressed=true],.emotion-chips button[aria-pressed=true]{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-ink)}
+.director-tools button:disabled{opacity:.45}
+.draw-pixel-preview{display:grid;place-items:center;min-height:110px;padding:10px;border-radius:14px;background:var(--card2)}
+.draw-pixel-preview canvas{width:100%;height:220px;object-fit:contain;image-rendering:pixelated}
+.paint-base-footer{display:flex;justify-content:center;padding:8px 12px 12px;background:var(--card)}
+.paint-base-footer .primary{min-height:40px;width:min(100%,280px)}
+.draw-pose-preview{flex:none;display:grid;place-items:center;margin:0 18px;padding:6px;border:1px solid var(--line);border-radius:16px;background:var(--card2)}
+.draw-pose-preview canvas{display:block;width:auto;height:auto;max-width:100%;max-height:clamp(76px,22vh,220px);max-height:clamp(76px,22dvh,220px);background-position:center;background-size:100% 100%;border-radius:8px;touch-action:none;cursor:grab}
+.draw-pose-preview canvas:active{cursor:grabbing}
+.draw-pose-files{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:4px}
+.draw-pose-files .secondary{min-height:36px;padding:6px 12px}
+[data-pose-note]{margin:5px 0}
+.draw-pose-switch{margin:8px 0}
+.draw-pose-controls{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px 10px}
+.draw-pose-controls[hidden]{display:none}
+.draw-pose-wide.field{grid-column:1/-1;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:12px;margin:8px 0}
+.draw-pose-wide .select select{min-height:38px;padding-block:5px}
+.draw-pose-controls .field{margin:0}
+.draw-pose-controls .field>span:first-child{justify-content:space-between}
+.draw-pose-controls output,.draw-pixel-preview+label output{font-variant-numeric:tabular-nums;color:var(--ink2)}
+.draw-pose-footer{flex:none;display:flex;padding:8px 18px 14px;border-top:1px solid var(--line)}
+.draw-pose-footer button{flex:1}
 /* 局部重绘的笔刷 */
 .mask-editor{position:absolute;inset:0;z-index:60;display:flex;flex-direction:column;background:#0d0f14;color:#fff;animation:sheet-in .2s ease-out}
 .mask-editor header,.mask-editor footer{display:flex;align-items:center;gap:10px;padding:12px 14px}
@@ -94,9 +154,9 @@
 .char-body .word-mark{flex:1 1 0;align-self:flex-start}
 .word-mark-layer{position:absolute;inset:0;z-index:1;box-sizing:border-box;border:0 solid transparent;overflow:hidden;white-space:pre-wrap;overflow-wrap:break-word;color:transparent;pointer-events:none;user-select:none}
 .word-mark-layer span{border-radius:3px}
-.w-up.w1{background:color-mix(in srgb,#ff9f43 22%,transparent)}.w-up.w2{background:color-mix(in srgb,#ff9f43 36%,transparent)}.w-up.w3{background:color-mix(in srgb,#ff9f43 50%,transparent)}
-.w-down.w1{background:color-mix(in srgb,#4c9cf0 20%,transparent)}.w-down.w2{background:color-mix(in srgb,#4c9cf0 32%,transparent)}.w-down.w3{background:color-mix(in srgb,#4c9cf0 46%,transparent)}
-.w-neg{background:color-mix(in srgb,#e8505c 34%,transparent)}.w-rand{background:color-mix(in srgb,#a070e0 26%,transparent)}.w-chunk{background:color-mix(in srgb,#30b8a8 28%,transparent)}
+.w-up.w1{background:rgba(255,159,67,0.22)}.w-up.w2{background:rgba(255,159,67,0.36)}.w-up.w3{background:rgba(255,159,67,0.5)}
+.w-down.w1{background:rgba(76,156,240,0.2)}.w-down.w2{background:rgba(76,156,240,0.32)}.w-down.w3{background:rgba(76,156,240,0.46)}
+.w-neg{background:rgba(232,80,92,0.34)}.w-rand{background:rgba(160,112,224,0.26)}.w-chunk{background:rgba(48,184,168,0.28)}
 /* 随机提示词 */
 .random-card .row-heading{gap:6px}
 .random-card .row-heading strong{white-space:nowrap}
@@ -105,6 +165,7 @@
 .random-words b{color:var(--ink);font-weight:700}
 /* 站位画布的辅助线 */
 .pos-line{position:absolute;background:color-mix(in srgb,var(--ink) 30%,transparent);pointer-events:none}
+@supports not (color:color-mix(in srgb,#000,#fff)){.pos-line{position:absolute;background:rgba(128,128,128,0.3);pointer-events:none}}
 .pos-line.v{top:0;bottom:0;width:1px}.pos-line.h{left:0;right:0;height:1px}
 .pos-tools{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 10px}
 .pos-tools-all{justify-content:flex-end;margin-top:4px}
@@ -191,17 +252,24 @@
 .custom-report p{margin:0}
 .custom-report .hint{margin-top:4px;white-space:pre-line}
 .custom-report.good{background:color-mix(in srgb,var(--accent) 12%,var(--card2))}
+@supports not (color:color-mix(in srgb,#000,#fff)){.custom-report.good{background:var(--accent-soft)}}
 .custom-report.bad{background:color-mix(in srgb,var(--danger) 10%,var(--card2))}
+@supports not (color:color-mix(in srgb,#000,#fff)){.custom-report.bad{background:var(--danger-soft)}}
 .custom-report .grid-choices,.custom-report .actions{margin-top:8px}
+.custom-report .actions{flex-wrap:wrap;align-items:center}
+.custom-report .actions button{flex:1 1 auto;min-height:40px;white-space:nowrap}
+.custom-report .actions .text-button{flex:0 0 auto;padding:8px 10px}
+.custom-report code{overflow-wrap:anywhere;word-break:break-word}
 .custom-now{margin:-4px 0 12px}
 .custom-services{margin-bottom:6px}
 /* 画风列表：和图层一样的卡片，左边是效果图（没有图也是同样大小的格子，排起来整齐），在用的整行换颜色 */
-.style-picker .style-list .sw-row{border-top:0;padding-bottom:6px;content-visibility:auto;contain-intrinsic-size:auto 94px}
-.style-picker .style-list .sw-row.style-group{contain-intrinsic-size:auto 62px}
+.style-picker .style-list .sw-row{border-top:0;padding-bottom:6px;content-visibility:auto;contain-intrinsic-size:auto 88px}
+.style-picker .style-list .sw-row.style-group{contain-intrinsic-size:auto 68px}
 .style-picker .style-list.sorting .sw-row,.style-picker .style-list .sw-row.lifted{content-visibility:visible}
 .style-picker .style-list .sw-actions{bottom:6px}
 .style-picker .style-list .sw-main,.style-picker .style-list .sw-open .sw-main{border-radius:16px;background:var(--card)}
 .style-picker .style-list .sw-chosen .sw-main{background:color-mix(in srgb,var(--accent) 16%,var(--card))}
+@supports not (color:color-mix(in srgb,#000,#fff)){.style-picker .style-list .sw-chosen .sw-main{background:var(--accent-soft)}}
 .style-picker .style-group-inner .sw-row{margin-left:22px}
 .style-picker .style-group-inner .sw-body{padding-left:0}
 .style-picker .style-group-inner .sw-body::before{display:none}
@@ -217,7 +285,9 @@ button.style-cover:active{transform:scale(.94)}
 .style-on .style-row strong,.style-on .style-row small,.style-on .style-row small.style-params,.style-on .sw-more{color:var(--on-accent)}
 .style-on .style-row small{opacity:.8}
 .style-on .style-cover{background:color-mix(in srgb,var(--on-accent) 16%,transparent);color:var(--on-accent);box-shadow:none}
+@supports not (color:color-mix(in srgb,#000,#fff)){.style-on .style-cover{background:rgba(128,128,128,0.16);color:var(--on-accent);box-shadow:none}}
 .style-on .sw-check{border-color:color-mix(in srgb,var(--on-accent) 70%,transparent)}
+@supports not (color:color-mix(in srgb,#000,#fff)){.style-on .sw-check{border-color:var(--on-accent)}}
 .chip-cover{flex:none;width:20px;height:20px;border-radius:50%;object-fit:cover;object-position:50% 18%}
 /* 效果图的弹窗 */
 .cover-big{margin-bottom:12px;border-radius:16px;overflow:hidden;background:var(--card2)}

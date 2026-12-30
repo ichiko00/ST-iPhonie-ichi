@@ -24,6 +24,41 @@ const CHAR_HINT_KEY_RE = /(?:好感|信任|亲密|羁绊|情绪|心情|态度|�
 const QUEST_DONE_RE = /(?:完成|已完成|已了|已结束|达成|成功|done|completed|finished|cleared|resolved)/i;
 const QUEST_FAIL_RE = /(?:失败|失效|已失效|放弃|过期|failed|expired|abandoned|cancelled|canceled)/i;
 
+const PROMPT_NOISE_KEY_RE = /^(?:word_?count|char_?count|token_?count|字数|字数锁|字数要求|prompt|system_?prompt|jailbreak|nsfw|cot|thinking|thought_?chain|思维链|regex|format|rule|rules|instruction|instructions|output_?format|preset|预设|文风|style_?guide|writing_?style|author_?note|听酒|点歌|彩蛋|小剧场开关|开关|toggle|flag|debug|version|schema|config|settings)$/i;
+const PROMPT_NOISE_KEY_SUFFIX_RE = /(?:prompt|instruction|format|rule|regex|template|提示词|指令|格式要求|字数锁)$/i;
+const PROMPT_NOISE_TEXT_RE = /<\/?[a-z][\w-]{0,24}(?:\s[^>]*)?>|\{\{[^}]{1,40}\}\}|(?:不写入正文|不包代码块|杯外彩蛋|本章落幕后|根据要求生成|只写`|半角连字符|输出格式|严禁输出|请严格按照|代码块包裹|字数锁|字数控制在)/i;
+
+function isRecognizedRpgKey(key) {
+  const k = String(key || '').trim();
+  if (!k) return false;
+  return WORLD_TIME_RE.test(k)
+    || WORLD_WEATHER_RE.test(k)
+    || WORLD_LOC_RE.test(k)
+    || WORLD_CHAPTER_RE.test(k)
+    || WORLD_GROUP_RE.test(k)
+    || HERO_GROUP_RE.test(k)
+    || CHAR_GROUP_RE.test(k)
+    || ITEM_GROUP_RE.test(k)
+    || QUEST_GROUP_RE.test(k)
+    || PLACE_GROUP_RE.test(k)
+    || METER_KEY_RE.test(k)
+    || CURRENCY_KEY_RE.test(k)
+    || /^(?:穿着|衣着|服装|衣装|outfit|clothes|wearing)$/i.test(k);
+}
+
+export function isPromptNoiseVariable(key, rawVal) {
+  const k = String(key || '').trim();
+  if (!k) return true;
+  if (PROMPT_NOISE_KEY_RE.test(k) || PROMPT_NOISE_KEY_SUFFIX_RE.test(k)) return true;
+  const u = unwrapMvuValue(rawVal);
+  if (typeof u.value === 'string') {
+    const s = u.value.trim();
+    if (PROMPT_NOISE_TEXT_RE.test(s)) return true;
+    if (!isRecognizedRpgKey(k) && s.length > 90 && /[`[\]|｜<>]/.test(s)) return true;
+  }
+  return false;
+}
+
 /** Unwraps MVU [value, description] tuples and { value, description } leaves. */
 export function unwrapMvuValue(raw) {
   if (Array.isArray(raw)) {
@@ -87,13 +122,27 @@ function cleanEntries(obj) {
   return Object.entries(obj).filter(([k]) => k && !META_KEYS.has(k) && !k.startsWith('$') && !k.startsWith('__'));
 }
 
+function hasStructuredRpgSignal(entries) {
+  for (const [k, raw] of entries) {
+    if (isPromptNoiseVariable(k, raw)) continue;
+    if (isRecognizedRpgKey(k)) return true;
+    const u = unwrapMvuValue(raw);
+    if (u.isTuple || u.isLeaf) return true;
+    if (isPlainObject(u.value)) {
+      const sub = cleanEntries(u.value).filter(([sk, sv]) => !isPromptNoiseVariable(sk, sv));
+      if (sub.some(([sk]) => isRecognizedRpgKey(sk) || CHAR_HINT_KEY_RE.test(sk))) return true;
+    }
+  }
+  return false;
+}
+
 function pickStatData(variableSlot) {
   if (!isPlainObject(variableSlot)) return null;
   if (isPlainObject(variableSlot.stat_data)) return variableSlot.stat_data;
   if (isPlainObject(variableSlot.statData)) return variableSlot.statData;
-  const entries = cleanEntries(variableSlot);
-  if (!entries.length) return null;
-  return variableSlot;
+  const entries = cleanEntries(variableSlot).filter(([k, v]) => !isPromptNoiseVariable(k, v));
+  if (!entries.length || !hasStructuredRpgSignal(entries)) return null;
+  return Object.fromEntries(entries);
 }
 
 function messageVariablesAt(message) {
@@ -166,11 +215,37 @@ export function parseProseStatusBlock(text) {
   return found ? out : null;
 }
 
+const mvuExtractCache = new WeakMap();
+
 /** Extracts latest + previous variable snapshots from a SillyTavern chat array & chat_metadata. */
 export function extractMvuFromChat(chat = [], chatMetadata = null) {
   const list = Array.isArray(chat) ? chat : [];
+  const len = list.length;
+  const last0 = len > 0 ? list[len - 1] : null;
+  const last1 = len > 1 ? list[len - 2] : null;
+  const last2 = len > 2 ? list[len - 3] : null;
+  const metaVarsRef = isPlainObject(chatMetadata) ? (chatMetadata.variables || chatMetadata.stat_data || null) : null;
+  if (len >= 60) {
+    const cached = mvuExtractCache.get(list);
+    if (
+      cached
+      && cached.len === len
+      && cached.first === list[0]
+      && cached.last0 === last0
+      && cached.last1 === last1
+      && cached.last2 === last2
+      && cached.last0Mes === (last0?.mes || '')
+      && cached.last1Mes === (last1?.mes || '')
+      && cached.last0Vars === (last0?.variables || null)
+      && cached.last1Vars === (last1?.variables || null)
+      && cached.metaVarsRef === metaVarsRef
+      && (cached.floor < 0 || list[cached.floor]?.variables === cached.floorVarsRef)
+    ) {
+      return cached.result;
+    }
+  }
   let current = null, previous = null, floor = -1, prevFloor = -1, source = '';
-  for (let i = list.length - 1; i >= 0; i--) {
+  for (let i = len - 1; i >= 0; i--) {
     const data = messageVariablesAt(list[i]);
     if (!data) continue;
     if (!current) {
@@ -187,12 +262,12 @@ export function extractMvuFromChat(chat = [], chatMetadata = null) {
     const metaVars = pickStatData(chatMetadata.variables) || pickStatData(chatMetadata.stat_data);
     if (metaVars) {
       current = metaVars;
-      floor = Math.max(0, list.length - 1);
+      floor = Math.max(0, len - 1);
       source = 'mvu';
     }
   }
   if (!current) {
-    for (let i = list.length - 1, scanned = 0; i >= 0 && scanned < 40; i--) {
+    for (let i = len - 1, scanned = 0; i >= 0 && scanned < 40; i--) {
       const m = list[i];
       if (!m || m.is_user || m.is_system) continue;
       scanned++;
@@ -209,7 +284,25 @@ export function extractMvuFromChat(chat = [], chatMetadata = null) {
       }
     }
   }
-  return { current, previous, floor, prevFloor, source };
+  const result = { current, previous, floor, prevFloor, source };
+  if (len >= 60) {
+    mvuExtractCache.set(list, {
+      len,
+      first: list[0],
+      last0,
+      last1,
+      last2,
+      last0Mes: last0?.mes || '',
+      last1Mes: last1?.mes || '',
+      last0Vars: last0?.variables || null,
+      last1Vars: last1?.variables || null,
+      metaVarsRef,
+      floor,
+      floorVarsRef: floor >= 0 ? (list[floor]?.variables || null) : null,
+      result,
+    });
+  }
+  return result;
 }
 
 function flattenLeaves(obj, prefix = '', out = new Map(), depth = 0) {
@@ -256,10 +349,19 @@ function computeDeltas(current, previous) {
   return { list: list.slice(0, 16), byPath };
 }
 
+const MVU_NAME_FIELD_RE = /^(?:名字|姓名|名称|角色名|人物名|名讳|name)$/i;
+const MVU_NON_CHAR_KEYS = new Set([
+  '名字', '姓名', '名称', '角色', '角色名', '角色名称', '人物', '人物名', '人物名称',
+  '状态', '当前状态', '身份', '好感', '好感度', '地点', '位置', '心情', '情绪',
+  '关系', '备注', '描述', '外貌', '性格', '年龄', '性别', '修为', '境界', '等级',
+  '未知', '暂无', '无', '空', '旁白',
+  'name', 'status', 'state', 'role', 'char', 'character', 'narrator', 'unknown', 'none', 'null',
+]);
+
 function looksLikeCharacterObject(name, obj, knownSet, userNorm) {
   if (!isPlainObject(obj)) return false;
   const n = normKey(name);
-  if (!n || n === userNorm) return false;
+  if (!n || n === userNorm || MVU_NON_CHAR_KEYS.has(n)) return false;
   if (knownSet.has(n)) return true;
   const entries = cleanEntries(obj);
   if (!entries.length) return false;
@@ -273,9 +375,17 @@ function parseItemEntries(raw, ownerDefault, prevItemsSet, out) {
     const cleanName = cleanText(name, 60);
     if (!cleanName || /^无$|^空$|^none$/i.test(cleanName)) return;
     const key = normKey(cleanName);
+    const isEmptyOrBool = count === null
+      || count === undefined
+      || count === ''
+      || typeof count === 'boolean'
+      || (typeof count === 'string' && !count.trim());
+    const parsedCount = isEmptyOrBool
+      ? null
+      : (Number.isFinite(Number(count)) && Number(count) >= 0 ? Number(count) : null);
     out.push({
       name: cleanName,
-      count: Number.isFinite(Number(count)) && Number(count) > 0 ? Number(count) : 1,
+      count: parsedCount,
       owner: owner || ownerDefault,
       description: cleanText(desc || note, 200),
       note: cleanText(note, 140),
@@ -470,8 +580,9 @@ export function parseMvuState(raw, prevRaw = null, { knownNames = [], userName =
   const items = [], quests = [], places = [], otherGroups = [];
 
   const upsertChar = c => {
-    const k = normKey(c.name);
-    if (!k) return;
+    const rawName = String(c?.name || '').trim();
+    const k = normKey(rawName);
+    if (!k || MVU_NON_CHAR_KEYS.has(k) || /^(?:\{\{?[^}]+\}?\}|<[^>]+>)$/.test(rawName)) return;
     const old = charMap.get(k);
     if (!old) { charMap.set(k, c); return; }
     old.meters.push(...c.meters);
@@ -485,6 +596,7 @@ export function parseMvuState(raw, prevRaw = null, { knownNames = [], userName =
   };
 
   const ingestWorldOrHeroLeaf = (k, valRaw, path, preferHero = false) => {
+    if (isPromptNoiseVariable(k, valRaw)) return;
     const u = unwrapMvuValue(valRaw);
     const r = parseRatio(u.value, u.max, u.min, k);
     const delta = deltaByPath.get(path) || null;
@@ -516,6 +628,7 @@ export function parseMvuState(raw, prevRaw = null, { knownNames = [], userName =
   };
 
   for (const [key, valRaw] of entries) {
+    if (isPromptNoiseVariable(key, valRaw)) continue;
     const u = unwrapMvuValue(valRaw);
     const val = u.value;
 
@@ -557,7 +670,22 @@ export function parseMvuState(raw, prevRaw = null, { knownNames = [], userName =
     }
 
     if (CHAR_GROUP_RE.test(key) && isPlainObject(val)) {
-      for (const [ck, cv] of cleanEntries(val)) {
+      const subEntries = cleanEntries(val);
+      const namePair = subEntries.find(([ck, cv]) => MVU_NAME_FIELD_RE.test(ck) && typeof unwrapMvuValue(cv).value === 'string' && String(unwrapMvuValue(cv).value || '').trim());
+      const hasNestedCharObj = subEntries.some(([, cv]) => {
+        const cu = unwrapMvuValue(cv);
+        return isPlainObject(cu.value) && !cu.isLeaf;
+      });
+      // Flat single-character status object like { 名字: '孟迟', 好感: 60, 状态: '修炼中' }
+      if (namePair && !hasNestedCharObj) {
+        const singleName = cleanText(unwrapMvuValue(namePair[1]).value, 40);
+        if (singleName && normKey(singleName) !== userNorm && !MVU_NON_CHAR_KEYS.has(normKey(singleName))) {
+          const restObj = Object.fromEntries(subEntries.filter(([ck]) => ck !== namePair[0]));
+          upsertChar(parseCharacterObject(singleName, restObj, key, deltaByPath, userName, items));
+        }
+        continue;
+      }
+      for (const [ck, cv] of subEntries) {
         const cu = unwrapMvuValue(cv);
         if (isPlainObject(cu.value) && !cu.isLeaf) {
           if (normKey(ck) === userNorm || HERO_GROUP_RE.test(ck)) {
@@ -570,6 +698,7 @@ export function parseMvuState(raw, prevRaw = null, { knownNames = [], userName =
             upsertChar(parseCharacterObject(ck, cu.value, `${key}.${ck}`, deltaByPath, userName, items));
           }
         } else {
+          if (MVU_NON_CHAR_KEYS.has(normKey(ck))) continue;
           const cr = parseRatio(cu.value, cu.max, cu.min, ck);
           if (cr.display) {
             upsertChar({ name: cleanText(ck, 40), meters: cr.numeric !== null ? [{ key: '好感', label: '好感', value: cr.numeric, max: cr.max ?? 100, min: cr.min ?? 0, display: cr.display, note: cu.note, delta: deltaByPath.get(`${key}.${ck}`)?.diff ?? null }] : [], stats: cr.numeric === null ? [{ key: '状态', label: '状态', value: cr.display, note: cu.note, delta: null }] : [], tags: [], location: '', outfit: '', mood: '', relation: '', note: '' });

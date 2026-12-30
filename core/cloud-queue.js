@@ -5,11 +5,20 @@
 import {sha256Hex as hashHex} from './hash.js';
 
 const POLL_MS = 2000, RENEW_MS = 20000;
+async function queueJson(response, signal) {
+  try { return await response.json(); }
+  catch {
+    if (signal?.aborted) throw stop();
+    throw Error('云端队列返回的不是有效 JSON，请检查队列地址和服务状态');
+  }
+}
 const stop = () => Object.assign(Error('已取消'), {cancelled: true});
 const sleep = (ms, signal) => new Promise((resolve, reject) => {
   if (signal?.aborted) { reject(stop()); return; }
-  const timer = setTimeout(resolve, ms);
-  signal?.addEventListener('abort', () => { clearTimeout(timer); reject(stop()); }, {once: true});
+  const onAbort = () => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); reject(stop()); };
+  const timer = setTimeout(() => { signal?.removeEventListener('abort', onAbort); resolve(); }, ms);
+  timer.unref?.();
+  signal?.addEventListener('abort', onAbort, {once: true});
 });
 
 /** A room code friends can share: 24 letters and digits. */
@@ -37,7 +46,7 @@ export class CloudQueue {
       throw Error('连不上云端队列，请检查地址和网络');
     }
     if (!response.ok) throw Error(`云端队列出错（${response.status}）`);
-    return response.json();
+    return queueJson(response, signal);
   }
   /** Current state of the room: {length, busy, holder, cooldown}. */
   status(signal) { return this.call({op: 'status'}, signal); }
@@ -61,6 +70,7 @@ export class CloudQueue {
       throw error;
     }
     const timer = setInterval(() => this.call({op: 'renew', ticket}).catch(() => {}), this.renew);
+    timer.unref?.();
     let done = false;
     return {
       ticket,
@@ -104,7 +114,7 @@ export class KeyHashQueue {
       throw Error('连不上云端队列，请检查地址和网络');
     }
     if (!response.ok) throw Error(`云端队列出错（${response.status}）`);
-    return response.json();
+    return queueJson(response, signal);
   }
   async hash() {
     const hash = await this.keyHash();

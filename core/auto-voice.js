@@ -7,10 +7,27 @@
 import {promptText} from './prompt-rules.js';
 
 export const POOL_LIMIT = 200;
+export const VOICE_TAG_MAX = 16;
 export const VOICE_GENDERS = Object.freeze({female: '女', male: '男'});
 export const VOICE_AGES = Object.freeze({child: '孩子', young: '少年少女', adult: '成年', old: '老年'});
-const ENGINES = ['fish', 'mini', 'eleven', 'mimo', 'doubao'];
+const ENGINES = ['fish', 'mini', 'eleven', 'mimo', 'doubao', 'custom'];
 const text = (value, max) => String(value ?? '').trim().slice(0, max);
+export function cleanVoiceTrait(value, builtinMap = {}) {
+  const raw = String(value ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, VOICE_TAG_MAX);
+  if (!raw || raw === '__custom__') return '';
+  if (Object.hasOwn(builtinMap, raw)) return raw;
+  for (const [key, label] of Object.entries(builtinMap)) if (label === raw) return key;
+  return raw;
+}
+export const voiceGenderLabel = value => {
+  const clean = cleanVoiceTrait(value, VOICE_GENDERS);
+  return clean ? (VOICE_GENDERS[clean] || clean) : '';
+};
+export const voiceAgeLabel = value => {
+  const clean = cleanVoiceTrait(value, VOICE_AGES);
+  return clean ? (VOICE_AGES[clean] || clean) : '';
+};
+export const poolKey = v => JSON.stringify([v.engine, v.engine === 'custom' ? (v.model && v.model !== 'custom' ? v.model : 'default') : '', v.voice]);
 
 export function normalizeVoiceTags(value){const tags=Array.isArray(value)?value:typeof value==='string'?value.split(/[\s,，、;；|｜]+/):[];const seen=new Set();return tags.filter(t=>typeof t==='string').map(t=>t.replace(/[<>\u0000-\u001f]/g,'').trim().slice(0,24)).filter(t=>t&&!seen.has(t.toLowerCase())&&seen.add(t.toLowerCase())).slice(0,16);}
 export function filterVoicePool(pool,{gender='',query='',tag=''}={}){const words=String(query).toLowerCase().trim().split(/\s+/).filter(Boolean);return pool.map((voice,index)=>({voice,index})).filter(({voice:v})=>{const tags=normalizeVoiceTags(v.tags);const hay=[v.name,v.style,v.voice,...tags,VOICE_GENDERS[v.gender],VOICE_AGES[v.age]].join(' ').toLowerCase();return (!gender||(gender==='unknown'?!v.gender:v.gender===gender))&&(!tag||tags.some(t=>t.toLowerCase()===tag.toLowerCase()))&&words.every(w=>hay.includes(w));});}
@@ -21,10 +38,12 @@ export function normalizePool(list) {
   const out = [], seen = new Set();
   for (const v of Array.isArray(list) ? list : []) {
     const engine = ENGINES.includes(v?.engine) ? v.engine : '', voice = text(v?.voice, 2000);
-    if (!engine || !voice || seen.has(engine + '\n' + voice)) continue;
-    seen.add(engine + '\n' + voice);
+    const key = poolKey({engine, voice, model: text(v?.model, 120)});
+    if (!engine || !voice || seen.has(key)) continue;
+    seen.add(key);
     out.push({engine, voice, model: text(v.model, 120), name: text(v.name, 60) || voice.slice(0, 24),
-      gender: VOICE_GENDERS[v.gender] ? v.gender : '', age: VOICE_AGES[v.age] ? v.age : '', style: text(v.style, 120),tags:normalizeVoiceTags(v.tags||v.keywords)});
+      gender: cleanVoiceTrait(v.gender, VOICE_GENDERS), age: cleanVoiceTrait(v.age, VOICE_AGES), style: text(v.style, 120), tags:normalizeVoiceTags(v.tags),
+      ...(text(v.group, 80) ? {group: text(v.group, 80)} : {})});
     if (out.length >= POOL_LIMIT) break;
   }
   return out;

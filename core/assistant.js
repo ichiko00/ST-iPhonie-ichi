@@ -5,8 +5,9 @@ import {DEFAULT_FORMAT, isPlaceholderRole} from './protocol.js';
 import {languageName} from './languages.js';
 import {normalizeMemory} from './memory.js';
 
-// reply: what one answer of the assistant may hold (a whole widget's code can be long); what the user writes stays at text.
-export const ASSISTANT_LIMITS = Object.freeze({messages: 500, text: 100_000, reply: 500_000, entries: 50, entryText: 20_000, title: 80, presets: 100, tavernEntries: 500, variants: 20, attachments: 8, fileBytes: 10 * 1024 * 1024, totalBytes: 20 * 1024 * 1024});
+// reply: what one answer of the assistant may hold (a whole widget's code can be long); text matches reply for long code/scripts,
+// and attachmentText gives attached code/document files extra headroom since attachments render as compact cards.
+export const ASSISTANT_LIMITS = Object.freeze({messages: 500, text: 500_000, attachmentText: 1_000_000, reply: 500_000, entries: 50, entryText: 20_000, title: 80, presets: 100, tavernEntries: 500, variants: 20, attachments: 8, fileBytes: 10 * 1024 * 1024, totalBytes: 20 * 1024 * 1024});
 /** Why a reply is not whole: the model's length limit (length), 停止 (stopped), an error on the way (error), or longer
  *  than a reply may be kept (limit, the rest was not kept). 接着写 goes on from there. */
 export const ASSISTANT_CUTS = Object.freeze(['length', 'stopped', 'error', 'limit']);
@@ -142,7 +143,7 @@ export function assistantMessage(value, at = Date.now()) {
   if (!record(value) || !['user', 'assistant'].includes(value.role) || typeof value.text !== 'string') throw Error('助手消息格式无效');
   const attachments = value.role === 'user' ? assistantAttachments(value.attachments) : [];
   if (!value.text.trim() && !attachments.length) throw Error('请先填写消息');
-  if (value.role === 'assistant' ? value.text.length > ASSISTANT_LIMITS.reply : value.text.length > ASSISTANT_LIMITS.text) throw Error(value.role === 'assistant' ? '助手单条回复不能超过 500000 字符' : '助手单条消息不能超过 100000 字符');
+  if (value.role === 'assistant' ? value.text.length > ASSISTANT_LIMITS.reply : value.text.length > ASSISTANT_LIMITS.text) throw Error(value.role === 'assistant' ? `助手单条回复不能超过 ${ASSISTANT_LIMITS.reply} 字符` : `助手单条消息不能超过 ${ASSISTANT_LIMITS.text} 字符`);
   return {id: crypto.randomUUID(), role: value.role, text: value.text.trim(), at,
     ...(attachments.length ? {attachments} : {}), ...(value.role === 'assistant' && value.meta ? {meta: assistantMeta(value.meta)} : {})};
 }
@@ -171,7 +172,7 @@ export function assistantAttachments(value = []) {
     } else {
       if (typeof file.text !== 'string' || !file.text.trim()) throw Error('附件里没有可读取的文字');
       chars += file.text.length;
-      if (chars > ASSISTANT_LIMITS.text) throw Error('每条消息的附件文字合计不能超过 100000 字符');
+      if (chars > ASSISTANT_LIMITS.attachmentText) throw Error(`每条消息的附件文字合计不能超过 ${ASSISTANT_LIMITS.attachmentText} 字符`);
       item.text = file.text;
     }
     return item;
@@ -264,7 +265,7 @@ export function assistantWantsImage(messages) {
     const raw = messages[i].text.trim();
     if (/(?:先|暂时)(?:别|不要|不)(?:急着|直接)?(?:画|生图|生成|出图)|只(?:想)?(?:讨论|聊|要提示词)/u.test(raw)) return false;
     const earlier = messages.slice(0, i).slice(-6);
-    const imageContext = earlier.some(m => m.meta?.image || /生图|画一|绘图|构图|提示词|出图块|<img\b|生成.{0,4}(?:图片|图像)|帮我画/i.test(m.text || ''));
+    const imageContext = earlier.some(m => m.meta?.image || /生图|画一|绘图|构图|提示词|出图块|<(?:i-img|img)(?=[\s/>])|生成.{0,4}(?:图片|图像)|帮我画/i.test(m.text || ''));
     if (imageContext && CONFIRM_DRAW.test(raw)) return true;
     if (/^(?:不要|别|不用|先不|暂时不)(?:再|帮我|给我|直接)?(?:画|生图|生成|绘制|出图)|^(?:算了|先聊聊|取消生图)/u.test(raw)) return false;
     if (/(?:能不能|可以|会|怎么|如何).{0,8}(?:生图|画图|生成图片)[？?]?$/u.test(raw) || CAN_IT.test(raw)) continue;

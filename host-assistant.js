@@ -1,9 +1,12 @@
 // Independent conversations with the phone's text model. Nothing here writes to the tavern story or selects its preset.
 import {promptText} from './core/prompt-rules.js';
 import {ASSISTANT_IMAGE_SLOT, ASSISTANT_LIMITS, ASSISTANT_WANTS_MUSIC, assistantMusicRule, buildAssistantPrompt, normalizeAssistant, assistantHistory, assistantMeta, assistantReasoningFormat, assistantReasoningTimer, assistantThoughts, assistantWantsImage, assistantConfirmsImage, assistantDirectImage, assistantClip, assistantJoin, assistantFirstTitle, assistantTitleText} from './core/assistant.js';
-import {activeText, customRequest, streamText, responseMetadata, failure, replyText} from './core/llm.js';
+import {activeText, customRequest, tavernProfileRequest, streamText, responseMetadata, failure, replyText} from './core/llm.js';
 import {modelRules} from './core/state.js';
+import {promptPlan, dialogueContract} from './core/protocol.js';
 import {tavernAssistantPresets, buildTavernAssistantMessages} from './assistant-presets.js';
+import {readStoryExact} from './story-exact.js';
+import {activeChatPreset} from './core/chat.js';
 import {createAssistantContext} from './assistant-context.js';
 import {assistantBlocks, assistantDrawGuide, pictureInputs} from './core/draw.js';
 import {createAssistantMemoryHost, assistantMemoryThread} from './host-assistant-memory.js';
@@ -16,6 +19,18 @@ const checkSignal = signal => { if (signal?.aborted) throw cancelled(); };
 export const loadCompletionModule = () => import('/scripts/openai.js');
 export const hasCompletionService = ctx => ctx.mainApi === 'openai' && ctx.ChatCompletionService?.presetToGeneratePayload && ctx.ChatCompletionService?.sendRequest;
 
+// Only assistant prompt and generation options may override the live tavern connection.
+const assistantPresetOptions = new Set(`
+  temperature frequency_penalty presence_penalty top_p top_k top_a min_p repetition_penalty seed n
+  openai_max_context openai_max_tokens max_context_unlocked bias_preset_selected
+  prompts prompt_order names_behavior send_if_empty impersonation_prompt new_chat_prompt
+  new_group_chat_prompt new_example_chat_prompt continue_nudge_prompt wi_format scenario_format
+  personality_format group_nudge_prompt assistant_prefill assistant_impersonation use_sysprompt
+  squash_system_messages continue_prefill continue_postfix custom_prompt_post_processing
+  media_inlining inline_image_quality show_thoughts reasoning_effort verbosity tool_reasoning_mode
+  function_calling tool_call_recurse_limit enable_web_search
+`.trim().split(/\s+/));
+
 /** Capture before awaiting: the saved preset and live connection can change while reference material is prepared. */
 async function completionSnapshot(ctx, presetName, load = loadCompletionModule) {
   const current = structuredClone(ctx.chatCompletionSettings || {});
@@ -26,7 +41,7 @@ async function completionSnapshot(ctx, presetName, load = loadCompletionModule) 
   const settings = {...current};
   for (const [key, value] of Object.entries(selected)) {
     const field = mapping[key]?.[1];
-    if (field && value !== undefined) settings[field] = structuredClone(value);
+    if (assistantPresetOptions.has(key) && field && value !== undefined) settings[field] = structuredClone(value);
   }
   // Convert the complete effective settings back to preset keys so presetToGeneratePayload cannot reread changed
   // sampling/connection fields from its live oai_settings fallback. The same settings determine reference budget.
@@ -44,7 +59,8 @@ async function completionSnapshot(ctx, presetName, load = loadCompletionModule) 
 export async function requestAssistantText(ctx, backend, settings, messages, options = {}) {
   const prompt = messages.filter(m => typeof m.content !== 'string' || m.content.trim());
   const run = () => requestAssistantTextRaw(ctx, backend, settings, prompt, options);
-  const result = await (backend.requestLog ? backend.requestLog.run(options.label || '助手', {connection: activeText(settings.text).source, messages: prompt}, run) : run());
+  const current = activeText(settings.text);
+  const result = await (backend.requestLog ? backend.requestLog.run(options.label || '助手', {connection: current.source, ...(current.proxy ? {proxy: true} : {}), ...(current.profile ? {profile: current.profile} : {}), messages: prompt}, run) : run());
   backend.ledger?.text(options.use || 'assistant', prompt, typeof result === 'string' ? result : result?.text);
   return result;
 }
@@ -55,7 +71,9 @@ async function requestAssistantTextRaw(ctx, backend, settings, messages, {preset
     onProgress?.(content, {...meta, ...timer.metadata()});
   };
   if (text.source === 'custom') {
-    const result = await customRequest({text, key: backend.textKeys.get(text.id) || '', prompt: messages, signal, details, onProgress: progress, fetch: backend.textFetch || globalThis.fetch});
+    const result = text.profile
+      ? await tavernProfileRequest({context: ctx, text, prompt: messages, signal, details, onProgress: progress})
+      : await customRequest({text, key: backend.textKeys.get(text.id) || '', prompt: messages, signal, details, onProgress: progress, fetch: backend.textFetch || globalThis.fetch});
     if (details) Object.assign(result.meta, timer.metadata());
     return result;
   }
@@ -112,7 +130,7 @@ async function requestAssistantTextRaw(ctx, backend, settings, messages, {preset
 
 /** Whether the conversation is about pictures (the drawing guide is sent then, not with every message). */
 export function assistantTalksPictures(messages) {
-  return (messages || []).slice(-6).some(m => m.meta?.image || /<img\b|画|图|插画|提示词|tag|构图|画风|生图|prompt|外貌|立绘|头像|壁纸|出图/i.test(String(m.text || '')));
+  return (messages || []).slice(-6).some(m => m.meta?.image || /<(?:i-img|img)(?=[\s/>])|画|图|插画|提示词|tag|构图|画风|生图|prompt|外貌|立绘|头像|壁纸|出图/i.test(String(m.text || '')));
 }
 /**
  * The model's answer to 「画吧」: an 出图块 with words around it (or, from older habits, JSON with prompt/before/after).
@@ -136,20 +154,23 @@ export function assistantPicture(text, style = {}) {
 /** What goes to the drawing engine: an 出图块 exactly as in the story (画风, each person's saved look, 站位, size); an
  *  older plain prompt as it was. */
 export function assistantInputs(settings, prompt, style = {}) {
-  const [tag] = /<img\b/i.test(prompt) ? assistantBlocks(prompt) : [];
+  const [tag] = /<(?:i-img|img)(?=[\s/>])/i.test(prompt) ? assistantBlocks(prompt) : [];
   if (tag) { const {names, ...input} = pictureInputs(settings, tag, ''); return {...input, negative: [input.negative, tag.negative].filter(Boolean).join(', ')}; }
   return {prompt, negative: style.negative || ''};
 }
 
-export function createAssistantHost({context, settings, backend, presets = tavernAssistantPresets, buildContext, request = requestAssistantText, loadCompletion = loadCompletionModule, regex = null}) {
+export function createAssistantHost({context, settings, backend, presets = tavernAssistantPresets, buildContext, request = requestAssistantText, loadCompletion = loadCompletionModule, regex = null, exact = readStoryExact}) {
   const jobs = new Map(), snapshots = createAssistantContext(context);
   const memory = createAssistantMemoryHost({context, settings, backend, request: (messages, {signal, settings: state}) => {
     const assistant = normalizeAssistant(state.assistant);
     const presetName = assistant.source === 'tavern' && assistant.tavernPreset.startsWith('openai:') ? assistant.tavernPreset.slice(7) : '';
-    return request(context(), backend, {...state, assistant: {...assistant, readContext: false}}, messages, {signal, presetName, loadCompletion, details: false});
+    return request(context(), backend, {...state, assistant: {...assistant, readContext: false}}, messages, {signal, presetName, loadCompletion, details: false, use: 'memory', label: '助手记忆整理'});
   }});
   const remember = thread => { memory.after(thread.id); return thread; };
-  const contextBuilder = buildContext || snapshots.build.bind(snapshots);
+  const contextBuilder = buildContext || (async (ctx, options) => {
+    const result = await exact(ctx, activeChatPreset(options.settings.chat), {entries: options.settings.assistant.tavernEntries});
+    return result.available ? result : snapshots.build(ctx, options);
+  });
   let closed = false, lastContext = null;
   const titling = new Map(), unique = (value, i, all) => all.indexOf(value) === i;
   const thoughtsOf = (...values) => values.map(value => String(value || '').trim()).filter(Boolean).filter(unique).join('\n\n');
@@ -188,11 +209,12 @@ export function createAssistantHost({context, settings, backend, presets = taver
   }
   const chatKey = ctx => ctx?.getCurrentChatId?.() ?? ctx?.chatId ?? null;
   const checkOpen = () => { if (closed || backend.closed) throw Error('助手已关闭'); };
-  function contextInfo() {
+  async function contextInfo() {
     const ctx = context(), count = (ctx?.chat || []).filter(m => m && !m.is_system && String(m.mes || '').trim()).length;
+    const saved = buildContext ? null : await exact(ctx, {...activeChatPreset(settings().chat), lore: false}, {entries: settings().assistant?.tavernEntries || {}});
     const available = count > 0;
     const same = lastContext && lastContext.chat === ctx?.chat && lastContext.chatId === chatKey(ctx);
-    return {...(buildContext ? {available, count, label: '正文上下文'} : snapshots.info()),
+    return {...(buildContext ? {available, count, label: '正文上下文'} : saved?.available ? saved.info : snapshots.info()),
       ...(!available ? {reason: '请先在酒馆打开有正文的聊天，或关闭「读取正文上下文」'} : {}),
       ...(same ? {last: {...lastContext.info}} : {})};
   }
@@ -272,6 +294,12 @@ export function createAssistantHost({context, settings, backend, presets = taver
       // The drawing guide (the user's own 绘图预设 and 画风) when pictures are being drawn or talked about.
       const guide = !oldImage && !cardText && backend.drawReady?.() && (drawing || wants || assistantTalksPictures(historyMessages)) ? assistantDrawGuide(s) : '';
       const rules = [...chosen.rules.filter(r => r.content.trim()), {role: 'system', content: promptText(s.promptRules, 'assistant', 'images')}, ...(guide ? [{role: 'system', content: guide}] : []), ...(s.assistant.visuals !== false && !oldImage && !cardText ? [{role: 'system', content: promptText(s.promptRules, 'assistant', 'visuals')}] : [])];
+      // Voice is a reply capability, independent of the selected assistant preset and story reference cleanup.
+      if (!drawing && s.general.voiceEnabled !== false) {
+        const engineRules = modelRules(s), format = backend.voiceFormat();
+        const parts = [...promptPlan(s, engineRules).map(p => p.text), dialogueContract(format), engineRules];
+        rules.push({role: 'system', content: promptText(s.promptRules, 'assistant', 'voice', {'引擎规则': [...new Set(parts.filter(Boolean))].join('\n\n')})});
+      }
       // 放歌: the phone's 音乐 plays what the reply names; the 歌单 is told only when the user talks about music.
       if (!oldImage && !cardText) {
         const said = String(historyMessages.findLast(m => m.role === 'user')?.text || ''), asked = ASSISTANT_WANTS_MUSIC.test(said) || /歌|音乐|曲/.test(said);
@@ -433,6 +461,7 @@ export function createAssistantHost({context, settings, backend, presets = taver
   }
   return {
     drawBlock,
+    storyContext: contextBuilder,
     memoryTidy: (id, options) => { checkOpen(); return memory.tidy(id, options); },
     memoryStatus: id => memory.status(id),
     memoryCancel: id => memory.cancel(id),

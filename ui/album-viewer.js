@@ -7,7 +7,7 @@
 import {icon} from './icons.js';
 import {esc} from './common.js';
 import {openImageViewer} from '../image-viewer.js';
-import {fly} from './carry.js';
+import {fly, moving as motionEnabled} from './carry.js';
 import {zoomPoint} from './album-zoom.js';
 
 const SLIDE = 100 / 3;
@@ -27,11 +27,12 @@ const when = t => { const d = new Date(t), p = n => String(n).padStart(2, '0'); 
  * the photo was tapped (a rect); the picture grows out of it once it has loaded (ui/carry.js). to(id): where that
  * photo is in the grid (a rect), for a swipe down to put it back there.
  */
-export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from = null, to = null, onClose = () => {}, onPage = () => {}, onHold = null, preload = false}) {
+export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from = null, to = null, onClose = () => {}, onPage = () => {}, onHold = null, preload = false, onPullDown = null, onDisplay = null, onRequestClose = null}) {
   const {doc, win} = ctx;
   const wideZoom = useWidePhotoViewer(win.navigator) && typeof ctx.api?.panelFull === 'function';
   let zoomViewer = null;
   let list = ids.slice(), at = Math.min(list.length - 1, Math.max(0, index)), closed = false, moving = false, chrome = true, info = false;
+  const failed = new Set();
   const urls = new Map(), names = new Map(), infos = new Map(), details = new Map();
   const actionButton = i => { const a = actions[i]; return `<button type="button" data-av-action="${i}" data-album="${esc(a.key || '')}"${a.danger ? ' class="album-danger"' : ''}>${icon(a.icon || 'star')}<span>${esc(a.label)}</span></button>`; };
   const onBar = actions.map((_, i) => i).filter(i => !actions[i].more), behind = actions.map((_, i) => i).filter(i => actions[i].more);
@@ -42,7 +43,7 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
   root.setAttribute('aria-label', '照片');
   root.dataset.chrome = 'on';
   root.innerHTML = `<div class="album-stage"><div class="album-track">${[0, 1, 2].map(i => `<figure class="album-slide" data-slot="${i}"><img alt="" draggable="false" hidden></figure>`).join('')}</div></div>
-    <header class="album-top"><button type="button" class="album-round" data-av="close" aria-label="返回相册">${icon('back')}</button><span class="album-title"><b data-av-count aria-live="polite"></b><small data-av-name></small></span><button type="button" class="album-round" data-av="zoom" aria-label="${wideZoom ? '全屏查看' : '放大查看'}">${icon('search')}</button></header>
+    <header class="album-top"><button type="button" class="album-round" data-av="close" aria-label="返回相册">${icon('back')}</button><span class="album-title"><b data-av-count aria-live="polite"></b><small data-av-name></small></span><button type="button" class="album-round" data-av="zoom" aria-label="${wideZoom ? '全屏查看' : '放大查看'}" title="${wideZoom ? '全屏查看' : '放大查看'}">${icon('search')}</button></header>
     <button type="button" class="album-arrow prev" data-av="prev" aria-label="上一张">${icon('back')}</button><button type="button" class="album-arrow next" data-av="next" aria-label="下一张">${icon('next')}</button>
     <footer class="album-bar">${onBar.filter(i => !actions[i].danger).map(actionButton).join('')}${behind.length ? `<button type="button" data-av="more" aria-expanded="false">${icon('more')}<span>更多</span></button>` : ''}${onBar.filter(i => actions[i].danger).map(actionButton).join('')}</footer>
     ${behind.length ? `<section class="album-more" aria-label="更多" hidden>${behind.map(actionButton).join('')}</section>` : ''}
@@ -68,7 +69,8 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
   async function ensure(id) {
     if (urls.has(id)) return urls.get(id);
     const photo = await load(id);
-    if (closed || !photo) return null;
+    if (closed) return null;
+    if (!photo || Object.prototype.toString.call(photo.blob) !== '[object Blob]') throw Error('这张照片读不出来，可能已经删除，请返回相册重试');
     if (urls.has(id)) return urls.get(id);
     const url = win.URL.createObjectURL(photo.blob);
     urls.set(id, url); names.set(id, photo.name || ''); if (photo.info?.length) infos.set(id, photo.info);
@@ -76,11 +78,12 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
     return url;
   }
   /** The first picture grows out of the tapped thumbnail, once, when it can be measured. */
-  let start = from;
+  let start = from, entryAnimation, leaving = false;
   function grown(img) {
     if (!start) return;
     const rect = start; start = null;
-    const go = () => fly(win, img, rect, {duration: 340, easing: 'soft'});
+    const id = img.dataset.id;
+    const go = () => { if (!closed && !leaving && img.dataset.id === id) entryAnimation = fly(win, img, rect, {duration: 275, easing: 'soft'}); };
     if (img.complete && img.naturalWidth) go(); else img.addEventListener('load', go, {once: true});
   }
   /** The three slides: the one before, this one, the one after; pictures further away are let go. */
@@ -91,14 +94,15 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
       img.dataset.id = id || '';
       if (!id) { img.hidden = true; img.removeAttribute('src'); return; }
       const ready = urls.get(id);
-      if (ready) { img.src = ready; img.hidden = false; img.alt = names.get(id) || ''; }
+      if (ready) { img.src = ready; img.hidden = false; img.alt = names.get(id) || ''; if(slot===1) onDisplay?.(id,img); }
       else {
         img.hidden = true;
-        ensure(id).then(url => { if (url && img.dataset.id === id) { img.src = url; img.hidden = false; img.alt = names.get(id) || ''; if (id === list[at]) { title(); grown(img); describe(); } } }).catch(() => {});
+        ensure(id).then(url => { if (url && img.dataset.id === id) { img.src = url; img.hidden = false; img.alt = names.get(id) || ''; if (id === list[at]) { title(); grown(img); describe(); if(slot===1) onDisplay?.(id,img); } } }).catch(error => { if (!closed && id === list[at] && img.dataset.id === id && !failed.has(id)) { failed.add(id); ctx.notify(error.message || '这张照片暂时读不出来', {error: true}); } });
       }
     });
     for (const [id, url] of urls) if (Math.abs(list.indexOf(id) - at) > 2) { win.URL.revokeObjectURL(url); urls.delete(id); }
-    track.style.transform = `translateX(-${SLIDE}%)`;
+    track.classList.remove('dragging', 'settle');
+    track.style.transform = root.classList.contains('reading-comic') ? '' : `translateX(-${SLIDE}%)`;
     for (const img of slots) { img.style.transform = ''; img.style.transition = ''; }
     z = 1; zx = 0; zy = 0; root.removeAttribute('data-zoomed');
     title(); describe(); paintSwitches();
@@ -137,9 +141,9 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
     if (moving || next < 0 || next >= list.length) { settle(); return; }
     moving = true;
     track.classList.add('settle');
-    track.style.transform = `translateX(-${SLIDE * (1 + step)}%)`;
+    track.style.transform = root.classList.contains('reading-comic') ? `translateX(${-step * SLIDE}%)` : `translateX(-${SLIDE * (1 + step)}%)`;
     let done = false;
-    const finish = () => { if (done || closed) return; done = true; track.classList.remove('settle'); at = next; moving = false; fill(); };
+    const finish = () => { if (done || closed) return; done = true; track.classList.remove('settle', 'dragging'); at = next; moving = false; fill(); };
     track.addEventListener('transitionend', finish, {once: true});
     win.setTimeout(finish, 320);
   }
@@ -176,7 +180,12 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
     wheelTimer = win.setTimeout(release, 220);
   }, {passive: false});
 
-  function settle() { track.classList.add('settle'); track.style.transform = `translateX(-${SLIDE}%)`; win.setTimeout(() => track.classList.remove('settle'), 300); }
+  function settle() {
+    track.classList.add('settle');
+    const comic = root.classList.contains('reading-comic');
+    track.style.transform = comic ? 'translateX(0px)' : `translateX(-${SLIDE}%)`;
+    win.setTimeout(() => { track.classList.remove('settle', 'dragging'); if (comic && !moving) track.style.transform = ''; }, 300);
+  }
   function setChrome(on) { chrome = on; root.dataset.chrome = on ? 'on' : 'off'; }
   // ---------- Putting it away: a swipe down ----------
   /** The finger pulls the photo (not zoomed in): down, it shrinks and the black goes; up, or down to hide the details, it only gives a little. */
@@ -191,9 +200,19 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
   }
   function unlift() { root.removeAttribute('data-pulling'); root.style.backgroundColor = ''; paint(true); }
   /** Swiped down: the photo goes back into its square in the grid (or drops away), then the album closes. */
+  const requestClose = () => onRequestClose ? onRequestClose() : (to && motionEnabled(win) ? dismiss() : close());
   function dismiss() {
+    if (closed || leaving) return;
+    leaving = true;
     const img = slots[1], target = to?.(list[at]);
+    // A picture that never loaded still goes back the way it came (it may be mid-flight, or simply not decoded yet):
+    // closing outright would make the pull-down feel like it dropped the page instead of putting it away.
     if (win.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) return close();
+    // Keep the visible pose even when returning before the opening flight finishes.
+    const current = win.getComputedStyle(img).transform;
+    entryAnimation?.cancel();
+    img.style.transition = 'none';
+    img.style.transform = current === 'none' ? '' : current;
     root.toggleAttribute('data-leaving', true);
     root.removeAttribute('data-pulling');
     root.style.backgroundColor = 'rgba(0,0,0,0)';
@@ -215,7 +234,7 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
     if (!img.getAttribute('src')) return;
     // A drawn picture shows how it was made under 参数.
     zoomViewer?.close();
-    const expand = wideZoom ? on => ctx.api.panelFull(on) : null;
+    const expand = wideZoom ? on => ctx.api.panelFull(on, 'image') : null;
     zoomViewer = openImageViewer({doc, src: img.src, alt: img.alt, from: img, info: infos.get(img.dataset.id) || null, expand});
   }
 
@@ -252,13 +271,15 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
     // Zoomed in: the finger moves the photo around instead of turning to the next one.
     if (drag.pan) { zx += e.clientX - drag.x; zy += e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY; bound(); paint(); if (Math.hypot(e.clientX - drag.x0, e.clientY - drag.y0) > 10) drag.moved = true; return; }
     const dx = e.clientX - drag.x0, dy = e.clientY - drag.y0;
-    if (!drag.side && !drag.lift && Math.hypot(dx, dy) > 8) { if (Math.abs(dx) > Math.abs(dy)) drag.side = true; else drag.lift = true; }
+    const deadzone = onHold ? 12 : 8;
+    if (!drag.side && !drag.lift && Math.hypot(dx, dy) > deadzone) { if (Math.abs(dx) > Math.abs(dy)) drag.side = true; else drag.lift = true; }
     if (drag.lift) { lift(dx, dy); return; }
     if (!drag.side) return;
     // Past the first or the last photo it only gives a little.
     const edge = (dx > 0 && at <= 0) || (dx < 0 && at >= list.length - 1);
     drag.dx = edge ? dx * 0.35 : dx;
-    track.style.transform = `translateX(calc(-${SLIDE}% + ${drag.dx}px))`;
+    track.classList.add('dragging');
+    track.style.transform = root.classList.contains('reading-comic') ? `translateX(${drag.dx}px)` : `translateX(calc(-${SLIDE}% + ${drag.dx}px))`;
   });
   const end = e => {
     const pinched = !!pinch;
@@ -272,6 +293,8 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
     if (d.lift) {
       const dy = e.clientY - d.y0, fast = Math.abs(dy) / Math.max(1, Date.now() - d.t0) > .5;
       const far = e.type === 'pointerup' && (Math.abs(dy) > 100 || (fast && Math.abs(dy) > 40));
+      // onPullDown (书架's comics, 0.9.49): a swipe down does that instead of putting the page away (it was too easy to leave by mistake).
+      if (far && dy > 0 && !info && onPullDown) { unlift(); onPullDown(list[at]); return; }
       if (far && dy > 0 && !info) return dismiss();
       unlift();
       if (far) setInfo(dy < 0);
@@ -295,10 +318,10 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
   stage.addEventListener('pointerup', end);
   stage.addEventListener('pointercancel', end);
   const onKey = e => {
-    if (doc.querySelector('.myphone-viewer, .overlay')) return;
+    if (leaving || doc.querySelector('.myphone-viewer, .overlay')) return;
     if (e.key === 'ArrowLeft') { e.preventDefault(); go(-1); }
     else if (e.key === 'ArrowRight') { e.preventDefault(); go(1); }
-    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (info) setInfo(false); else close(); }
+    else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); if (info) setInfo(false); else requestClose(); }
   };
   doc.addEventListener('keydown', onKey, true);
   root.addEventListener('click', async e => {
@@ -306,7 +329,8 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
     if (!b) return;
     e.preventDefault();
     const v = b.dataset.av;
-    if (v === 'close') return close();
+    if (leaving) return;
+    if (v === 'close') return requestClose();
     if (v === 'prev') return go(-1);
     if (v === 'next') return go(1);
     if (v === 'zoom') return zoom();
@@ -337,8 +361,17 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
   let holdTimer = 0;
   if (onHold) {
     let start;
-    stage.addEventListener('pointerdown', e => { start = [e.clientX, e.clientY]; win.clearTimeout(holdTimer); if (pointers.size <= 1) holdTimer = win.setTimeout(() => onHold(list[at]), 600); });
-    stage.addEventListener('pointermove', e => { if (start && Math.hypot(e.clientX - start[0], e.clientY - start[1]) > 10) win.clearTimeout(holdTimer); });
+    stage.addEventListener('pointerdown', e => {
+      start = [e.clientX, e.clientY];
+      win.clearTimeout(holdTimer);
+      if (pointers.size <= 1) holdTimer = win.setTimeout(() => {
+        if (drag?.lift) unlift();
+        if (drag?.side) settle();
+        drag = null;
+        onHold(list[at]);
+      }, 450);
+    });
+    stage.addEventListener('pointermove', e => { if (start && Math.hypot(e.clientX - start[0], e.clientY - start[1]) > 14) win.clearTimeout(holdTimer); });
     for (const name of ['pointerup','pointercancel']) stage.addEventListener(name, () => win.clearTimeout(holdTimer));
     stage.addEventListener('contextmenu', e => e.preventDefault());
   }
@@ -346,6 +379,7 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
     if (closed) return;
     closed = true;
     zoomViewer?.close(); zoomViewer = null;
+    entryAnimation?.cancel();
     win.clearTimeout(tapTimer); win.clearTimeout(wheelTimer);
     win.clearTimeout(holdTimer);
     doc.removeEventListener('keydown', onKey, true);
@@ -356,5 +390,5 @@ export function openAlbum({ctx, host, ids, index = 0, load, actions = [], from =
   }
   fill();
   root.querySelector('[data-av=close]').focus({preventScroll: true});
-  return {root, close, get index() { return at; }, get id() { return list[at]; }, get open() { return !closed; }, go};
+  return {root, close, requestClose, get index() { return at; }, get id() { return list[at]; }, get open() { return !closed; }, go};
 }

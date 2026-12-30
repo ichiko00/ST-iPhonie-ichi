@@ -1,3 +1,4 @@
+import {actorActions} from './core/vn.js';
 // 视觉小说 on the tavern page: the stage (vn-stage.js), opened from a message's 小手机工具 menu or the phone's 视觉小说
 // app, fed with the chat's messages one by one, and the 立绘 kept as files in the tavern's images
 // (settings.vn.cast), so every device sees them. A character can have a VRM or Live2D model instead (vn-model.js), kept
@@ -29,13 +30,36 @@ const OWN = /^\/?user\/images\//;
  * tavern's avatars ({me, characters}); closePanel(): puts the phone away. mouth(): the mouth of the voice playing now
  * (core/model-files.js mouthShape), for the models' lips.
  */
-export function createVnHost({context, settings, backend, linesOf, voiced, play, narrate = () => {}, stop, voiceOn, sound = () => {}, music = () => {}, sounds = () => false, musicOn = () => false, avatars, notice, closePanel = () => {}, mouth = () => null, doc = document}) {
-  let stage = null, cursor = 0, endTimer = 0;
+export function createVnHost({context, settings, backend, linesOf, voiced, play, narrate = () => {}, stop, voiceOn, sound = () => {}, music = () => {}, sounds = () => false, musicOn = () => false, avatars, notice, closePanel = () => {}, mouth = () => null, onStageChange = () => {}, doc = document}) {
+  let stage = null, cursor = 0, endTimer = 0, hiddenChat = null;
   const failed = new Set();
   const vn = () => settings().vn, picks = new Map();
   /** What a character's pictures are kept under: their name, or a key of their own when another card has someone of that name. */
   const castKey = name => findRoute(settings().routes, name)?.ownKey || name;
   const chat = () => context()?.chat || [];
+  /** While the fullscreen VN stage covers the screen, skip painting & compositing #chat underneath to cut tablet VRAM/RAM. */
+  function isolateChat(hide) {
+    if (hide) {
+      if (hiddenChat) return;
+      const el = doc.querySelector?.('#chat');
+      if (!el?.style) return;
+      hiddenChat = {
+        el,
+        cv: el.style.getPropertyValue('content-visibility'),
+        cvPri: el.style.getPropertyPriority('content-visibility'),
+        vis: el.style.getPropertyValue('visibility'),
+        visPri: el.style.getPropertyPriority('visibility'),
+      };
+      el.style.setProperty('content-visibility', 'hidden');
+      el.style.setProperty('visibility', 'hidden');
+      return;
+    }
+    if (!hiddenChat) return;
+    const {el, cv, cvPri, vis, visPri} = hiddenChat;
+    hiddenChat = null;
+    if (cv) el.style.setProperty('content-visibility', cv, cvPri); else el.style.removeProperty('content-visibility');
+    if (vis) el.style.setProperty('visibility', vis, visPri); else el.style.removeProperty('visibility');
+  }
 
   /** A message as the stage's steps; max: how long a page of text may be (绘本 takes whole lines). */
   function stepsOf(id, max) {
@@ -149,16 +173,25 @@ export function createVnHost({context, settings, backend, linesOf, voiced, play,
     const tavern = avatars();
     // Avatars picked in the phone (an album photo; 只显示文字: none) come before the tavern's.
     const mine = {}, made = [];
+    let alive = true, ownStage;
     try {
       for (const [key, a] of Object.entries(backend.getState?.().chat?.avatars || {})) {
         if (a?.kind === 'text') mine[key] = '';
-        else if (a?.kind === 'photo' && a.photoId) backend.library?.getPhoto?.(a.photoId).then(p => { if (p?.blob && !stage?.closed) { const u = URL.createObjectURL(p.blob); made.push(u); mine[key] = u; } }).catch(() => {});
+        else if (a?.kind === 'photo' && a.photoId) backend.library?.getPhoto?.(a.photoId).then(p => { if (p?.blob && alive && stage === ownStage && !ownStage?.closed) { const u = URL.createObjectURL(p.blob); made.push(u); mine[key] = u; } }).catch(() => {});
       }
     } catch {}
-    stage = openVnStage({
+    stage = ownStage = openVnStage({
       doc, title: title(), subtitle: start > 0 ? `从第 ${start} 楼开始` : '从头开始', backdrop: backdrop(start), scene: chatBackground(),
       look: vn,
-      source: {next: () => { while (cursor < chat().length) { const id = cursor++, steps = stepsOf(id); if (steps?.length) return {id, steps}; } return null; }},
+      source: {next: () => {
+        while (cursor < chat().length) {
+          const id = cursor, ctx = context(), message = chat()[id];
+          if (id === chat().length - 1 && !message?.is_user && !message?.is_system && (ctx?.streamingProcessor && !ctx.streamingProcessor.isFinished || ctx?.is_generating === true || ctx?.isGenerating === true)) return null;
+          cursor++;
+          const steps = stepsOf(id); if (steps?.length) return {id, steps};
+        }
+        return null;
+      }},
       voice: {play: s => play(s.id, s.line), narrate: s => narrate(s.text), stop, on: voiceOn, enable: () => backend.updateGeneral({voiceEnabled: true}), mouth},
       models: {
         has: name => !!currentModel(vn().cast?.[castKey(name)]),
@@ -174,19 +207,42 @@ export function createVnHost({context, settings, backend, linesOf, voiced, play,
       cue: (s, {skipping}) => { if (s.kind === 'bgm') music(s.id, s.index); else sound(s.id, s.index, {skipping}); },
       face: (name, user) => { const key = user ? 'me' : name; if (Object.hasOwn(mine, key)) return mine[key]; return user ? tavern.me : tavern.characters?.[name] || avatars().characters?.[name] || ''; },
       sprite: (name, how) => {
-        const why = {}, cast = vn().cast || {}, url = pickLook(cast[castKey(name)], {...how, name, names: [...new Set([...(how.names || []), ...Object.keys(cast).map(storeName)])], outfit: wear()[name] || '', why});
+        const why = {}, cast = vn().cast || {}, url = pickLook({...cast[castKey(name)],actions:actorActions(vn(),cast[castKey(name)])}, {...how, name, names: [...new Set([...(how.names || []), ...Object.keys(cast).map(storeName)])], outfit: wear()[name] || '', why});
         if (cast[castKey(name)]) picks.set(name, {...why, line: String(how.line || '').slice(0, 40)});
         return url;
+      },
+      preloadSprites: names => {
+        const cast = vn().cast || {}, worn = wear(), urls = [];
+        for (const name of names || []) {
+          const entry = cast[castKey(name)];
+          if (!entry || currentModel(entry)) continue;
+          const outfitId = worn[name] || '';
+          const set = (outfitId && (entry.outfits || []).find(o => o.id === outfitId)) || entry;
+          if (set.sprite) urls.push(set.sprite);
+          for (const item of Object.values(set.looks || {})) {
+            if (item?.sprite) urls.push(item.sprite);
+            if (urls.length >= 12) break;
+          }
+          if (urls.length >= 12) break;
+        }
+        return [...new Set(urls)];
       },
       send,
       save: patch => { try { backend.saveVn(patch); } catch (error) { notice(error.message); } },
       onClose: id => {
-        stage = null;
+        alive = false;
+        if (stage === ownStage) {
+          stage = null;
+          if (typeof isolateChat === 'function') isolateChat(false);
+          if (typeof onStageChange === 'function') try { onStageChange(false); } catch {}
+        }
         for (const u of made) URL.revokeObjectURL(u);
         // Back in the chat where the story was left.
         if (id != null) doc.querySelector(`#chat .mes[mesid="${id}"]`)?.scrollIntoView?.({block: 'center'});
       },
     });
+    if (typeof isolateChat === 'function') isolateChat(true);
+    if (typeof onStageChange === 'function') try { onStageChange(true); } catch {}
     return true;
   }
   /** Sends what happens next through the tavern's own input, as if typed there. */
@@ -257,7 +313,7 @@ export function createVnHost({context, settings, backend, linesOf, voiced, play,
     name = String(name || '').trim();
     if (!name) throw Error('没有角色名');
     if (blob) blob = await ownFile(blob);
-    const s = settings(), store = castKey(name), entry = s.vn.cast?.[store] || {sprite: '', looks: {}, actions: [], outfits: []};
+    let s = settings(); const store = castKey(name); let entry = s.vn.cast?.[store] || {sprite: '', looks: {}, actions: [], outfits: []};
     let models = [...(entry.models || [])], useModel = entry.useModel || '', target = id || useModel, gone = null;
     if (blob) {
       if (models.length >= MODEL_LIMIT) throw Error(`一个角色最多存 ${MODEL_LIMIT} 个模型，先删掉一个不用的`);
@@ -268,6 +324,9 @@ export function createVnHost({context, settings, backend, linesOf, voiced, play,
       if (!response.ok) throw Error(response.status === 413 ? '模型文件太大，酒馆（或它前面的服务器）不让上传这么大的文件' : '模型没能存进酒馆（' + response.status + '）');
       const made = {id: 'm-' + key, kind: info.kind, version: info.version, path: 'user/files/' + file, file: String(blob.name || (info.kind === 'vrm' ? 'model.vrm' : 'model.zip')), size: blob.size, title: info.title, frame: 'half', zoom: 1, lift: 0, map: {}, at: Date.now()};
       if (!normalizeModel(made)) throw Error('模型设置无效');
+      s = settings(); entry = s.vn.cast?.[store] || {sprite: '', looks: {}, actions: [], outfits: []};
+      models = [...(entry.models || [])];
+      if (models.length >= MODEL_LIMIT) throw Error(`一个角色最多存 ${MODEL_LIMIT} 个模型，先删掉一个不用的`);
       models.push(made); useModel = target = made.id;
     } else if (remove) {
       gone = models.find(m => m.id === target) || null;
@@ -306,7 +365,7 @@ export function createVnHost({context, settings, backend, linesOf, voiced, play,
     const extra = [];
     if (model.kind === 'vrm') for (const m of vn().moves || []) extra.push({id: m.id, label: m.label, words: m.words});
     else for (const [motion, words] of Object.entries(model.acts || {})) extra.push({id: 'motion:' + motion, label: motion, words});
-    for (const a of entry.actions || []) {
+    for (const a of actorActions(vn(),entry)) {
       if (a.kind === 'expression') continue;
       const same = MOVES.find(m => m.label === a.label || (a.words || []).some(w => m.words.includes(w)));
       if (same) extra.push({id: same.id, label: same.label, words: a.words});
@@ -322,7 +381,7 @@ export function createVnHost({context, settings, backend, linesOf, voiced, play,
    * else the one with this id is renamed / given words, or removed (its file deleted). Resolves to the list.
    */
   async function setMoveFile(blob, {id = '', label, words, remove = false} = {}) {
-    const s = settings(), list = [...(s.vn.moves || [])];
+    let list = [...(settings().vn.moves || [])];
     let gone = null;
     if (blob) {
       blob = await ownFile(blob);
@@ -332,6 +391,8 @@ export function createVnHost({context, settings, backend, linesOf, voiced, play,
       const response = await fetch('/api/files/upload', {method: 'POST', headers: context().getRequestHeaders(), body: JSON.stringify({name: file, data: await backend.base64(blob)})});
       if (!response.ok) throw Error('动作文件没能存进酒馆（' + response.status + '）');
       const base = String(blob.name || '').replace(/\.vrma$/i, '').trim();
+      list = [...(settings().vn.moves || [])];
+      if (list.length >= MOVE_FILE_LIMIT) throw Error(`动作文件最多存 ${MOVE_FILE_LIMIT} 个，先删掉不用的`);
       list.push({id: 'v-' + key, label: String(label || base || '动作').slice(0, 20), words: wordList(words ?? base), path: 'user/files/' + file, file: String(blob.name || file), size: blob.size, seconds: info.seconds, at: Date.now()});
     } else {
       const at = list.findIndex(m => m.id === id);
@@ -354,7 +415,7 @@ export function createVnHost({context, settings, backend, linesOf, voiced, play,
     bookSprite(name, emotion = '') {
       const cast = vn().cast || {};
       const own = cast[castKey(name)];
-      return own ? pickLook(own, {emotion, name, names: Object.keys(cast).map(storeName), outfit: wear()[name] || '', random: () => 0}) : '';
+      return own ? pickLook({...own,actions:actorActions(vn(),own)}, {emotion, name, names: Object.keys(cast).map(storeName), outfit: wear()[name] || '', random: () => 0}) : '';
     },
     get showing() { return !!stage; },
     status(phase) { stage?.status(phase); },
@@ -362,8 +423,8 @@ export function createVnHost({context, settings, backend, linesOf, voiced, play,
     /** A reply was drawn: the stage goes on with it. */
     rendered() { clearTimeout(endTimer); stage?.more(); },
     /** The tavern stopped writing: if nothing new came, the box comes back. */
-    ended() { clearTimeout(endTimer); endTimer = setTimeout(() => stage?.failed(), 800); },
-    close() { clearTimeout(endTimer); stage?.close(); stage = null; },
+    ended() { clearTimeout(endTimer); stage?.more(); endTimer = setTimeout(() => { stage?.more(); stage?.failed(); }, 800); },
+    close() { clearTimeout(endTimer); stage?.close(); stage = null; isolateChat(false); },
     dispose() { this.close(); },
     state: () => stage?.state() || null,
   };

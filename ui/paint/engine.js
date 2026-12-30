@@ -92,7 +92,7 @@ function pixelStep(pic, layer, box, before) { return {kind: 'pixels', layer: lay
  * Starts a stroke: brush, size (px), color ('#rrggbb'), erase, or smudge (the brush's tip pushes the layer's paint;
  * its opacity is how hard). The first point stamps at once. False on a locked layer or while something is lifted.
  */
-export function beginStroke(pic, {brush, size, color, erase = false, smudge = false}, point) {
+export function beginStroke(pic, {brush, size, color, erase = false, smudge = false, clone = null}, point) {
   const layer = activeLayer(pic);
   if (layer.locked || pic.float || !layer.g) return false;
   if (smudge) {
@@ -102,7 +102,11 @@ export function beginStroke(pic, {brush, size, color, erase = false, smudge = fa
   } else {
     pic.buffer.g?.clearRect(0, 0, pic.width, pic.height);
     // A tapering brush keeps its stamps: the end narrows only once it is known where the stroke ends.
-    pic.stroke = {brush, size, erase, layer, tip: coloredTip(pic.doc, brush, erase ? '#000000' : color), last: point, carry: 0, box: null, dist: 0, stamps: brush.taper ? [] : null};
+    const source = clone && {
+      x: clone.x - point.x, y: clone.y - point.y, image: flatten(pic),
+      patch: canvasOf(pic.doc, Math.ceil(size), Math.ceil(size)), mask: tipMask(pic.doc, brush).canvas
+    };
+    pic.stroke = {brush, size, erase, layer, source, tip: source ? null : coloredTip(pic.doc, brush, erase ? '#000000' : color), last: point, carry: 0, box: null, dist: 0, stamps: !source && brush.taper ? [] : null};
     pic.buffer.g?.save(); if (pic.buffer.g) clipSelection(pic.buffer.g, pic);
   }
   stamp(pic, point);
@@ -141,6 +145,17 @@ export function mirrored(pic, x, y) {
   return [];
 }
 const grow = (s, cx, cy, size) => { const r = size / 2 + 2, box = [Math.floor(cx - r), Math.floor(cy - r), Math.ceil(cx + r), Math.ceil(cy + r)]; s.box = s.box ? [Math.min(s.box[0], box[0]), Math.min(s.box[1], box[1]), Math.max(s.box[2], box[2]), Math.max(s.box[3], box[3])] : box; };
+function cloneStamp(g, source, x, y, size, alpha) {
+  const {patch, mask, image} = source, width = patch.canvas.width;
+  if (!g || !patch.g) return;
+  patch.g.clearRect(0, 0, width, width);
+  patch.g.globalCompositeOperation = 'source-over';
+  patch.g.drawImage(image, x + source.x - size / 2, y + source.y - size / 2, size, size, 0, 0, width, width);
+  patch.g.globalCompositeOperation = 'destination-in';
+  patch.g.drawImage(mask, 0, 0, width, width);
+  g.globalAlpha = clamp(alpha, 0, 1);
+  g.drawImage(patch.canvas, x - size / 2, y - size / 2, size, size);
+}
 function stamp(pic, {x, y, p}) {
   const s = pic.stroke, {size: full, alpha} = stampOf(s.brush, s.size, p), g = pic.buffer.g;
   const size = s.stamps ? full * taperAt(s.brush, s.size, s.dist) : full;
@@ -148,6 +163,11 @@ function stamp(pic, {x, y, p}) {
     smudgeStamp(pic, x, y, size, s.brush.opacity * (alpha / Math.max(.01, s.brush.flow)));
     const r = size / 2 + 2, box = [Math.floor(x - r), Math.floor(y - r), Math.ceil(x + r), Math.ceil(y + r)];
     s.box = s.box ? [Math.min(s.box[0], box[0]), Math.min(s.box[1], box[1]), Math.max(s.box[2], box[2]), Math.max(s.box[3], box[3])] : box;
+    return;
+  }
+  if (s.source) {
+    cloneStamp(g, s.source, x, y, size, alpha);
+    grow(s, x, y, size);
     return;
   }
   const jitter = s.brush.jitter * size;
@@ -219,8 +239,8 @@ function restore(pic, step, which) {
   }
   if (step.kind === 'order') { const order = step[which]; pic.layers.sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id)); }
 }
-export function undo(pic) { const step = pic.history.pop(); if (!step) return false; restore(pic, step, 'before'); pic.future.push(step); pic.changed++; return true; }
-export function redo(pic) { const step = pic.future.pop(); if (!step) return false; restore(pic, step, 'after'); pic.history.push(step); pic.changed++; return true; }
+export function undo(pic) { if (pic.float) return false; const step = pic.history.pop(); if (!step) return false; restore(pic, step, 'before'); pic.future.push(step); pic.changed++; return true; }
+export function redo(pic) { if (pic.float) return false; const step = pic.future.pop(); if (!step) return false; restore(pic, step, 'after'); pic.history.push(step); pic.changed++; return true; }
 
 // ---------- layers ----------
 function insertLayer(pic, at, props = {}) {
@@ -260,9 +280,27 @@ export function moveLayer(pic, id, by) { const at = pic.layers.findIndex(l => l.
 export function moveLayerTo(pic, id, to) {
   const at = pic.layers.findIndex(l => l.id === id);
   if (at < 0 || to < 0 || to >= pic.layers.length || to === at) return false;
-  const before=stackState(pic), target=pic.layers[to], [layer]=pic.layers.splice(at,1);
-  layer.group=target.group||'';pic.layers.splice(to,0,layer);
-  pic.groups=pic.groups.filter(g=>pic.layers.some(l=>l.group===g.id));keepStack(pic,before);
+  return moveLayersTo(pic, [id], to + Number(to > at), pic.layers[to].group || '');
+}
+/** Move a stack in one history entry. At is a gap in the original stack (0 = below all layers). */
+export function moveLayersTo(pic, ids, at, group = '') {
+  if (pic.stroke || pic.float || !Number.isInteger(at) || at < 0 || at > pic.layers.length) return false;
+  if (group && !pic.groups.some(g => g.id === group)) return false;
+  const picked = new Set(ids), carried = pic.layers.filter(layer => picked.has(layer.id));
+  if (!carried.length || carried.length !== picked.size) return false;
+  const remaining = pic.layers.filter(layer => !picked.has(layer.id));
+  const index = pic.layers.slice(0, at).filter(layer => !picked.has(layer.id)).length;
+  const below = remaining[index - 1]?.group, above = remaining[index]?.group;
+  if (group && group !== below && group !== above && remaining.some(layer => layer.group === group)) return false;
+  if (!group && below && below === above) return false;
+  const next = [...remaining.slice(0, index), ...carried, ...remaining.slice(index)];
+  if (carried.every(layer => (layer.group || '') === group) && next.every((layer, i) => layer === pic.layers[i])) return false;
+  const before = stackState(pic);
+  for (const layer of carried) layer.group = group;
+  pic.layers = next;
+  const groups = new Set(next.map(layer => layer.group));
+  pic.groups = pic.groups.filter(g => groups.has(g.id));
+  keepStack(pic, before);
   return true;
 }
 /** Changes a layer's settings (name, opacity, blend, clip, alphaLock, locked, reference, visible), undoable. */
@@ -308,10 +346,13 @@ export function groupLayers(pic,ids,name='新建组') {
   keepStack(pic,before);return id;
 }
 export function setLayerGroup(pic,id,patch) {
-  const group=pic.groups.find(g=>g.id===id);if(!group)return false;const before=stackState(pic);
-  if(typeof patch.name==='string'&&patch.name.trim())group.name=patch.name.trim().slice(0,40);
-  for(const k of ['visible','collapsed'])if(typeof patch[k]==='boolean')group[k]=patch[k];
-  if(Object.keys(patch).every(k=>k==='collapsed'))pic.changed++;else keepStack(pic,before);return true;
+  const group=pic.groups.find(g=>g.id===id);if(!group)return false;
+  const next={...group};
+  if(typeof patch.name==='string'&&patch.name.trim())next.name=patch.name.trim().slice(0,40);
+  for(const k of ['visible','collapsed'])if(typeof patch[k]==='boolean')next[k]=patch[k];
+  const keys=['name','visible','collapsed'].filter(k=>next[k]!==group[k]);if(!keys.length)return false;
+  const before=stackState(pic);Object.assign(group,next);
+  if(keys.every(k=>k==='collapsed'))pic.changed++;else keepStack(pic,before);return true;
 }
 export function ungroupLayers(pic,id) {
   if(!pic.groups.some(g=>g.id===id))return false;const before=stackState(pic);

@@ -2,8 +2,10 @@
 // and place its id on the home screen below (a reserved slot is replaced by the id).
 //   colors: [tile top, tile bottom / glyph shade, glyph accent]
 export const APPS = {
-  journal: {name:'手账', eyebrow:'Journal', colors:['#e6cdb4','#8b6243','#f4e2a6']},
-  bookshelf: {name: '书架', eyebrow: '书架', colors: ['#e8d6af', '#96724a', '#f8ecce']},
+  bookshelf: {name: '书架', eyebrow: 'Bookshelf', colors: ['#e8d6af', '#96724a', '#f8ecce']},
+  browser: {name: '浏览器', eyebrow: 'Browser', colors: ['#a0dfff', '#357bd4', '#b8f5e2']},
+  story: {name: '剧情', eyebrow: 'Story', colors: ['#d6c7ff', '#6d57c9', '#ffd479']},
+  journal: {name: '手账', eyebrow: 'Journal', colors: ['#ffd5b8', '#d46b57', '#fff0a6']},
   logs: {name: '日志', eyebrow: 'Logs', colors: ['#b9d9ed', '#557c9e', '#a7f3cb']},
   roles: {name: '角色', eyebrow: 'Character', colors: ['#9ad8ff', '#4a9af0', '#ff9dbb']},
   engines: {name: '引擎', eyebrow: 'Wallet', colors: ['#cdb6ff', '#8a6cf2', '#fff09a']},
@@ -38,7 +40,7 @@ export const HOME = {
   pages: [
     ['roles', 'engines', 'presets', 'library', 'gallery', 'notes', 'forum', 'peek'],
     ['sounds', 'assistant', 'music', 'games', 'paint', 'vn', 'logs', 'indie', 'picbook', 'ledger', 'wardrobe', 'generator'],
-    ['bookshelf', 'journal']
+    ['bookshelf', 'browser', 'story', 'journal']
   ],
   dock: ['chat', 'draw', 'listen', 'settings']
 };

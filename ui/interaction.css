@@ -1,0 +1,231 @@
+/* Keep the phone iframe's root viewport locked so mobile soft-keyboard focus never scrolls html inside the frame. */
+html { overflow:hidden; overscroll-behavior:none }
+
+/* The symbol is decorative. Only the label takes the remaining space. */
+.field.catalog-input { display:grid; grid-template-columns:minmax(0,1fr) auto; align-items:center; gap:8px }
+.field.catalog-input input { width:100%; min-width:0; margin:0 }
+.catalog-input button { width:auto; min-height:40px; margin:0; padding-inline:12px }
+.catalog-input [data-action=reset] { grid-column:1/-1; justify-self:start }
+.catalog-results .catalog-row { display:grid; grid-template-columns:24px minmax(0,1fr) auto; align-items:center; gap:10px; padding:9px 2px; min-height:45px; width:100%; border:0; border-radius:0; background:transparent; color:var(--ink); text-align:left; font:inherit }
+.catalog-row + .catalog-row { border-top:1px solid var(--line) }
+.catalog-row .catalog-symbol { display:grid; place-items:center; width:24px; color:var(--accent) }
+.catalog-row svg { width:19px; height:19px }
+.catalog-label { display:grid; gap:2px; min-width:0; overflow-wrap:anywhere; line-height:1.35 }
+.catalog-label small { color:var(--ink2); font-size:12px }
+.catalog-row[aria-pressed=true] { color:var(--accent) }
+
+:where(button:enabled):active { filter:brightness(.92) }
+/* The 3D buttons (.primary/.secondary/.danger) press by sinking, and their shadow shortens with them (phone.css).
+   They are left out here: a scale on top of the sink would leave the shadow shrinking under a button that does
+   not move, and aero / fresh skins (skins.css) would sink while the default skin only shrank. */
+:is(.nav-button,.round-button,.chip-button,.engine-tab):not(.primary):not(.secondary):not(.danger) { transition:transform .32s var(--spring,cubic-bezier(.34,1.3,.64,1)),background-color .18s,color .18s,border-color .18s,box-shadow .18s }
+:is(.nav-button,.round-button,.chip-button,.engine-tab):not(.primary):not(.secondary):not(.danger):enabled:active { transform:scale(.95); transition-duration:.08s }
+
+/* Control Center: constant blur layer animated via compositor opacity instead of per-frame blur(calc(...)).
+   Keep .overlay.top free of isolation/opacity animations so ::before always blurs the live backdrop behind it. */
+.overlay.top,.overlay-out.top { animation:none; background:transparent; -webkit-backdrop-filter:none; backdrop-filter:none }
+.overlay.top::before,.overlay-out.top::before { content:""; position:absolute; inset:0; z-index:0; pointer-events:none; background:rgba(20,40,80,.3); -webkit-backdrop-filter:blur(16px); backdrop-filter:blur(16px); opacity:var(--pull,1) }
+.overlay.top:not(.pulled)::before { animation:fade .2s }
+.overlay.top .sheet,.overlay-out.top .sheet { position:relative; z-index:1 }
+.overlay.top.pulled,.overlay.top.pulled .sheet { animation:none }
+.overlay.top.pulling { background:transparent; -webkit-backdrop-filter:none; backdrop-filter:none }
+.overlay.top.settling { transition:none }
+.overlay.top.settling::before { transition:opacity .28s ease-out }
+.overlay.top.settling .sheet { transition:transform .3s cubic-bezier(.2,.9,.3,1),opacity .28s ease-out }
+
+/* Grounded bottom-sheet entrance & smooth Dynamic Island inner reveal */
+@keyframes sheet-in { from { opacity:.25; transform:translateY(48px) scale(.985) } }
+@keyframes island-content-in { from { opacity:0; transform:scale(.86) } }
+.island[data-active] .island-avatar,.island[data-active] .island-title,.island[data-active] .island-wave:not([hidden]) { animation:island-content-in .22s var(--spring-soft,cubic-bezier(.23,1,.32,1)) both }
+
+/* Today page: .today-veil already blurs the wallpaper behind, so cards skip a second per-card GPU blur */
+.today-page .tw { -webkit-backdrop-filter:none; backdrop-filter:none; background:var(--card); background:color-mix(in srgb,var(--card) 92%,transparent) }
+
+/* Shared compositor-only skeleton shimmer (uses semantic theme vars, zero background-position repaint) */
+.phone-skeleton { position:relative; overflow:hidden; border-radius:14px; background:var(--card2); border:1px solid var(--line) }
+.phone-skeleton::after { content:""; position:absolute; inset:0; transform:translateX(-100%); background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--card) 72%,transparent),transparent); animation:phone-shimmer 1.35s ease-in-out infinite }
+@keyframes phone-shimmer { to { transform:translateX(100%) } }
+
+/* ---------- 滑动锁: a lock on a drawing parameter's knob (ui/slider-lock.js) ----------
+   The native range keeps keyboard support. The decoration sits over its 46px pointer target. */
+.field.has-lock{position:relative}
+.field input.slider[data-lock]{-webkit-appearance:none;appearance:none;background:none;height:46px;min-height:46px;margin:0;pointer-events:none}
+.slider[data-lock]::-webkit-slider-runnable-track{height:46px;background:transparent}
+.slider[data-lock]::-webkit-slider-thumb{-webkit-appearance:none;width:46px;height:46px;border:0;border-radius:50%;background:transparent}
+.slider[data-lock]::-moz-range-track{height:46px;background:transparent}
+.slider[data-lock]::-moz-range-thumb{width:46px;height:46px;border:0;border-radius:50%;background:transparent}
+.sl-art{position:absolute;inset:auto 0 0;height:46px;touch-action:pan-y;cursor:pointer;user-select:none;-webkit-tap-highlight-color:transparent;--p:0;--key:var(--e-btn,var(--accent-btn))}
+/* The rail is inset by the knob's radius, so a knob at 0 or 100% stays inside the field (the card around it clips
+   what overflows). The native thumb is the same width, so the two agree on where the value is. */
+.sl-art::before,.sl-fill{content:"";position:absolute;left:23px;right:23px;top:50%;height:4px;margin-top:-2px;border-radius:8px;background:var(--line)}
+.sl-fill{background:var(--key);transform-origin:left center;transform:scaleX(var(--p));transition:background .25s}
+/* Ticks come out only while dragging: they are for finding a value, not for looking at all day. */
+.sl-art::after{content:"";position:absolute;left:23px;right:23px;top:calc(50% + 7px);height:4px;opacity:0;transition:opacity .2s cubic-bezier(.2,.8,.2,1);
+  background:repeating-linear-gradient(90deg,var(--ink2) 0 1px,transparent 1px calc(100% / var(--ticks,10)))}
+.field.dragging .sl-art::after{opacity:.35}
+/* Unlocking: a light runs down the rail once, saying the slider can be moved now. */
+.sl-beam{position:absolute;left:23px;right:23px;top:calc(50% - 6px);height:12px;border-radius:8px;overflow:hidden;opacity:0}
+.sl-beam::after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,transparent,color-mix(in srgb,var(--key) 55%,transparent),transparent)}
+.sl-art.beaming .sl-beam{opacity:1}
+.sl-art.beaming .sl-beam::after{animation:sl-beam .5s cubic-bezier(.2,.8,.2,1)}
+@keyframes sl-beam{to{transform:translateX(100%)}}
+.sl-knob{position:absolute;top:0;left:calc(23px + (100% - 46px) * var(--p));width:46px;height:46px;margin-left:-23px;display:grid;place-items:center}
+.sl-art.refused .sl-knob{animation:sl-refuse .32s cubic-bezier(.2,.8,.2,1)}
+@keyframes sl-refuse{20%{transform:translateX(-4px)}45%{transform:translateX(4px)}70%{transform:translateX(-2px)}100%{transform:none}}
+.sl-face{position:relative;width:21px;height:21px;display:grid;place-items:center;border-radius:50%;overflow:hidden;background:var(--key);color:var(--e-on,var(--on-accent));box-shadow:0 1px 2px rgba(0,0,0,.15);
+  transition:transform .28s var(--spring,cubic-bezier(.34,1.3,.64,1)),background .2s}
+/* A light that follows the pointer over the knob (same idea as .spotlight above, small enough to be a gradient). */
+.sl-face::before{content:"";position:absolute;inset:0;border-radius:50%;opacity:0;transition:opacity .2s;background:radial-gradient(14px circle at var(--mx,50%) var(--my,50%),rgba(255,255,255,.7),transparent 70%)}
+.field.held .sl-face::before{opacity:1}
+.field.held .sl-face{transform:scale(.9);transition-duration:.08s}
+.field.locked .sl-art{--key:var(--ink2)}
+.field.locked .slider[data-lock]{cursor:pointer}
+.lora-row .field.lora-slider{margin:2px 0 0}
+.lora-row .field.lora-slider .meter-label{margin:0;font-size:12px}
+.lora-row.off .field.lora-slider{opacity:.5}
+/* A tap on the knob leaves the browser's own focus ring on the input (a wide blue box around the whole rail). The
+   lock's knob is what was pressed, so the ring goes on the knob — and only for the keys, not for a tap. */
+.slider[data-lock]:focus{outline:none}
+.slider[data-lock]:focus-visible{outline:none}
+.slider[data-lock]:focus-visible ~ .sl-art .sl-face{outline:2px solid var(--accent);outline-offset:3px}
+/* The lock: the body stays put and only the keyhole turns between upright and flat, with the circle's colour. A
+   shackle that swings open leaves the body and reads as a badly drawn icon, so it does not move. */
+.sl-face svg{display:block;width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round}
+.sl-keyhole{transform-box:view-box;transform-origin:12px 16px;transition:transform .32s var(--spring,cubic-bezier(.34,1.3,.64,1))}
+.sl-shell{fill:currentColor;stroke:none}
+.sl-keyhole{stroke:var(--key);transition-property:transform,stroke}
+.sl-latch{transition:opacity .16s}
+.field:not(.locked) .sl-latch{opacity:0}
+.field:not(.locked) .sl-keyhole{transform:rotate(90deg)}
+/* Reduced motion: what moves is at its end at once. The keyhole's turn and the colour still say which state it is in. */
+@media (prefers-reduced-motion:reduce){.sl-face,.sl-fill,.sl-art::after,.sl-keyhole,.sl-latch{transition:none}}
+
+button:focus-visible { outline:2px solid var(--accent,currentColor); outline-offset:2px }
+button[aria-busy=true] { cursor:progress }
+button[aria-busy=true]::after { content:""; display:inline-block; box-sizing:border-box; width:.92em; height:.92em; vertical-align:middle; margin-inline-start:5px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:phone-wait .75s linear infinite }
+@keyframes phone-wait { to { transform:rotate(360deg) } }
+
+.reading-stage .reading-page { margin:max(12px,env(safe-area-inset-top)) var(--read-margin) calc(26px + env(safe-area-inset-bottom)) }
+.reading-stage .reading-bar { padding:max(8px,env(safe-area-inset-top)) 12px 8px }
+.reading-stage .reading-bottom { padding:12px 15px max(6px,env(safe-area-inset-bottom)) }
+.reading-folio { bottom:calc(6px + env(safe-area-inset-bottom)) }
+.reading-reader:not(.reading-hidden) .reading-folio { visibility:hidden }
+.reading-hidden :is(.reading-bar,.reading-bottom) { visibility:hidden }
+.reading-stage .reading-bar button,.reading-stage .reading-bottom button { min-height:40px; min-width:40px }
+.reading-leaf,.reading-leaf-front,.reading-leaf-back { position:absolute; inset:0; overflow:hidden; pointer-events:none }
+.reading-leaf { z-index:2; filter:drop-shadow(1px 1px 4px #0004) }
+.reading-leaf-front,.reading-leaf-back { background-color:var(--paper); will-change:clip-path }
+.reading-leaf-back { box-shadow:inset 0 0 20px #0001 }
+.reading-art { display:block; break-inside:avoid; text-indent:0 }
+.reading-art [hidden] { display:none }
+.reading-art-image { display:block; width:100%; border:0; padding:0; background:transparent; color:inherit; touch-action:manipulation }
+.reading-content .reading-art-image img { display:block; max-width:100%; max-height:68dvh; width:auto; margin:4px auto }
+.reading-art.folded .reading-art-image img { display:none }
+.reading-art.folded .reading-art-image::after { content:"展开插图"; font-size:13px; opacity:.8 }
+.reading-art-status { display:flex; align-items:center; gap:8px; padding:7px 10px; margin-block:4px; border-inline-start:2px solid currentColor; font:13px/1.4 system-ui; color:inherit; background:color-mix(in srgb,currentColor 7%,transparent) }
+.reading-art-status button { font:inherit; color:inherit; background:transparent; border:0; text-decoration:underline }
+@media (prefers-reduced-motion:reduce) { button[aria-busy=true]::after,.phone-skeleton::after { animation:none } }
+
+.reading-stage .reading-tools { background:#343637; color:#fff; isolation:isolate; border:1px solid color-mix(in srgb,currentColor 22%,transparent); border-radius:12px; gap:0; padding:2px }
+.reading-tools .reading-tool { display:grid; place-items:center; width:42px; height:42px; background:transparent; color:inherit; border:0; border-radius:9px; box-shadow:none; padding:0 }
+.reading-tool svg { width:18px; height:18px }
+.reading-tool:active { background:color-mix(in srgb,currentColor 12%,transparent) }
+
+.chat-send-preview{display:block;margin:0 auto 14px;max-width:100%;max-height:32dvh;object-fit:contain;border-radius:12px}
+
+[data-conversations] .sw-main { background:transparent; box-shadow:none }
+[data-conversations] .sw-row + .sw-row { border-top:0 }
+[data-conversations] .sw-row + .sw-row .conv::before { content:""; position:absolute; inset:0 14px auto 76px; height:1px; background:var(--line) }
+[data-conversations] .sw-actions { clip-path:inset(0 0 0 calc(100% - var(--sw-p,0) * 100%)) }
+.segmented.voice-modes { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); margin:0 }
+.segmented.voice-modes button { white-space:normal; min-width:0; min-height:44px; text-wrap:balance; line-height:1.25 }
+
+/* WebKit/Safari UA stylesheet sets `button { align-items: flex-start }`, shrinking column-flex button children to fit-content. */
+button.bank-card, button.widget, button.packet, button.chat-photo.described { align-items:stretch }
+.bank-card .card-top, .bank-card .card-number, .bank-card .card-bottom { width:100%; min-width:0 }
+.bank-card .card-top { gap:8px }
+.bank-card .card-name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.bank-card .card-kind { flex:none; white-space:nowrap }
+button.widget > .widget-head, button.widget > .widget-line, button.widget > .who,
+button.packet > .pk-main, button.packet > .pk-foot,
+button.chat-photo.described > .ph-art, button.chat-photo.described > .ph-cap { width:100%; min-width:0 }
+
+/* Adventure Journal desktop widget */
+.tw-jn-loc { font-size:15px; font-weight:900; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.tw-jn-row { display:flex; align-items:baseline; justify-content:space-between; gap:8px; min-width:0 }
+.tw-jn-bond { display:grid; gap:4px; font-size:12px; color:var(--ink2) }
+.tw-jn-bond span { display:flex; justify-content:space-between; gap:6px; overflow:hidden; white-space:nowrap }
+.tw-jn-bond b { color:var(--accent-ink); font-weight:900 }
+.tw-jn-bar { display:block; height:6px; border-radius:999px; background:var(--card2); overflow:hidden }
+.tw-jn-bar em { display:block; height:100%; border-radius:999px; background:var(--accent-btn); font-style:normal }
+
+/* Inline input + action button row shared across draw-styles, engines, assistant, music, voice-model-picker, and web-share. */
+.music-selfhost{display:flex;gap:8px;align-items:center}
+.music-selfhost input{flex:1;min-width:0}
+.music-selfhost button{flex:none;white-space:nowrap}
+.music-selfhost textarea.custom-box{flex:1;min-width:0;resize:none;field-sizing:content;min-height:0;max-height:8.5em;overflow-y:auto}
+
+/* Cross-app return breadcrumb pill on top nav back button */
+.nav-button.has-return{width:auto;min-width:44px;height:36px;padding:0 12px 0 8px;display:inline-flex;align-items:center;gap:3px;border-radius:999px;background:var(--accent-soft);border:1px solid var(--line);font:700 12.5px/1 inherit}
+.nav-button.has-return svg{width:18px;height:18px;flex:none}
+.nav-back-label{white-space:nowrap;max-width:120px;overflow:hidden;text-overflow:ellipsis}
+
+/* Mobile touch GPU smoothness: avoid continuous backdrop-filter readback over scrolling lists and animated wallpapers. */
+@media (pointer:coarse){
+  .qq-tabs,.select-bar,.sw-bar,.segmented.album-tabs{
+    -webkit-backdrop-filter:none;backdrop-filter:none;
+    background:var(--card);
+  }
+  .screen:not([data-still]) .home .widget,
+  .screen:not([data-still]) .home .icon-tile{
+    -webkit-backdrop-filter:none;backdrop-filter:none;
+  }
+  .screen:not([data-still]) .wm-band{filter:none}
+}
+
+/* === Voice Call 2.0: Live Acoustic Avatar Aura & Sentence-by-Sentence Smooth Subtitles === */
+.call-av{isolation:isolate}
+.call-av .avatar{position:relative;z-index:1}
+.call-aura{position:absolute;inset:0;pointer-events:none;z-index:0}
+.call-aura i{position:absolute;inset:0;border-radius:50%;border:2px solid var(--accent);opacity:0;transform:scale(1);transition:opacity .26s ease,transform 85ms ease-out;will-change:transform,opacity}
+.call-screen[data-speaking] .call-aura i:nth-child(1){opacity:calc(.26 + var(--call-amp,.3) * .56);transform:scale(calc(1.06 + var(--call-amp,.3) * .22));background:var(--accent-soft)}
+.call-screen[data-speaking] .call-aura i:nth-child(2){opacity:calc(.18 + var(--call-amp,.3) * .42);transform:scale(calc(1.16 + var(--call-amp,.3) * .34))}
+.call-screen[data-speaking] .call-aura i:nth-child(3){opacity:calc(.10 + var(--call-amp,.3) * .28);transform:scale(calc(1.26 + var(--call-amp,.3) * .44))}
+.call-screen[data-state=talking] .call-top h2{margin-top:16px}
+.call-screen[data-speaking] .call-av .avatar{transform:scale(calc(1 + var(--call-amp,0) * .045));transition:transform 90ms ease-out}
+
+.call-lines .cl{animation:none}
+.call-lines .cl.is-new{animation:call-line-in .36s cubic-bezier(.22,1.18,.36,1) both}
+@keyframes call-line-in{from{opacity:0;transform:translateY(14px) scale(.97)}to{opacity:1;transform:none}}
+
+/* Clip scrolling sheet content cleanly to the rounded bottom corners across all skins and WebKit browsers. */
+.overlay:not(.top):not(.pop) .sheet,
+.overlay-out:not(.top):not(.pop) .sheet { overflow:hidden; isolation:isolate }
+.overlay:not(.top):not(.pop) .sheet-body,
+.overlay-out:not(.top):not(.pop) .sheet-body { border-bottom-left-radius:inherit; border-bottom-right-radius:inherit }
+
+/* Story-phone sheet (正文和手机): clean paired controls and inset status sub-cards */
+.sp-pair { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; padding:4px 0 6px }
+.sp-pair .field { margin:0; min-width:0 }
+.sp-pair .field > span { font-size:13px; white-space:nowrap }
+.sp-pair .field input:disabled { opacity:.55 }
+.sp-note { margin:2px 0 8px; font-size:12.5px; line-height:1.5; color:var(--ink2) }
+.sp-inline-btn { margin:0 0 6px }
+.sp-inset { display:grid; gap:6px; margin:4px 0 10px; padding:11px 12px; border-radius:14px; background:var(--card2); border:1px solid var(--line) }
+.sp-inset-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:6px }
+.sp-inset-kicker { font-size:12px; font-weight:700; color:var(--ink2) }
+.sp-inset-actions { display:inline-flex; flex-wrap:wrap; gap:6px }
+.sp-inset-actions .chip-button { min-height:32px; padding:4px 10px; font-size:12.5px }
+.sp-inset-val { font-size:14px; font-weight:800; line-height:1.4; color:var(--ink); overflow-wrap:anywhere }
+.sp-inset-meta { font-size:12px; line-height:1.45; color:var(--ink2); overflow-wrap:anywhere }
+@media (max-width:335px) {
+  .sp-pair { grid-template-columns:minmax(0,1fr); gap:8px }
+}
+
+/* Android WebView / kiosk file-button hit-testing */
+.list-row.file-button { display:flex }
+.file-button > input[type="file"] { z-index:1; font-size:0 }
+
+@media (prefers-reduced-motion:reduce){
+  .call-aura i,.call-av .avatar,.call-lines .cl.is-new{animation:none !important;transition:none !important}
+}

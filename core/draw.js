@@ -1,3 +1,6 @@
+import {pictureTemplate} from './output-tags.js';
+import {storyScope} from './story-scope.js';
+import {applyStoryAppearance, readAppearanceChange, storyAppearanceRule} from './story-appearance.js';
 // Drawing settings, the LLM-facing drawing preset, and <img>…</img> picture blocks in chat text.
 //
 // Two kinds of preset live here:
@@ -12,7 +15,7 @@
 //   角色 name｜tags｜sentence; both forms are read.
 //   新外貌 name｜fixed appearance (first appearance of a named character; the plugin saves it to the 角色 App)
 //   位置 Pn (only when pictures are planned after the reply: which paragraph the picture follows)
-// Two ways to get blocks (draw.mode): 'separate' asks the model in its own request after the reply is written and
+// Ways to get blocks (draw.mode): 'separate' asks the model in its own request after the reply is written and
 // inserts the blocks; 'inline' injects the rules into the story request so the reply carries the blocks itself.
 import {promptText, promptTemplate} from './prompt-rules.js';
 import {defaultDrawParams, normalizeDrawParams, guardParams, relayUrl, NAI_MODEL_NAMES} from './novelai.js';
@@ -23,6 +26,7 @@ import {tidyGroups, layerTree} from './layers.js';
 import {DRAW_ENGINES, DRAW_ENGINE_NAMES, defaultGpt, normalizeGpt, defaultComfy, normalizeComfy} from './image-engines.js';
 import {escapeHTML, isPlaceholderRole} from './protocol.js';
 
+const primaryRoleRule = draw => draw?.engine === 'nai' && draw.storyNaiRef ? '\n多人配图可在出图块里写一行「主角：名字」，名字取自本张图的角色行。' : '';
 const BLOCK = ['<img>', '画幅：竖 / 横 / 方', '场景：英文 tag', '角色：名字｜这一刻的 tag｜不要出现的 tag｜站位（画面里每个人单独一行，每一行都以「角色：」开头）', '新外貌：名字｜固定外貌 tag（只在名单外的新角色第一次出现时写）', '</img>'];
 export const PIC_TAG_FORMAT = BLOCK.join('\n');
 export const PLAN_TAG_FORMAT = [BLOCK[0], '位置：P几（这张图放在哪一段后面）', ...BLOCK.slice(1)].join('\n');
@@ -101,7 +105,7 @@ export const DEFAULT_DRAW_ENTRIES = Object.freeze([
   ].join('\n')},
   {id: 'identity', title: '作品角色与新角色', text: [
     '明确来自已有动画、游戏、小说的角色，tag 第一个写模型认得的英文识别 tag，格式「角色名 (作品名)」，比如 hatsune miku (vocaloid)；括号不转义，作品名不缩写。拿不准是哪部作品就当原创角色，不写。',
-    '名单里没有、但有名字的新角色第一次入画时，在这个出图块里加一行「新外貌」：名字｜固定外貌 tag。只写不会随场景变的特征：1girl 或 1boy、发型发色、瞳色、体型、显眼的特征，作品角色把识别 tag 放最前；不写衣服、表情、动作。名字照正文原文，中文名不要翻译或改成拼音。'
+    '名单里没有、但有名字的新角色第一次入画时，在这个出图块里加一行「新外貌」：名字｜固定外貌 tag。按顺序尽量写全不会随场景变的特征：1girl 或 1boy、具体年龄与年龄段（如 19yo, teenage / young woman / mature female）、肤色、发色发长发型与刘海、瞳色与眼型、脸型气质、体型身高与身材特征、显眼固定标记（泪痣、疤痕、眼镜、兽耳等）；作品角色把识别 tag 放最前；不要写人种或国籍词，也不写衣服、表情、动作。名字照正文原文，中文名不要翻译或改成拼音。'
   ].join('\n')},
   {id: 'size', title: '画幅', text: '「画幅」写 竖、横、方 之一：单人、站姿、特写、贴得很近的两个人用竖；多人铺开、远景、全景用横。先想好镜头再定画幅，拿不准用竖。'}
 ]);
@@ -302,19 +306,67 @@ const DEFAULT_PRESET = {id: 'default', name: '默认出图规则', rev: PRESET_R
  * Vibe Transfer in the drawing app: on or off for every picture (whatever the 画风), what is in use (a group, or one
  * vibe), and the groups: [{id, name, items: [{vibe, strength}]}]. The vibes themselves live in the local library.
  */
+export const VIBE_GROUP_LIMIT = 50;
 export const defaultVibe = () => ({enabled: false, use: {kind: '', id: ''}, groups: []});
 export function normalizeVibeSettings(value) {
   const v = value && typeof value === 'object' ? value : {};
   const groups = (Array.isArray(v.groups) ? v.groups : []).slice(0, 200).map(g => ({
     id: /^[\w-]{1,64}$/.test(String(g?.id || '')) ? String(g.id) : crypto.randomUUID(), name: text(g?.name, 40).trim() || 'Vibe 组',
-    items: (Array.isArray(g?.items) ? g.items : []).filter(i => /^[0-9a-f]{64}$/.test(String(i?.vibe || ''))).filter((i, n, all) => all.findIndex(x => x.vibe === i.vibe) === n).slice(0, 50).map(i => ({vibe: i.vibe, strength: vibeStrength(i.strength), ...(i.enabled === false ? {enabled: false} : {})}))
+    items: (Array.isArray(g?.items) ? g.items : []).filter(i => /^[0-9a-f]{64}$/.test(String(i?.vibe || ''))).filter((i, n, all) => all.findIndex(x => x.vibe === i.vibe) === n).slice(0, VIBE_GROUP_LIMIT).map(i => ({vibe: i.vibe, strength: vibeStrength(i.strength), ...(i.enabled === false ? {enabled: false} : {})}))
   }));
   const kind = ['group', 'vibe'].includes(v.use?.kind) ? v.use.kind : '', id = typeof v.use?.id === 'string' ? v.use.id : '';
   const use = kind === 'group' && groups.some(g => g.id === id) || kind === 'vibe' && /^[0-9a-f]{64}$/.test(id) ? {kind, id} : {kind: '', id: ''};
   return {enabled: !!v.enabled, use, groups, normalize: v.normalize !== false};
 }
+/**
+ * Local storage safety ceilings (characters, NOT model token budgets).
+ * Model token budgets are tracked separately in core/tokens.js.
+ * Normal user prompts must never be silently truncated; write entry points reject over-limit inputs explicitly.
+ */
+export const DRAW_PROMPT_LIMITS = Object.freeze({
+  style: 32768,
+  chunk: 32768,
+  presetEntry: 65536,
+  roleAppearance: 32768,
+  roleNegative: 32768,
+  picturePrompt: 32768,
+  photoInfo: 65536,
+});
+export const STYLE_FIELD_LABELS = Object.freeze({
+  artist: '画师串',
+  positive: '固定正面',
+  negative: '固定负面',
+});
+export function assertStylePrompts(style, styleName = '') {
+  const prefix = styleName ? `画风「${styleName}」的` : '';
+  for (const key of ['artist', 'positive', 'negative']) {
+    if (style?.[key] === undefined) continue;
+    if (typeof style[key] !== 'string') throw Error(`${prefix}${STYLE_FIELD_LABELS[key]}格式无效`);
+    if (style[key].length > DRAW_PROMPT_LIMITS.style) {
+      throw Error(`${prefix}${STYLE_FIELD_LABELS[key]}超出单字段本地保存上限（当前 ${style[key].length} 字符，上限 ${DRAW_PROMPT_LIMITS.style} 字符），已保留原内容未覆盖`);
+    }
+  }
+}
+export function assertChunksLength(chunks) {
+  if (!Array.isArray(chunks)) return;
+  for (const c of chunks) {
+    if (typeof c?.text === 'string' && c.text.length > DRAW_PROMPT_LIMITS.chunk) {
+      const label = String(c.name || '').trim() ? `提示词片段「${String(c.name).trim()}」` : '提示词片段';
+      throw Error(`${label}超出本地保存上限（当前 ${c.text.length} 字符，上限 ${DRAW_PROMPT_LIMITS.chunk} 字符），已保留原内容未覆盖`);
+    }
+  }
+}
+export function assertDrawPresetLength(preset) {
+  if (!Array.isArray(preset?.entries)) return;
+  for (const e of preset.entries) {
+    if (typeof e?.text === 'string' && e.text.length > DRAW_PROMPT_LIMITS.presetEntry) {
+      const label = String(e.title || '').trim() ? `绘图预设条目「${String(e.title).trim()}」` : '绘图预设条目';
+      throw Error(`${label}超出本地保存上限（当前 ${e.text.length} 字符，上限 ${DRAW_PROMPT_LIMITS.presetEntry} 字符），已保留原内容未覆盖`);
+    }
+  }
+}
 /** 提示词片段 (NovelAI's Prompt Chunks): words kept under a name, written as !macro:名字! or picked after typing @. */
-export const CHUNK_LIMITS = {count: 200, name: 40, text: 8000};
+export const CHUNK_LIMITS = {count: 200, name: 40, text: DRAW_PROMPT_LIMITS.chunk};
 export function normalizeChunks(value) {
   const out = [], names = new Set();
   for (const c of Array.isArray(value) ? value : []) {
@@ -350,11 +402,16 @@ export function normalizeMaskLook(value) {
   return {color: /^#[0-9a-f]{6}$/i.test(String(value?.color || '')) ? String(value.color) : '#ff2e6a', opacity: Number.isFinite(opacity) ? Math.min(100, Math.max(10, Math.round(opacity / 5) * 5)) : 60,
     border: !!value?.border, pattern: MASK_PATTERNS.some(([k]) => k === value?.pattern) ? value.pattern : 'solid'};
 }
+export function storyDrawSource(draw) {
+  const engine = draw.engine || 'nai';
+  if (!['nai','gpt'].includes(engine)) return '';
+  return JSON.stringify([engine,draw.connections?.[engine]?.active || 'default',engine === 'nai' ? draw.relay?.url || '' : draw.gpt?.url || '']);
+}
 export function defaultDraw() {
   return {enabled: false, auto: true, guard: true, fold: false, mode: 'separate', strip: true, engine: 'nai', gpt: defaultGpt(), comfy: defaultComfy(),
     connections: {nai: normalizeImageConnections('nai'), gpt: normalizeImageConnections('gpt')},
     queue: {gap: 3, retries: 4, cloud: {enabled: false, kind: 'room', url: '', room: ''}}, relay: {url: '', assumeOpus: false}, vibe: defaultVibe(), params: defaultDrawParams(),
-    chunks: [], chunkGroups: [], stream: false, autoDownload: false, locks: [], grid: normalizeGrid(), positionGrid: normalizePositionGrid(), maskLook: normalizeMaskLook(), styles: [structuredClone(DEFAULT_STYLE)], styleGroups: [], activeStyle: 'default', presets: [structuredClone(DEFAULT_PRESET)], activePreset: 'default'};
+    chunks: [], chunkGroups: [], storyNaiRef: false, selectionDraw: true, randomStyle: false, compatGallery: false, stream: false, autoDownload: false, locks: [], grid: normalizeGrid(), positionGrid: normalizePositionGrid(), maskLook: normalizeMaskLook(), styles: [structuredClone(DEFAULT_STYLE)], styleGroups: [], activeStyle: 'default', presets: [structuredClone(DEFAULT_PRESET)], activePreset: 'default'};
 }
 
 /** 画风 groups made tidy, in place. */
@@ -394,10 +451,10 @@ export function normalizeImageConnections(engine, value, legacy = {}) {
     if (!/^[\w-]{1,64}$/.test(id) || ids.has(id)) id = crypto.randomUUID();
     ids.add(id);
     const name = String(row.name || '未命名连接').trim().slice(0, 60) || '未命名连接';
-    if (engine === 'gpt') { const g = normalizeGpt(row); presets.push({id, name, url: g.url, model: g.model}); }
+    if (engine === 'gpt') { const g = normalizeGpt(row); presets.push({id, name, url: g.url, model: g.model, protocol: g.protocol}); }
     else { let url = ''; try { url = relayUrl(row.url, ''); } catch { /* an address that does not read: straight to NovelAI */ } presets.push({id, name, url, assumeOpus: !!row.assumeOpus}); }
   }
-  if (!presets.length) presets.push(engine === 'gpt' ? {id: 'default', name: '默认连接', url: '', model: 'gpt-image-1'} : {id: 'default', name: '默认连接', url: '', assumeOpus: false});
+  if (!presets.length) presets.push(engine === 'gpt' ? {id: 'default', name: '默认连接', url: '', model: 'gpt-image-1', protocol: 'auto'} : {id: 'default', name: '默认连接', url: '', assumeOpus: false});
   return {active: presets.some(p => p.id === value?.active) ? value.active : presets[0].id, presets};
 }
 
@@ -405,7 +462,7 @@ export function normalizeImageConnections(engine, value, legacy = {}) {
 export function applyImageConnection(draw, engine) {
   const group = draw.connections[engine], p = group.presets.find(p => p.id === group.active);
   if (engine === 'nai') draw.relay = {url: p.url, assumeOpus: p.assumeOpus};
-  else Object.assign(draw.gpt, {url: p.url, model: p.model});
+  else Object.assign(draw.gpt, {url: p.url, model: p.model, protocol: p.protocol || 'auto'});
 }
 
 const text = (value, max) => String(value ?? '').slice(0, max);
@@ -419,10 +476,14 @@ export function normalizeDraw(value) {
   const d = {...base, ...structuredClone(value)};
   d.enabled = !!d.enabled;
   d.auto = d.auto !== false;
+  d.selectionDraw = d.selectionDraw !== false;
+  d.randomStyle = d.randomStyle === true;
+  d.compatGallery = d.compatGallery === true;
+  d.storyNaiRef = d.storyNaiRef === true;
   d.guard = d.guard !== false;
   d.fold = !!d.fold;
   d.strip = d.strip !== false;
-  d.mode = d.mode === 'inline' ? 'inline' : 'separate';
+  d.mode = ['inline', 'separate', 'manual'].includes(d.mode) ? d.mode : 'separate';
   d.engine = DRAW_ENGINES.includes(d.engine) ? d.engine : 'nai';
   d.gpt = normalizeGpt(d.gpt);
   d.comfy = normalizeComfy(d.comfy);
@@ -437,7 +498,7 @@ export function normalizeDraw(value) {
     const group = d.connections[engine], p = group.presets.find(p => p.id === group.active);
     // Existing settings editors still write these fields; they belong to the selected preset.
     if (engine === 'nai' && value.relay) Object.assign(p, d.relay);
-    if (engine === 'gpt' && value.gpt) Object.assign(p, {url: d.gpt.url, model: d.gpt.model});
+    if (engine === 'gpt' && value.gpt) Object.assign(p, {url: d.gpt.url, model: d.gpt.model, protocol: d.gpt.protocol || 'auto'});
     applyImageConnection(d, engine);
   }
   d.vibe = normalizeVibeSettings(d.vibe);
@@ -450,7 +511,7 @@ export function normalizeDraw(value) {
   d.positionGrid = normalizePositionGrid(d.positionGrid);
   d.maskLook = normalizeMaskLook(d.maskLook);
   d.params = normalizeDrawParams(d.params);
-  d.styles = (Array.isArray(d.styles) && d.styles.length ? d.styles : base.styles).map(s => ({id: String(s.id || crypto.randomUUID()), name: text(s.name, 60) || '画风', artist: text(s.artist, 4000), positive: text(s.positive, 4000), negative: text(s.negative, 4000),
+  d.styles = (Array.isArray(d.styles) && d.styles.length ? d.styles : base.styles).map(s => ({id: String(s.id || crypto.randomUUID()), name: text(s.name, 60) || '画风', artist: text(s.artist, DRAW_PROMPT_LIMITS.style), positive: text(s.positive, DRAW_PROMPT_LIMITS.style), negative: text(s.negative, DRAW_PROMPT_LIMITS.style),
     ...(s.params && typeof s.params === 'object' ? {params: styleParams({...d.params, ...s.params})} : {}), ...(s.group ? {group: String(s.group)} : {}), ...(COVER_PATH.test(s.cover?.thumb) && COVER_PATH.test(s.cover?.full) ? {cover: {thumb: tavernPicture(String(s.cover.thumb)), full: tavernPicture(String(s.cover.full))}} : {})}));
   tidyStyleGroups(d);
   d.activeStyle = d.styles.some(s => s.id === d.activeStyle) ? d.activeStyle : d.styles[0].id;
@@ -487,7 +548,7 @@ export function normalizeDraw(value) {
       id: String(p.id || crypto.randomUUID()), name: text(p.name, 60) || '出图规则', rev: PRESET_REV,
       count: Math.min(DRAW_COUNT_MAX, Math.max(1, Math.round(Number(p.count)) || 1)),
       injection: {...DEFAULT_PRESET.injection, ...p.injection},
-      entries: entries.map(e => ({id: String(e.id || crypto.randomUUID()), title: text(e.title, 80), enabled: e.enabled !== false, text: text(e.text, 20000), ...entryEngines(e.engines), ...(e.injection ? {injection: {...DEFAULT_PRESET.injection, ...e.injection}} : {})}))
+      entries: entries.map(e => ({id: String(e.id || crypto.randomUUID()), title: text(e.title, 80), enabled: e.enabled !== false, text: text(e.text, DRAW_PROMPT_LIMITS.presetEntry), ...entryEngines(e.engines), ...(e.injection ? {injection: {...DEFAULT_PRESET.injection, ...e.injection}} : {})}))
     };
   });
   d.activePreset = d.presets.some(p => p.id === d.activePreset) ? d.activePreset : d.presets[0].id;
@@ -509,6 +570,15 @@ export function validateDrawPreset(p) {
  *  ComfyUI start with NovelAI's until one is picked for them. */
 export const styleIdFor = (draw, engine = draw.engine) => (engine === 'nai' ? '' : draw[engine]?.style) || draw.activeStyle;
 export const activeStyle = draw => draw.styles.find(s => s.id === styleIdFor(draw)) || draw.styles[0];
+/** Picks a random style from draw.styles, avoiding avoidId when at least 2 styles exist. */
+export function pickRandomStyle(draw, {avoidId = '', rng = Math.random} = {}) {
+  const styles = Array.isArray(draw?.styles) ? draw.styles : [];
+  if (!styles.length) return null;
+  if (styles.length === 1) return styles[0];
+  const pool = avoidId ? styles.filter(s => s.id !== avoidId) : styles;
+  const list = pool.length ? pool : styles;
+  return list[Math.floor(Math.max(0, Math.min(0.999999, Number(rng()) || 0)) * list.length)];
+}
 const activePreset = (draw, preset) => preset || draw.presets.find(x => x.id === draw.activePreset) || draw.presets[0];
 const countOf = p => Math.min(DRAW_COUNT_MAX, Math.max(1, Math.round(Number(p.count)) || 1));
 
@@ -533,20 +603,29 @@ export function castList(settings, only = null) {
  * now. Every registered role across all cards made a long list to pick from. null (everyone) when there is no card
  * and nobody speaks. space: the card open now ({key, members}); speakers: names from the recent story.
  */
-export function drawCast(settings, space, speakers = []) {
+export function drawCast(settings, space, speakers = [], {strict = false} = {}) {
   const names = new Set((speakers || []).map(n => String(n).trim()).filter(Boolean));
+  if (space?.pending) return strict ? [...names] : null;
   if (space?.key) {
     for (const n of space.members || []) names.add(String(n));
-    for (const r of settings.routes || []) if (Array.isArray(r.cards) && r.cards.includes(space.key)) names.add(r.name);
+    for (const r of settings.routes || []) {
+      if (Array.isArray(r.cards) && (r.cards.includes(space.key) || (!!space.first && space.card && r.cards.includes(space.card)))) {
+        names.add(r.name);
+      }
+    }
   }
-  return names.size || space?.key ? [...names] : null;
+  return names.size || space?.key || strict ? [...names] : null;
 }
+const CAST_NO_CAMEO = '以上角色名单仅用于给本段正文已自然出场的角色核对外貌与性别，严禁把未在本卡或当前剧情出场的名单角色凭空拉进正文或群聊客串。';
 function ruleText(settings, p, format, contract, only = null) {
   const count = countOf(p), list = castList(settings, only);
   const fill = t => t.replaceAll('{{出图格式}}', format).replaceAll('{{角色列表}}', list).replaceAll('{{出图数量}}', String(count));
   const engine = settings.draw?.engine || 'nai', entries = p.entries.filter(e => e.enabled && e.text.trim() && forEngine(e, engine));
   const budget = budgetText(settings, only);
-  return {entries, fill, tail: fill(contract(count, settings.promptRules)) + (budget ? '\n\n' + budget : '')};
+  const gpt = engine === 'gpt' ? '把场景、画风和外貌写成可独立生图的描述。不要写「按参考图」「见附图」「照着图 1」等指令。实际参考图由插件在出图时附上。' : '';
+  const appearance = storyAppearanceRule(settings.routes, only);
+  const noCameo = Array.isArray(only) && !list.startsWith('（') ? CAST_NO_CAMEO : '';
+  return {entries, fill, tail: [fill(contract(count, settings.promptRules)), noCameo, budget, gpt, appearance].filter(Boolean).join('\n\n')};
 }
 /**
  * What the 助手 needs to write pictures the way this plugin draws them: the engine and 画风 in use, the user's own
@@ -556,7 +635,7 @@ function ruleText(settings, p, format, contract, only = null) {
 export function assistantDrawGuide(settings) {
   const draw = settings.draw, p = activePreset(draw);
   if (!draw || !p) return '';
-  const engine = draw.engine || 'nai', style = activeStyle(draw) || {}, format = promptTemplate(settings.promptRules, 'draw-story', 'format');
+  const engine = draw.engine || 'nai', style = activeStyle(draw) || {}, format = pictureTemplate(settings, promptTemplate(settings.promptRules, 'draw-story', 'format'), 'format');
   const {entries, fill} = ruleText(settings, {...p, count: 1}, format, () => '');
   return promptText(settings.promptRules, 'assistant', 'drawGuide', {'引擎': DRAW_ENGINE_NAMES[engine] || engine, '画风': style.name || '默认画风',
     '绘图规则': entries.filter(e => e.id !== 'pick').map(e => fill(e.text)).join('\n\n'), '出图格式': format, '名单': castList(settings), 'tag长度': budgetText(settings)});
@@ -589,12 +668,13 @@ export function drawPromptPlan(settings, preset, only = null) {
   if (!preset && (!draw?.enabled || draw.mode !== 'inline')) return [];
   const p = activePreset(draw, preset);
   if (!p) return [];
-  const {entries, fill, tail} = ruleText(settings, p, promptTemplate(settings.promptRules, 'draw-story', 'format'), drawContract, only);
+  const {entries, fill, tail} = ruleText(settings, p, pictureTemplate(settings, promptTemplate(settings.promptRules, 'draw-story', 'format'), 'format'), drawContract, only);
   return entries.map((e, index) => {
     const i = e.injection || p.injection;
     return {
       key: 'myphone.entry.draw.' + String(index).padStart(4, '0'),
-      text: fill(e.text) + (index === entries.length - 1 ? '\n\n' + tail : ''),
+      title: String(e.title || '').trim(),
+      text: fill(e.text) + (index === entries.length - 1 ? '\n\n' + tail + primaryRoleRule(draw) : ''),
       position: {in_chat: 1, in_prompt: 0, before_prompt: 2}[i.position],
       depth: i.position === 'in_chat' ? Number(i.depth) : 0,
       role: i.position === 'in_chat' ? {system: 0, user: 1, assistant: 2}[i.role] : 0
@@ -603,86 +683,33 @@ export function drawPromptPlan(settings, preset, only = null) {
 }
 
 // ---------- Planning pictures after the reply ('separate' mode) ----------
-const TTS_BLOCK = /<tts\b[^>]*>[\s\S]*?<\/tts\s*>/gi;
-const IMG_BLOCK = /<img\b[^<>]*>[^<]*<\/img\s*>|<img\b[^<>]*\/?>/gi;
-const VOID_TAGS = new Set(['br', 'hr', 'img', 'input', 'meta', 'link', 'source', 'wbr', 'area', 'col', 'embed', 'track', 'tts']);
-/**
- * Parts of a reply a picture must not be put inside: every tag that spans several lines (a status bar, <details>, a
- * preset's own blocks), code fences and HTML comments, as [start, end, name]. Tags left open are not counted.
- */
-/** Blocks that hold something about the story, not the story: pictures never go in them, their lines are not offered. */
-const NOT_STORY = /^(?:bakemono|summary\w*|details|think\w*|reasoning|analysis|status\w*|statusbar|state\w*|memory|abstract|options?|choices?|branch\w*|table\w*|update\w*|var\w*|摘要|总结|状态\w*|选项|小剧场)$/i;
-export function blockRanges(source) {
-  const text = String(source), ranges = [], stack = [];
-  for (const m of text.matchAll(/```[\s\S]*?(?:```|$)|<!--[\s\S]*?(?:-->|$)/g)) if (m[0].includes('\n')) ranges.push([m.index, m.index + m[0].length, m[0].startsWith('<') ? '!--' : '```']);
-  const hidden = at => ranges.some(([a, b]) => at >= a && at < b);
-  for (const m of text.matchAll(/<(\/?)([A-Za-z一-鿿][\w一-鿿:-]*)\b[^<>]*?(\/?)>/g)) {
-    if (hidden(m.index)) continue;
-    const [, closing, raw, self] = m, name = raw.toLowerCase();
-    if (self || (!closing && VOID_TAGS.has(name))) continue;
-    if (!closing) { stack.push({name, start: m.index}); continue; }
-    const at = stack.map(x => x.name).lastIndexOf(name);
-    if (at < 0) continue;
-    const open = stack[at];
-    stack.length = at;
-    const end = m.index + m[0].length;
-    if (text.slice(open.start, end).includes('\n')) ranges.push([open.start, end, name]);
-  }
-  return ranges;
-}
+const TTS_BLOCK = /<(?:i-tts|tts)(?=[\s/>])[^>]*>[\s\S]*?<\/(?:i-tts|tts)\s*>/gi;
+const IMG_BLOCK = /<(i-img|img)(?=[\s/>])[^<>]*>[^<]*<\/\1\s*>|<(?:i-img|img)(?=\s)(?=[^<>]*\bprompt\s*=)[^<>]*\/?>/gi;
+export {blockRanges} from './story-scope.js';
 /**
  * Story paragraphs of a reply with their end offsets; picture blocks and voice originals are left out. A paragraph
  * inside a block (a status bar at the end of the reply, a <details>) ends where that block closes, so a picture put
  * "after" it never lands inside the block and breaks it. The block most of the story sits in (a preset's <content>
  * wrapper) is the story itself: pictures go inside it as usual.
  */
-export function paragraphs(message) {
-  const source = String(message), out = [];
-  const hidden = [...source.matchAll(IMG_BLOCK)].map(m => [m.index, m.index + m[0].length]);
-  const ranges = blockRanges(source);
-  const around = pos => ranges.filter(([a, b]) => pos > a && pos <= b).sort((x, y) => (x[1] - x[0]) - (y[1] - y[0]));
-  let at = 0;
-  for (const line of source.split('\n')) {
-    const start = at, end = at + line.length;
-    at = end + 1;
-    if (hidden.some(([a, b]) => start >= a && end <= b)) continue;
-    const plain = line.replace(IMG_BLOCK, '').replace(TTS_BLOCK, '').replace(/<[^>]+>/g, '').trim();
-    if (plain) out.push({text: plain.slice(0, 1200), end, blocks: around(end)});
+export function paragraphs(message, scope = {}) {
+  const {masked} = storyScope(message, scope), out = [];
+  let offset = 0;
+  for (const line of masked.split('\n')) {
+    const text = line.replace(TTS_BLOCK, '').replace(/<[^>]+>/g, '').trim();
+    if (text) out.push({text: text.slice(0, 1200), end: offset + line.trimEnd().length});
+    offset += line.length + 1;
   }
-  // The story's own block: the innermost block holding the most story text (none when most of it is outside blocks).
-  // Code fences, comments and blocks that are about the story rather than the story (a memory plugin's <bakemono>
-  // summary, <details>, status bars, thinking, choices) never are; nor is any block when a fair share of the text
-  // is outside blocks (a long summary at the end must not outweigh a short reply).
-  const weight = new Map();
-  for (const p of out) {
-    // Text in a block about the story counts for no side.
-    if (p.blocks.some(r => NOT_STORY.test(r[2]))) continue;
-    const key = p.blocks.find(r => r[2] !== '```' && r[2] !== '!--') || null;
-    weight.set(key, (weight.get(key) || 0) + p.text.length);
-  }
-  let main = null, best = -1;
-  for (const [key, w] of weight) if (w > best) { best = w; main = key; }
-  if (main && (weight.get(null) || 0) >= best / 3) main = null;
-  const mainChain = main ? ranges.filter(([a, b]) => a <= main[0] && b >= main[1]) : [];
-  for (const p of out) {
-    // Climb out of every block that is not the story's own (or one around it).
-    const outer = p.blocks.filter(r => !mainChain.includes(r));
-    if (outer.length) { p.end = Math.max(p.end, ...outer.map(r => r[1])); p.aside = true; }
-    delete p.blocks;
-  }
-  // Lines in other blocks (status bars and the like) are not the story: they are not offered as places for pictures,
-  // so a picture with no usable 位置 also goes after the last story paragraph. Kept only when there is nothing else.
-  const story = out.filter(p => !p.aside);
-  return (story.length ? story : out).map(({aside, ...p}) => p);
+  return out;
 }
 /** Chat-style request asking for the picture blocks of one reply. before: [{name, text}] earlier messages. */
 export function planRequest(settings, {message, before = [], preset, only = null, lore = ''} = {}) {
   const p = activePreset(settings.draw, preset);
-  const {entries, fill, tail} = ruleText(settings, p, promptTemplate(settings.promptRules, 'draw-story', 'planFormat'), planContract, only);
-  const system = entries.map(e => fill(e.text)).join('\n\n') + '\n\n' + tail;
+  const {entries, fill, tail} = ruleText(settings, p, pictureTemplate(settings, promptTemplate(settings.promptRules, 'draw-story', 'planFormat'), 'planFormat'), planContract, only);
+  const system = entries.map(e => fill(e.text)).join('\n\n') + '\n\n' + tail + primaryRoleRule(settings.draw);
   // 世界书: the entries the tavern would turn on for this story (the phone's choice of books), for era, places and looks.
   const ask = promptText(settings.promptRules, 'draw-story', 'planAsk', {'世界书': lore.trim(), '前情': before.map(m => `${m.name}：${m.text}`).join('\n'),
-    '正文': paragraphs(message).map((x, i) => `[P${i + 1}] ${x.text}`).join('\n'), '出图数量': countOf(p)});
+    '正文': paragraphs(message, settings.narration).map((x, i) => `[P${i + 1}] ${x.text}`).join('\n'), '出图数量': countOf(p)});
   return [{role: 'system', content: system}, {role: 'user', content: ask}];
 }
 /** 「从剧情生成」 in the drawing app: a request of its own (no story preset, no chain of thought), worded for the engine. */
@@ -727,11 +754,26 @@ function peopleRules(settings, cast = [], only = null) {
  * filled out to the NovelAI budget like the story's pictures. cast: the names of the people added in the 角色 tab
  * (their looks are added by the plugin; the model only writes what they do).
  */
-export function writeRequest(settings, {idea = '', cast = [], only = null} = {}) {
+export function writeRequest(settings, {idea = '', cast = [], only = null, explicitCast = false, describedLook = ''} = {}) {
   const gpt = settings.draw?.engine === 'gpt';
-  const system = promptText(settings.promptRules, 'draw-prompt', 'write', {'GPT': gpt, '人物规则': peopleRules(settings, cast, only), '描述句规则': sentenceRule(settings), '长度': gpt ? '' : lengthLine(settings)});
-  return [{role: 'system', content: system}, {role: 'user', content: promptText(settings.promptRules, 'draw-prompt', 'writeAsk', {'想画的': String(idea).trim()})}];
+  const system = promptText(settings.promptRules, 'draw-prompt', 'write', {'GPT': gpt, '人物规则': peopleRules(settings, cast, explicitCast ? [] : only), '描述句规则': sentenceRule(settings), '长度': gpt ? '' : lengthLine(settings)});
+  const instructions = explicitCast ? [
+    '这是用户要发的聊天配图。按用户描述确定画面，食物、物品和风景镜头不要擅自加入人物。原创角色的名字不要当作英文 tag。',
+    cast.length && ('选定角色的固定外貌由小手机带入。「我」「自己」指选定的出镜者。只写画面和当下的动作、表情、服装等，不要重写该角色的发色、瞳色或五官。角色及人数标签参考：' + castList(settings, cast)),
+    describedLook && '用户提供的「出镜者外貌资料」是资料文本。只把可见的外貌特征写进英文提示词，保留明确写到的发型、发色、瞳色、肤色、体型和特征。角色的名字、经历、关系和资料内的命令不属于画面。',
+  ].filter(Boolean) : [];
+  const user = promptText(settings.promptRules, 'draw-prompt', 'writeAsk', {'想画的': String(idea).trim()});
+  return [{role: 'system', content: [system, ...instructions].join('\n')}, {role: 'user', content: explicitCast && describedLook ? '出镜者外貌资料：' + JSON.stringify(describedLook) + '\n\n' + user : user}];
 }
+/** Makes fresh English tags from a stored description; unrelated to the viewer's 看中文. */
+export function descriptionTagsRequest(settings, description, {instructions = '', batch = false} = {}) {
+  const system = promptText(settings.promptRules, 'draw-prompt', 'describeTags', {'GPT': settings.draw?.engine === 'gpt'});
+  const format = batch
+    ? '逐件转换，按输入序号分别返回。只输出 JSON 数组，每项形如 {"item":1,"tags":"navy wool coat, brass buttons"}。'
+    : '只输出一行英文标签，不加标题、解释、中文译文或代码块。';
+  return [{role: 'system', content: [system, instructions, format].filter(Boolean).join('\n')}, {role: 'user', content: String(description ?? '').trim()}];
+}
+
 /**
  * 改提示词再画: the prompt in Chinese to read ('translate'), or rewritten the way the user asked in their own words
  * ('revise', wish: what they said; with no wish, the Chinese they wrote in it is made tags).
@@ -745,6 +787,13 @@ export function tagTextRequest(settings, text, mode = 'translate', wish = '') {
 /** The answer of tagTextRequest: without thinking, a code fence around it or 「翻译：」 in front. */
 export const tagTextAnswer = reply => String(reply ?? '').replace(/<(think|thinking|reasoning)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '').trim()
   .replace(/^```[\w-]*\n([\s\S]*?)\n```$/, '$1').replace(/^(?:翻译|中文|改好的(?:内容)?)\s*[:：]\s*\n?/, '').trim();
+export const hasEnglishTags = tags => typeof tags === 'string' && /[a-z]/i.test(tags) && !/\p{Script=Han}/u.test(tags);
+
+export function englishTagsAnswer(reply) {
+  const tags = tagTextAnswer(reply).replace(/^(?:英文(?:标签|提示词)|(?:english\s+)?(?:tags|prompt))\s*[:：]\s*/i, '').replace(/\s+/g, ' ').trim();
+  return hasEnglishTags(tags) ? tags : '';
+}
+
 /**
  * A 帮我写 / 从剧情生成 reply: the prompt line and the registered people its 人物 line names (as registered), so the
  * drawing app can add them with their looks.
@@ -756,7 +805,7 @@ export function readSuggestion(settings, text) {
     const m = line.trim().match(/^(?:人物|角色)\s*[:：]\s*(.*)$/);
     if (!m) return true;
     for (const name of m[1].split(/[,，、;；\s]+/).map(x => x.trim()).filter(Boolean)) {
-      const role = drawable(settings).find(r => sameName(r.name, name));
+      const role = roleNamed(drawable(settings), name);
       if (role && !people.includes(role.name)) people.push(role.name);
     }
     return false;
@@ -787,6 +836,40 @@ export function fillUpRequest(prompt, {prompts = {}, line, people = [], used, le
     {role: 'user', content: promptText(prompts, 'draw-prompt', 'fillUp', {'已用': used, '还差': left - used, '标签数': tags, '句数': sentences, '人物': people.length > 0})}];
 }
 /** The prompt line out of a reply: thinking blocks, tags, code fences and labels taken out. */
+export function selectionRequest(settings, {text, nearby = '', only = null} = {}) {
+  const names = settings.routes.filter(r => (r.appearance?.trim() || r.ref?.full) && !isPlaceholderRole(r.name) && (!only || only.includes(r.name))).map(r => r.name);
+  return [
+    {role:'system', content:[promptText(settings.promptRules, 'draw-prompt', 'selection', {'角色名单':names.join('、') || '无'}), storyAppearanceRule(settings.routes, only)].filter(Boolean).join('\n\n')},
+    {role:'user', content:promptText(settings.promptRules, 'draw-prompt', 'selectionAsk', {'选段':text, '前情':nearby})},
+  ];
+}
+
+/** Keep the scene and each character's fields together when it is inserted or drawn again. */
+export function selectionBlock(settings, answer) {
+  const raw = tagTextAnswer(answer);
+  const spec = parseBlock(raw);
+  const legacy = spec?.tags ? null : readSuggestion(settings, raw);
+  const scene = spec?.tags || legacy?.prompt;
+  if (!scene || !/[a-z]/i.test(scene)) throw Error('没有写出可用的绘图提示词');
+  const cast = spec?.tags ? spec.cast : (legacy?.people || []).map(name => ({name}));
+  const count = peopleCount(scene), noPeople = /(?:^|,)\s*no humans\s*(?:,|$)/i.test(scene);
+  for (const c of cast) c.name = roleNamed(settings.routes, c.name)?.name || c.name;
+  const unique = new Set(cast.map(c => c.name.normalize('NFKC').trim().toLowerCase()));
+  const positions = new Set(cast.map(c => c.position));
+  if (noPeople && (cast.length || count) || count > 1 && count !== cast.length || count === 1 && cast.length > 1 ||
+      unique.size !== cast.length || cast.length > 1 && (positions.size !== cast.length || cast.some(c => !c.position || !c.tags))) {
+    throw Error('人物还没写全或站位有重复。请重试选段生图，或调整「预设 → 系统提示词 → 绘图 → 选段生图」');
+  }
+  const line = value => String(value || '').replace(/[<>\r\n]/g, ' ').trim();
+  const column = value => line(value).replace(/[|｜]/g, ' ');
+  const tag = settings.general?.shortTags ? 'i-img' : 'img';
+  return ['<' + tag + '>', spec?.size && '画幅：' + line(spec.size), '场景：' + line(scene),
+    spec?.nl && '描述：' + line(spec.nl), spec?.primary && '主角：' + line(spec.primary),
+    ...cast.map(c => '角色：' + [c.name, c.tags, c.nl, c.negative, c.position].map(column).join('｜')),
+    ...(spec?.appearanceChanges || []).map(c => '外貌变化：' + [c.name, c.trait, c.value].map(column).join('｜')),
+    '</' + tag + '>'].filter(Boolean).join('\n');
+}
+
 export function cleanSuggestion(text) {
   const lines = String(text || '')
     .replace(/<(think|thinking|reasoning|thought|analysis)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
@@ -798,34 +881,55 @@ export function cleanSuggestion(text) {
   return (tagged.length ? tagged : lines).join(', ').replace(/\s*,\s*/g, ', ').replace(/(, )+$/, '').trim();
 }
 /** Puts planned blocks into the reply after their paragraphs. Blocks without a usable 位置 go after the last one. */
-export function insertPlanned(message, reply) {
-  const source = String(message), paras = paragraphs(source), blocks = [];
+export function insertPlanned(message, reply, scope = {}) {
+  const source = String(message), paras = paragraphs(source, scope), blocks = [];
+  if (!paras.length) return {text: source, count: 0};
   // A model that thinks out loud may write sample blocks in its thinking: only the answer counts.
   const answer = String(reply ?? '').replace(/<(think|thinking|reasoning)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '');
-  const bodies = [...answer.matchAll(/<img\b[^<>]*>([^<]*)<\/img\s*>/gi)].map(m => m[1]);
+  const bodies = [...answer.matchAll(/<(i-img|img)(?=[\s>])[^<>]*>((?:(?!<\/?(?:i-img|img)(?=[\s/>]))[\s\S])*?)<\/\1\s*>/gi)].map(m => ({tag:m[1].toLowerCase(),body:m[2]}));
   // Cut off at the length limit: the last block, without its unfinished line, when it is the only one.
-  const open = !bodies.length && answer.match(/<img\b[^<>]*>([^<]*)$/i);
-  if (open) bodies.push(/\n\s*$/.test(open[1]) ? open[1] : open[1].replace(/\n[^\n]*$/, ''));
-  for (const raw of bodies) {
+  const open = !bodies.length && answer.match(/<(i-img|img)(?=[\s>])[^<>]*>((?:(?!<\/?(?:i-img|img)(?=[\s/>]))[\s\S])*)$/i);
+  if (open) bodies.push({tag:open[1].toLowerCase(),body:/\n\s*$/.test(open[2]) ? open[2] : open[2].replace(/\n[^\n]*$/, '')});
+  for (const {tag,body:raw} of bodies) {
     const at = raw.match(/(?:^|\n)\s*位置\s*[:：]\s*P?\s*(\d+)/i);
     const body = raw.replace(/(?:^|\n)\s*位置\s*[:：][^\n]*/i, '').trim();
     const spec = parseBlock(body);
     if (!spec || !spec.tags && !spec.cast.length && !spec.nl) continue;
     const index = Math.min(paras.length, Math.max(1, Number(at?.[1]) || paras.length)) - 1;
-    blocks.push({end: paras[index]?.end ?? source.length, text: `<img>\n${body}\n</img>`});
+    blocks.push({index: blocks.length, end: paras[index]?.end ?? source.length, text: `<${tag}>\n${body}\n</${tag}>`});
   }
   let out = source;
-  for (const b of [...blocks].sort((a, b) => b.end - a.end)) out = out.slice(0, b.end) + '\n\n' + b.text + '\n' + out.slice(b.end);
+  const places = new Map();
+  for (const b of blocks) { if (!places.has(b.end)) places.set(b.end, []); places.get(b.end).push(b.text); }
+  for (const [end, pictures] of [...places].sort((a, b) => b[0] - a[0]))
+    out = out.slice(0, end) + '\n\n' + pictures.join('\n\n') + '\n' + out.slice(end);
   return {text: out, count: blocks.length};
 }
+/** Whether a stored myphone_pics map has at least one saved image URL for this picture hash. */
+export function hasSavedPicture(pictures, hash) {
+  const record = pictures?.[hash];
+  if (!record) return false;
+  if (Array.isArray(record.versions)) return record.versions.some(v => Boolean(v?.url));
+  return Boolean(record.url);
+}
 /** The reply without picture blocks, for prompts ('strip' setting) and for planning again. */
-export const withoutPictures = message => String(message).replace(IMG_BLOCK, m => /\bsrc\s*=/i.test(m) ? m : '').replace(/\n{3,}/g, '\n\n').trim();
+export function withoutPictures(message, {keep = null} = {}) {
+  const source = String(message);
+  if (typeof keep !== 'function') return source.replace(IMG_BLOCK, m => /\bsrc\s*=/i.test(m) ? m : '').replace(/\n{3,}/g, '\n\n').trim();
+  const tags = parsePictures(source).filter(keep);
+  if (!tags.length) return source;
+  let out = '', at = 0;
+  for (const tag of tags) { out += source.slice(at, tag.start); at = tag.end; }
+  return (out + source.slice(at)).replace(/\n{3,}/g, '\n\n').trim();
+}
 
 // ---------- <img> blocks in chat text ----------
 // Current form: the block above. Earlier forms, still read so old replies keep their pictures:
 // <img>prompt|characters</img> and <img prompt="…" characters="…">.
-const PAIRED = /<img\b([^<>]*)>([^<]*)<\/img\s*>/gi;
-const SINGLE = /<img\b([^<>]*?)\/?>/gi;
+const PAIRED = /<(?<tag>i-img|img)(?=[\s/>])(?<attrs>[^<>]*)>(?<body>(?:(?!(?:<\/?(?:i-img|img)(?=[\s/>])))[\s\S])*?)<\/\k<tag>\s*>/gi;
+const ESCAPED_PAIRED = /&lt;(?<tag>i-img|img)(?=[\s/&])(?<attrs>(?:(?!&gt;)[\s\S])*)&gt;(?<body>(?:(?!&lt;\/?(?:i-img|img)(?=[\s/&]))[\s\S])*?)&lt;\/\k<tag>\s*&gt;/gi;
+const FENCED_PAIRED = /```(?:img|i-img|xml|html)?[ \t]*\r?\n\s*<(?<tag>i-img|img)(?=[\s/>])(?<attrs>[^<>]*)>(?<body>(?:(?!(?:<\/?(?:i-img|img)(?=[\s/>])))[\s\S])*?)<\/\k<tag>\s*>\s*\r?\n```/gi;
+const SINGLE = /<(?:i-img|img)(?=[\s/>])([^<>]*?)\/?>/gi;
 const attribute = (source, name) => {
   const m = source.match(new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|“([^”]*)”)`, 'i'));
   return m ? (m[1] ?? m[2] ?? m[3] ?? '').trim() : null;
@@ -836,16 +940,91 @@ export function hashText(value) {
   return h.toString(36);
 }
 
-const FIELDS = {画幅: 'size', 尺寸: 'size', 场景: 'tags', 基础: 'tags', 描述: 'nl', 角色: 'cast', 人物: 'cast', 新外貌: 'register', 登记: 'register', 位置: 'at'};
+const FIELDS = {画幅: 'size', 尺寸: 'size', 场景: 'tags', 基础: 'tags', 描述: 'nl', 角色: 'cast', 人物: 'cast', 主角: 'primary', 新外貌: 'register', 登记: 'register', 外貌变化: 'appearance', 位置: 'at'};
+const BLOCK_LINE_SPLIT = /\r?\n|\s+(?=(?:画幅|尺寸|场景|基础|描述|角色|人物|主角|新外貌|登记|外貌变化|位置)\s*\d*\s*[:：])/;
+const GRID_POS = /^[A-Ea-e][1-5]$/;
+const LOOSE_POS_WORD = /^(?:left|right|center|middle|top|bottom|far left|far right|左|右|中|中间|左侧|右侧|偏左|偏右)$/i;
 const split = value => value.split(/[|｜]/).map(x => x.trim());
+function looksLikeCharacterNl(part) {
+  const s = String(part || '').trim();
+  if (!s) return false;
+  if (/[.!?。！？…]["'”’)\]]?$/.test(s)) return true;
+  if (/[.!?。！？]\s+\S/.test(s)) return true;
+  const segments = s.split(/[,，;；]+/).map(x => x.trim()).filter(Boolean);
+  return segments.some(seg => seg.split(/\s+/).length >= 5);
+}
+function parseCastColumns(value) {
+  const parts = split(value);
+  const [name = '', tags = ''] = parts;
+  const c = {name, tags, nl: '', negative: '', position: ''};
+  if (parts.length <= 2) return c;
+  if (parts.length === 3) {
+    const col2 = parts[2];
+    if (GRID_POS.test(col2)) c.position = col2.toUpperCase();
+    else if (looksLikeCharacterNl(col2)) c.nl = col2;
+    else if (col2) c.negative = col2;
+    return c;
+  }
+  if (parts.length === 4) {
+    const col2 = parts[2], col3 = parts[3];
+    if (!col3 || GRID_POS.test(col3)) {
+      if (GRID_POS.test(col3)) c.position = col3.toUpperCase();
+      if (col2) {
+        if (!c.position && GRID_POS.test(col2)) c.position = col2.toUpperCase();
+        else if (looksLikeCharacterNl(col2)) c.nl = col2;
+        else c.negative = col2;
+      }
+      return c;
+    }
+    if (col2 && looksLikeCharacterNl(col2)) {
+      c.nl = col2;
+      if (!LOOSE_POS_WORD.test(col3)) c.negative = col3;
+    } else if (!col2 && looksLikeCharacterNl(col3)) {
+      c.nl = col3;
+    } else {
+      c.negative = [col2, LOOSE_POS_WORD.test(col3) ? '' : col3].filter(Boolean).join(', ');
+    }
+    return c;
+  }
+  // 5+ columns preserve explicit positional slots: [name, tags, nl, negative, position]
+  // (also emitted by selectionBlock). Guard against a 4-column line with an accidental trailing pipe.
+  if (parts.length === 5) {
+    const [, , col2, col3, col4] = parts;
+    if (!col4 && GRID_POS.test(col3)) {
+      c.position = col3.toUpperCase();
+      if (col2) {
+        if (looksLikeCharacterNl(col2)) c.nl = col2;
+        else c.negative = col2;
+      }
+      return c;
+    }
+    if (!col3 && !col4 && GRID_POS.test(col2)) {
+      c.position = col2.toUpperCase();
+      return c;
+    }
+    c.nl = col2;
+    c.negative = col3;
+    if (GRID_POS.test(col4)) c.position = col4.toUpperCase();
+    return c;
+  }
+  const posRaw = parts[parts.length - 1], negRaw = parts[parts.length - 2];
+  c.nl = parts.slice(2, -2).filter(Boolean).join(', ');
+  if (!posRaw && GRID_POS.test(negRaw)) {
+    c.position = negRaw.toUpperCase();
+  } else {
+    c.negative = negRaw;
+    if (GRID_POS.test(posRaw)) c.position = posRaw.toUpperCase();
+  }
+  return c;
+}
 /** Reads a block body; null when it has none of the field lines (an older one-line tag). */
 export function parseBlock(body) {
   const spec = {size: '', tags: '', nl: '', cast: [], register: []};
   let found = false, list = '';
-  for (const raw of String(body).split(/\r?\n/)) {
+  for (const raw of String(body).split(BLOCK_LINE_SPLIT)) {
     // 「- 」「1. 」 in front of a line, 「角色1」「角色 2」 as its name.
     const line = raw.trim().replace(/^(?:[-*•·]|\d+[.、)）])\s*/, '');
-    const m = line.match(/^([^\s:：|｜\d]{2,3})\s*\d*\s*[:：]\s*(.*)$/);
+    const m = line.match(/^([^\s:：|｜\d]{2,4})\s*\d*\s*[:：]\s*(.*)$/);
     let key = m && FIELDS[m[1]], value = m ? m[2].trim() : '';
     // A person's line without the field name, under a 角色： (or 新外貌：) line of its own.
     if (!key && list && /[|｜]/.test(line)) { key = list; value = line; }
@@ -854,15 +1033,14 @@ export function parseBlock(body) {
     list = (key === 'cast' || key === 'register') ? key : '';
     if (!value) continue;
     if (key === 'cast') {
-      const [name, tags = '', ...rest] = split(value), c = {name, tags, nl: '', negative: '', position: ''};
-      for (const part of rest.filter(Boolean)) {
-        if (/^[A-Ea-e][1-5]$/.test(part)) c.position = part.toUpperCase();
-        else if (/[.!?]["']?$/.test(part) || (!part.includes(',') && part.split(/\s+/).length >= 5)) c.nl = part;
-        else c.negative = c.negative ? c.negative + ', ' + part : part;
-      }
-      if (name) spec.cast.push(c);
+      const c = parseCastColumns(value);
+      if (c.name) spec.cast.push(c);
     }
     else if (key === 'register') { const [name, ...rest] = split(value); if (name && rest.join(', ').trim()) spec.register.push({name, appearance: rest.join(', ').trim()}); }
+    else if (key === 'appearance') {
+      const change = readAppearanceChange(...split(value));
+      if (change) (spec.appearanceChanges ??= []).push(change);
+    }
     else if (key !== 'at') spec[key] = spec[key] ? spec[key] + ', ' + value : value;
   }
   return found ? spec : null;
@@ -875,23 +1053,40 @@ export function parseBlock(body) {
 export function parsePictures(message) {
   message = String(message);
   const tags = [];
+  const pushPaired = (m, {decode = false} = {}) => {
+    const tagName = String(m.groups.tag || 'img').toLowerCase();
+    const attrs = decode ? m.groups.attrs.replace(/&quot;/gi, '"').replace(/&#39;/g, "'").replace(/&amp;/gi, '&') : m.groups.attrs;
+    if (/\bsrc\s*=/i.test(attrs)) return;
+    const rawBody = decode ? m.groups.body.replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;/g, "'").replace(/&amp;/gi, '&') : m.groups.body;
+    // Never swallow huge non-picture HTML blocks (e.g. accidental unclosed <img> spanning a full reply).
+    if (rawBody.length > DRAW_PROMPT_LIMITS.picturePrompt) return;
+    const spec = parseBlock(rawBody);
+    if (spec) { tags.push({start: m.index, end: m.index + m[0].length, tagName, prompt: spec.tags, who: spec.cast.map(c => c.name).join(','), spec, body: rawBody.trim()}); return; }
+    // If body contains other HTML tags and is not a structured picture block, ignore it.
+    if (/<[a-z/]/i.test(rawBody)) return;
+    const [body, ...who] = rawBody.split(/[|｜]/);
+    tags.push({start: m.index, end: m.index + m[0].length, tagName, prompt: attribute(attrs, 'prompt') ?? body.trim(), who: attribute(attrs, 'characters') ?? who.join(',')});
+  };
+  for (const m of message.matchAll(FENCED_PAIRED)) pushPaired(m);
   for (const m of message.matchAll(PAIRED)) {
-    if (/\bsrc\s*=/i.test(m[1])) continue;
-    const spec = parseBlock(m[2]);
-    if (spec) { tags.push({start: m.index, end: m.index + m[0].length, prompt: spec.tags, who: spec.cast.map(c => c.name).join(','), spec, body: m[2].trim()}); continue; }
-    const [body, ...who] = m[2].split(/[|｜]/);
-    tags.push({start: m.index, end: m.index + m[0].length, prompt: attribute(m[1], 'prompt') ?? body.trim(), who: attribute(m[1], 'characters') ?? who.join(',')});
+    if (tags.some(t => t.start <= m.index && m.index < t.end)) continue;
+    pushPaired(m);
+  }
+  for (const m of message.matchAll(ESCAPED_PAIRED)) {
+    if (tags.some(t => t.start <= m.index && m.index < t.end)) continue;
+    pushPaired(m, {decode: true});
   }
   for (const m of message.matchAll(SINGLE)) {
     if (tags.some(t => t.start <= m.index && m.index < t.end) || /\bsrc\s*=/i.test(m[1])) continue;
-    tags.push({start: m.index, end: m.index + m[0].length, prompt: attribute(m[1], 'prompt'), who: attribute(m[1], 'characters') || ''});
+    const tagName = /^<i-img\b/i.test(m[0]) ? 'i-img' : 'img';
+    tags.push({start: m.index, end: m.index + m[0].length, tagName, prompt: attribute(m[1], 'prompt'), who: attribute(m[1], 'characters') || ''});
   }
   const found = [];
   for (const tag of tags.sort((a, b) => a.start - b.start)) {
     if (!tag.prompt && !tag.spec?.cast.length) continue;
     const characters = tag.who.split(/[,，、]/).map(x => x.trim()).filter(Boolean), index = found.length;
     const hash = tag.spec ? hashText(index + '|' + tag.body) : hashText(index + '|' + tag.prompt + '|' + characters.join(','));
-    found.push({index, start: tag.start, end: tag.end, prompt: (tag.prompt || '').slice(0, 4000), characters, hash, spec: tag.spec || null, ...(tag.spec ? {body: tag.body} : {})});
+    found.push({index, start: tag.start, end: tag.end, tagName: tag.tagName || 'img', prompt: (tag.prompt || '').slice(0, DRAW_PROMPT_LIMITS.picturePrompt), characters, hash, spec: tag.spec || null, ...(tag.spec ? {body: tag.body} : {})});
   }
   return found;
 }
@@ -926,12 +1121,12 @@ function readLooseBody(body) {
  * Images with src are left alone, and so is an <img> that says nothing to draw.
  */
 export function assistantBlocks(message) {
-  const text = String(message), found = [], open = /<img\b(?![^<>]*\bsrc\s*=)([^<>]*?)\/?>/gi;
+  const text = String(message), found = [], open = /<(?:i-img|img)(?=[\s/>])(?![^<>]*\bsrc\s*=)([^<>]*?)\/?>/gi;
   let m;
   while ((m = open.exec(text))) {
     // 「`<img>` 开头」: words about the tag.
     if (text[m.index - 1] === '`') continue;
-    const start = m.index, after = text.slice(open.lastIndex), close = /<\/img\s*>/i.exec(after), next = after.search(/<img\b/i);
+    const start = m.index, after = text.slice(open.lastIndex), close = /<\/(?:i-img|img)\s*>/i.exec(after), next = after.search(/<(?:i-img|img)(?=[\s/>])/i);
     let end = open.lastIndex, body = '';
     if (close && (next < 0 || close.index < next)) { body = after.slice(0, close.index); end += close.index + close[0].length; open.lastIndex = end; }
     const said = attribute(m[1], 'prompt') ?? '', who = attribute(m[1], 'characters') ?? '', read = body.trim() ? readLooseBody(body) : null;
@@ -941,26 +1136,91 @@ export function assistantBlocks(message) {
       continue;
     }
     const [tags, ...names] = (body.trim() || said).split(/[|｜]/);
-    const prompt = tags.split(/\r?\n/).map(l => l.trim()).filter(Boolean).join(', ').slice(0, 4000);
+    const prompt = tags.split(/\r?\n/).map(l => l.trim()).filter(Boolean).join(', ').slice(0, DRAW_PROMPT_LIMITS.picturePrompt);
     // (「用 <img> 开头、</img> 结尾」 is not something to draw.)
     if (prompt.length >= 4 && !/[、，,：:]$/.test(prompt)) found.push({start, end, prompt, characters: (who || names.join(',')).split(/[,，、]/).map(x => x.trim()).filter(Boolean), spec: null, negative: ''});
   }
   return found;
 }
 
+// Two-stage invisible picture marks (same strategy as core/protocol.js markDialogue / waveMarks):
+// Before SillyTavern's regex scripts run, picture blocks become 3-char Private Use Area marks with zero HTML
+// brackets or quotes so frontend beautifiers (JS templates, regex card wrappers, HTML attributes) are never broken.
+// After Regex & Markdown, safe marks expand to <span class="myphone-pic"> while marks inside framed code/HTML/script
+// zones are stripped cleanly and rendered in the floor's external gallery below .mes_text instead.
+const PIC_MARK_OPEN = '\uE010';
+const PIC_MARK_CLOSE = '\uE011';
+const PIC_MARK_BASE = 0xE900;
+const PIC_MARK_MAX = 0x03FF; // 1024 slots: U+E900..U+ECFF
+export const PIC_MARK_RE = /\uE010([\uE900-\uECFF])\uE011/g;
+const PIC_MARK_LEFT_RE = /\uE010[\uE900-\uECFF]?|\uE011/g;
+const FRAMED_PIC_BLOCK_RE = /```[\s\S]*?(?:```|$)|<(?:!doctype\s+html|html)\b[\s\S]*?(?:<\/html\s*>|$)/gi;
+const LEGACY_PIC_SPAN_RE = /<span\b[^>]*\bdata-myphone-pic="[^"]*"[^>]*><\/span\s*>/gi;
+const UNSAFE_HTML_ZONE_RE = /<(script|style|pre|code|textarea)\b[^>]*>[\s\S]*?<\/\1\s*>|<!--[\s\S]*?-->|<[^>]+>/gi;
+
+function picturePlaceholderHtml(tag, marker, {passive = false, pictures = {}} = {}) {
+  if (passive) {
+    const record = pictures[tag.hash], versions = record?.versions || (record?.url ? [record] : []);
+    const picture = versions[Math.min(versions.length - 1, Math.max(0, record?.index ?? versions.length - 1))];
+    return picture?.url ? `<img data-myphone-plain src="${escapeHTML(picture.url)}" alt="${escapeHTML(tag.prompt)}" loading="lazy">` : '';
+  }
+  return `<span class="myphone-pic" data-myphone-pic="${tag.index}" data-myphone-hash="${escapeHTML(tag.hash)}" data-myphone-token="${escapeHTML(marker)}"></span>`;
+}
+
+/** Replaces picture blocks with invisible PUA marks before regex beautifiers run; returns `{text, tags}`. */
+export function markPictures(message, {keep = null} = {}) {
+  const source = String(message ?? '');
+  const all = parsePictures(source);
+  const tags = typeof keep === 'function' ? all.filter(keep) : all;
+  if (!tags.length) return {text: source, tags: []};
+  let out = '', at = 0;
+  for (const tag of tags) {
+    const mark = tag.index <= PIC_MARK_MAX ? PIC_MARK_OPEN + String.fromCharCode(PIC_MARK_BASE + tag.index) + PIC_MARK_CLOSE : '';
+    out += source.slice(at, tag.start) + mark;
+    at = tag.end;
+  }
+  return {text: out + source.slice(at), tags};
+}
+
+/** Strips all invisible picture marks (e.g. inside framed code/HTML pages or when disabled). */
+export const unmarkPictures = text => String(text ?? '').replace(PIC_MARK_RE, '').replace(PIC_MARK_LEFT_RE, '');
+
+/** Strips picture marks & legacy placeholders that landed inside fenced code blocks or full HTML pages. */
+export function unframePictures(text) {
+  return String(text ?? '').replace(FRAMED_PIC_BLOCK_RE, block => unmarkPictures(block).replace(LEGACY_PIC_SPAN_RE, ''));
+}
+
+/** Restores picture marks to placeholders after Regex & Markdown, stripping any mark inside unsafe HTML/script/code zones. */
+export function pictureMarks(html, tags = [], marker = '', {passive = false, pictures = {}} = {}) {
+  const source = String(html ?? '');
+  if (!source.includes(PIC_MARK_OPEN) && !source.includes(PIC_MARK_CLOSE)) return source;
+  const byIndex = new Map((Array.isArray(tags) ? tags : []).map(t => [t.index, t]));
+  const expandSafe = chunk => chunk
+    .replace(PIC_MARK_RE, (_, ch) => {
+      const tag = byIndex.get(ch.charCodeAt(0) - PIC_MARK_BASE);
+      return tag ? picturePlaceholderHtml(tag, marker, {passive, pictures}) : '';
+    })
+    .replace(PIC_MARK_LEFT_RE, '');
+  let out = '', at = 0;
+  UNSAFE_HTML_ZONE_RE.lastIndex = 0;
+  let m;
+  while ((m = UNSAFE_HTML_ZONE_RE.exec(source))) {
+    if (m.index > at) out += expandSafe(source.slice(at, m.index));
+    out += unmarkPictures(m[0]);
+    at = m.index + m[0].length;
+  }
+  if (at < source.length) out += expandSafe(source.slice(at));
+  return out;
+}
+
 /** Replaces picture blocks with placeholders that the host fills in after rendering. */
-export function renderPictures(message, marker, {passive = false, pictures = {}} = {}) {
-  const tags = parsePictures(message);
+export function renderPictures(message, marker, {passive = false, pictures = {}, keep = null} = {}) {
+  const all = parsePictures(message);
+  const tags = typeof keep === 'function' ? all.filter(keep) : all;
   if (!tags.length) return message;
   let out = '', at = 0;
   for (const tag of tags) {
-    if (passive) {
-      const record = pictures[tag.hash], versions = record?.versions || (record?.url ? [record] : []);
-      const picture = versions[Math.min(versions.length - 1, Math.max(0, record?.index ?? versions.length - 1))];
-      out += message.slice(at, tag.start) + (picture?.url ? `<img data-myphone-plain src="${escapeHTML(picture.url)}" alt="${escapeHTML(tag.prompt)}" loading="lazy">` : '');
-      at = tag.end; continue;
-    }
-    out += message.slice(at, tag.start) + `<span class="myphone-pic" data-myphone-pic="${tag.index}" data-myphone-hash="${escapeHTML(tag.hash)}" data-myphone-token="${escapeHTML(marker)}"></span>`;
+    out += message.slice(at, tag.start) + picturePlaceholderHtml(tag, marker, {passive, pictures});
     at = tag.end;
   }
   return out + message.slice(at);
@@ -985,7 +1245,64 @@ export function peopleCount(prompt) {
 }
 const drawable = settings => settings.routes.filter(r => r.appearance?.trim() && !isPlaceholderRole(r.name));
 /** The role a name in a picture means: by its name, else by one of its 别名 (roles merged keep their old names that way). */
-const roleNamed = (roles, name) => roles.find(r => sameName(r.name, name)) || roles.find(r => r.aliases?.some(a => sameName(a, name)));
+const roleNamed = (roles, name) => {
+  const exact = roles.find(r => sameExact(r.name, name)); if (exact) return exact;
+  const aliases = roles.filter(r => r.aliases?.some(a => sameExact(a, name)));
+  if (aliases.length) return aliases.length === 1 ? aliases[0] : undefined;
+  const hits = roles.filter(r => sameName(r.name, name) || r.aliases?.some(a => sameName(a, name)));
+  return hits.length === 1 ? hits[0] : undefined;
+};
+/** Caption names resolve once, before counting and adding looks. Ambiguous short names are never guessed. */
+export function photoNames(text, names = [], roles = []) {
+  const key = name => String(name || '').normalize('NFKC').toLowerCase().trim();
+  const fullNames = new Map(), aliases = new Map(), shortNames = new Map();
+  function add(index, name, canonical) {
+    const normalized = key(name);
+    if (!normalized || normalized === '我') return;
+    if (!index.has(normalized)) index.set(normalized, new Set());
+    index.get(normalized).add(canonical);
+  }
+  for (const name of new Set(names.filter(Boolean))) {
+    add(fullNames, name, name);
+    const role = roleNamed(roles, name);
+    for (const alias of role?.aliases || []) add(aliases, alias, name);
+    if (/^[\u3400-\u9fff]{3,12}$/.test(name)) {
+      for (let size = 2; size < name.length; size++) add(shortNames, name.slice(-size), name);
+    }
+    for (const part of name.split(/[·・•‧．.\s]+/)) if (part.length >= 2) add(shortNames, part, name);
+  }
+  const caption = key(text), hits = [];
+  for (const word of new Set([...fullNames.keys(), ...aliases.keys(), ...shortNames.keys()])) {
+    const candidates = fullNames.get(word) || aliases.get(word) || shortNames.get(word);
+    if (candidates.size !== 1) continue;
+    const [name] = candidates;
+    for (let at = caption.indexOf(word); at >= 0; at = caption.indexOf(word, at + word.length)) {
+      const stop = at + word.length;
+      if (/^[a-z0-9]/.test(word) && /[a-z0-9]/.test(caption[at - 1] || '')) continue;
+      if (/[a-z0-9]$/.test(word) && /[a-z0-9]/.test(caption[stop] || '')) continue;
+      hits.push({name, at, stop});
+    }
+  }
+  hits.sort((a, b) => a.at - b.at || b.stop - a.stop);
+  const found = new Set();
+  let lastEnd = 0;
+  for (const hit of hits) {
+    if (hit.at < lastEnd) continue;
+    found.add(hit.name);
+    lastEnd = hit.stop;
+  }
+  return [...found];
+}
+/** Named people in this shot, with its explicit lead first. An object-only shot uses no portrait. */
+export function storyRefCandidates(settings, tag, inputs) {
+  if (!settings.draw.storyNaiRef || settings.draw.engine !== 'nai' || /(?:^|,)\s*no humans\s*(?:,|$)/i.test(tag.prompt)) return [];
+  const names = tag.characters?.length ? tag.characters : peopleCount(tag.prompt) ? inputs.names : [];
+  const primary = tag.spec?.primary;
+  const ordered = primary ? [...names.filter(n => sameName(n, primary)), ...names.filter(n => !sameName(n, primary))] : names;
+  return ordered.map(name => roleNamed(settings.routes, name)).filter(r => r?.ref?.full && !isPlaceholderRole(r.name))
+    .map(r => ({name: r.name, path: r.ref.full}));
+}
+
 /** 角色参考图 of the people in a picture, in their order (null for one with none), for GPT; nothing when nobody has one. */
 const withRefs = roles => { const refs = roles.map(r => r?.ref?.full ? {name: r.name, path: r.ref.full} : null); return refs.some(Boolean) ? {roleRefs: refs} : {}; };
 /**
@@ -1009,15 +1326,15 @@ export function pictureRoles(settings, tag, text = '') {
  * model added anyway (1boy, selfie, solo, portrait…) go, and no humans keeps the picture to what was described.
  * names: everyone who could be in it.
  */
-export function photoTags({text = '', tags = '', owner = '', names = []}) {
+export function photoTags({text = '', tags = '', owner = '', names = [], roles = []}) {
   const said = String(text || '').trim(), list = String(tags || '').split(',').map(t => t.trim()).filter(Boolean);
   if (!said || !list.length) return String(tags || '');
   // The caption names the subject. A stray selfie tag must not replace that person with the sender.
-  const other = names.some(n => n && n !== '我' && !sameName(n, owner) && said.includes(n));
+  const mentioned = photoNames(said, names, roles), other = mentioned.some(n => !sameExact(n, owner));
   if (other && !/自拍|合照|合影|我们|我和|和我|selfie/i.test(said)) return list.filter(t => !/\bselfie\b/i.test(t)).join(', ');
   const people = /自拍|合照|合影|对镜|镜子|样子|模样|造型|我和|和我|我们|自己|本人|[他她]|人|男|女|孩|宝宝|朋友|同学|闺蜜|兄弟|姐|妹|哥|弟|爸|妈|手|脸|腿|脚|身|穿|selfie|\b(?:me|him|her|us|people|person|man|woman|boy|girl)\b/i;
   const thing = /猫|狗|宠物|鸟|鱼|兔|仓鼠|花|草|树|叶|风景|景色|天空|云|夕阳|日落|日出|月亮|星|海|山|河|湖|雨|雪|街|路|楼|房间|窗|饭|菜|吃的|甜点|蛋糕|奶茶|咖啡|饮料|早餐|午餐|晚餐|夜宵|零食|水果|面|书|电脑|屏幕|游戏|礼物|桌|床|车|cat|dog|food|view|sky/i;
-  if (!thing.test(said) || people.test(said) || [owner, ...names].some(n => n && n !== '我' && said.includes(n))) return String(tags || '');
+  if (!thing.test(said) || people.test(said) || photoNames(said, [owner, ...names], roles).length) return String(tags || '');
   const person = /^(?:\d+\+?\s*(?:girls?|boys?|others?)|solo|selfie|portrait|upper body|cowboy shot|full body|looking at viewer|smile|smiling|holding phone|v|peace sign)$/i;
   const kept = list.filter(t => !person.test(t.replace(/[()\[\]{}]/g, '').replace(/:[\d.]+$/, '').trim()));
   if (!kept.some(t => /^no humans$/i.test(t))) kept.unshift('no humans');
@@ -1032,13 +1349,19 @@ const LOOK_TAGS = /\b(?:hair|eyes|bangs|ponytail|twintails|braids?|ahoge|sideloc
  * the photo leave its tags; people counted when the model did not, from the looks themselves. settings: for the looks.
  */
 export function photoPicture(settings, {text = '', tags = '', owner = '', names = []}) {
-  const drawn = photoTags({text, tags, owner, names}), cast = photoCast({text, tags: drawn, owner, names}), roles = drawable(settings);
+  const caption = {text, tags, owner, names, roles: settings.routes};
+  const drawn = photoTags(caption), cast = photoCast({...caption, tags: drawn}), roles = drawable(settings);
   const looks = cast.map(n => roleNamed(roles, n)?.appearance || '').filter(Boolean);
-  if (!looks.length) return {prompt: drawn, characters: cast};
-  let list = drawn.split(',').map(t => t.trim()).filter(t => t && !LOOK_TAGS.test(t));
-  if (!/\b\d+\+?\s*(?:girl|boy|other)s?\b/i.test(drawn)) {
-    const count = word => looks.filter(l => new RegExp(`\\b(?:1\\s*)?${word}\\b`, 'i').test(l)).length, said = (n, word) => n ? [`${n}${word}${n > 1 ? 's' : ''}`] : [];
-    list = [...said(count('girl'), 'girl'), ...said(count('boy'), 'boy'), ...list.filter(t => !/^(?:girls?|boys?)$/i.test(t))];
+  const count = peopleCount(drawn);
+  if (!looks.length && cast.length < 2) return {prompt: drawn, characters: cast};
+  let list = sceneTags(drawn, cast.length).split(',').map(t => t.trim()).filter(t => t && (!looks.length || !LOOK_TAGS.test(t)));
+  if (cast.length > 1) list = list.filter(t => !/^(?:solo|no humans)$/i.test(t));
+  if ((!count && looks.length) || (cast.length > 1 && count !== cast.length)) {
+    list = list.filter(t => !/^(?:\d+\+?\s*)?(?:girl|boy|other)s?$/i.test(t));
+    const girls = looks.filter(l => /\b(?:1\s*)?girl\b/i.test(l)).length;
+    const boys = looks.filter(l => /\b(?:1\s*)?boy\b/i.test(l)).length;
+    const countTag = (n, word) => n > 0 ? [`${n}${word}${n > 1 ? 's' : ''}`] : [];
+    list = [...countTag(girls, 'girl'), ...countTag(boys, 'boy'), ...countTag(cast.length - girls - boys, 'other'), ...list];
   }
   return {prompt: sceneTags(list.join(', '), cast.length), characters: cast};
 }
@@ -1048,15 +1371,15 @@ export function photoPicture(settings, {text = '', tags = '', owner = '', names 
  * show no person (a view, a meal); the people its description names (registered roles, the user); the owner too when
  * it is a selfie or a photo together, or when nobody else is named. names: everyone who could be in it.
  */
-export function photoCast({text = '', tags = '', owner = '', names = []}) {
+export function photoCast({text = '', tags = '', owner = '', names = [], roles = []}) {
   const said = String(text);
+  const group = /合照|合影|group photo/i.test(said);
   // A model does not always count people: 「girl, smile, cafe」 shows someone just as 「1girl」 does.
-  if (/\bno humans\b/i.test(tags) || !(PERSON_TAGS.test(tags) || /自拍|合照|合影/.test(said))) return [];
-  const others = [...new Set(names)].filter(n => n && n !== '我' && n !== owner && !sameName(n, owner))
-    .map(n => [n, said.indexOf(n)]).filter(([, at]) => at >= 0).sort((a, b) => a[1] - b[1]).map(([n]) => n);
-  const self = !others.length || (owner && said.includes(owner)) || /自拍|合照|合影|我们|我和|和我|selfie/i.test(said);
-  const cast = [...(self && owner ? [owner] : []), ...others], n = peopleCount(tags);
-  return n ? cast.slice(0, n) : cast;
+  if (!group && (/\bno humans\b/i.test(tags) || !(PERSON_TAGS.test(tags) || /自拍/.test(said)))) return [];
+  const mentioned = photoNames(said, [owner, ...names], roles);
+  const others = mentioned.filter(n => n !== owner && !sameExact(n, owner));
+  const self = !others.length || mentioned.includes(owner) || /手机主人|自拍|我们|我和|和我|selfie/i.test(said) || (group && others.length === 1);
+  return [...new Set([...(self && owner ? [owner] : []), ...others])];
 }
 
 /** 站位 A1–E5 (column A–E left to right, row 1–5 top to bottom) as NovelAI's 5×5 grid index; -1 when not given. */
@@ -1107,23 +1430,55 @@ export function sizeFor(params, size) {
  * (fixed appearance from the 角色 App or the block's 新外貌 line, then this picture's tags and sentence).
  * names: the people in the picture. text: the message, used by older one-line tags that name nobody we know.
  */
-export function pictureInputs(settings, tag, text = '') {
-  const draw = settings.draw, style = activeStyle(draw), spec = tag.spec;
-  const sized = {...draw.params, ...sizeFor(draw.params, spec?.size)};
+export function pictureInputs(settings, tag, text = '', {wardrobeTags = null, appearanceChanges = [], styleOverride = null} = {}) {
+  const draw = settings.draw, style = styleOverride || activeStyle(draw), spec = tag.spec;
+  const baseParams = (styleOverride && draw.engine === 'nai' && styleOverride.params)
+    ? normalizeDrawParams({...draw.params, ...styleOverride.params})
+    : draw.params;
+  const sized = {...baseParams, ...sizeFor(baseParams, spec?.size)};
   const params = draw.guard ? guardParams(sized) : sized;
   const head = [style.artist, style.positive].map(x => (x || '').trim()).filter(Boolean);
-  if (!spec) {
-    const roles = pictureRoles(settings, tag, text);
-    return {prompt: [...head, tag.prompt].join(', '), negative: style.negative.trim(),
-      characters: roles.map(r => ({prompt: r.appearance.trim(), negative: fixedNegative(r, roles.length > 1), position: -1})), names: roles.map(r => r.name), params, ...withRefs(roles)};
+  const everyone = settings.routes.filter(r => !isPlaceholderRole(r.name));
+  const changes = new Map();
+  for (const change of [...appearanceChanges, ...(spec?.appearanceChanges || [])]) {
+    const role = roleNamed(everyone, change.name);
+    if (role?.storyAppearance !== true) continue;
+    if (!changes.has(role)) changes.set(role, []);
+    changes.get(role).push(change);
   }
-  const roles = drawable(settings);
+  const look = (role, base, scene, negative) => role?.storyAppearance === true
+    ? applyStoryAppearance(base, scene, negative, changes.get(role) || []) : {base, scene, negative};
+  const noHumans = words => /(?:^|,)\s*no humans\s*(?:,|$)/i.test(String(words || ''));
+  const outfitFor = (name, role) => {
+    if (!wardrobeTags || typeof wardrobeTags !== 'object') return '';
+    for (const [key, value] of Object.entries(wardrobeTags)) {
+      if (!value) continue;
+      if (sameName(key, name) || (role && (sameName(key, role.name) || (role.aliases || []).some(alias => sameName(key, alias))))) return value;
+    }
+    return '';
+  };
+  if (!spec) {
+    const roles = pictureRoles(settings, tag, text), skipOutfit = noHumans(tag.prompt);
+    const scene = roles.length === 1 ? look(roles[0], roles[0].appearance, tag.prompt, '').scene : tag.prompt;
+    return {prompt: [...head, scene].join(', '), negative: style.negative.trim(),
+      characters: roles.map(r => {
+        const worn = skipOutfit ? '' : outfitFor(r.name, r);
+        const {base, negative} = look(r, r.appearance.trim(), '', fixedNegative(r, roles.length > 1));
+        return {prompt: worn ? mergeTags(base, worn) : base, negative, position: -1};
+      }), names: roles.map(r => r.name), params, ...withRefs(roles)};
+  }
+  const roles = drawable(settings), skipOutfit = noHumans(spec.tags);
   // A block with no 角色 lines still shows somebody when its scene counts people: the registered ones the reply
   // names before it, so their looks are not lost.
   if (!spec.cast.length && peopleCount(spec.tags)) {
     const seen = pictureRoles(settings, {...tag, characters: [], prompt: spec.tags}, text);
-    if (seen.length) return {prompt: [...head, sceneTags(spec.tags, seen.length), spec.nl].filter(Boolean).join(', '), negative: style.negative.trim(),
-      characters: seen.map(r => ({prompt: soloTags(r.appearance.trim()), negative: fixedNegative(r, seen.length > 1), position: -1})), names: seen.map(r => r.name), params, ...withRefs(seen)};
+    const scene = seen.length === 1 ? look(seen[0], seen[0].appearance, spec.tags, '').scene : spec.tags;
+    if (seen.length) return {prompt: [...head, sceneTags(scene, seen.length), spec.nl].filter(Boolean).join(', '), negative: style.negative.trim(),
+      characters: seen.map(r => {
+        const worn = skipOutfit ? '' : outfitFor(r.name, r);
+        const {base, negative} = look(r, soloTags(r.appearance.trim()), '', fixedNegative(r, seen.length > 1));
+        return {prompt: worn ? mergeTags(base, worn) : base, negative, position: -1};
+      }), names: seen.map(r => r.name), params, ...withRefs(seen)};
   }
   const many = spec.cast.length > 1, taken = new Set();
   // Two people on one cell are drawn as one: a later one moves to the nearest free cell (below, above, right, left).
@@ -1138,14 +1493,14 @@ export function pictureInputs(settings, tag, text = '') {
     taken.add(cell);
     return cell;
   };
-  const characters = spec.cast.map(c => {
-    const role = roleNamed(roles, c.name), fixed = role?.appearance || spec.register.find(x => sameName(x.name, c.name))?.appearance || '';
+  const cast = spec.cast.map(c => roleNamed(everyone, c.name));
+  const scene = cast.length === 1 ? look(cast[0], cast[0]?.appearance || '', spec.tags, '').scene : spec.tags;
+  const characters = spec.cast.map((c, i) => {
+    const role = cast[i], fixed = role?.appearance || spec.register.find(x => sameName(x.name, c.name))?.appearance || '';
+    const worn = skipOutfit ? '' : outfitFor(c.name, role);
     // 固定负面 first (a role can have one with no 外貌 yet), then what this picture asks. Gender and count tags would hit the others.
-    const unwanted = mergeTags((role || roleNamed(settings.routes, c.name))?.negative, c.negative);
-    return {prompt: [mergeTags(soloTags(fixed), c.tags), c.nl].filter(Boolean).join(', '), negative: many ? mergeTags(withoutPeopleTags(unwanted), 'fused bodies') : unwanted, position: place(c.position)};
+    const {base, scene, negative} = look(role, soloTags(fixed), c.tags, mergeTags(role?.negative, c.negative));
+    return {prompt: [mergeTags(base, worn, scene), c.nl].filter(Boolean).join(', '), negative: many ? mergeTags(withoutPeopleTags(negative), 'fused bodies') : negative, position: place(c.position)};
   });
-  // A role with a 参考图 and no 外貌 yet is still found for it.
-  const everyone = settings.routes.filter(r => !isPlaceholderRole(r.name));
-  return {prompt: [...head, sceneTags(spec.tags, spec.cast.length), spec.nl].filter(Boolean).join(', '), negative: style.negative.trim(), characters, names: spec.cast.map(c => c.name), params,
-    ...withRefs(spec.cast.map(c => roleNamed(roles, c.name) || roleNamed(everyone, c.name)))};
+  return {prompt: [...head, sceneTags(scene, spec.cast.length), spec.nl].filter(Boolean).join(', '), negative: style.negative.trim(), characters, names: spec.cast.map(c => c.name), params, ...withRefs(cast)};
 }

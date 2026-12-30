@@ -20,7 +20,7 @@ export function assistantPreviewDocument(html, {auto = false, theme = {}, dark =
   const themeCSS = Object.entries(theme).filter(([key, value]) => /^--[a-zA-Z0-9-]+$/.test(key) && /^[#(),.%\w\s-]+$/.test(value)).map(([key, value]) => `${key}:${value}`).join(';');
   const themeSync = `<script>addEventListener('message',event=>{if(event.source!==parent||event.data?.type!=='assistant-theme')return;const root=document.documentElement;root.style.colorScheme=event.data.dark?'dark':'light';for(const [key,value] of Object.entries(event.data.theme||{})){if(/^--SmartTheme[A-Za-z]+Color$/.test(key)&&typeof value==='string'&&/^[#(),.%\\w\\s-]+$/.test(value))root.style.setProperty(key,value);}});</script>`;
   const sizing = auto ? `<script>(()=>{let queued=false,last=0;const send=()=>{queued=false;const body=document.body,box=body.getBoundingClientRect(),style=getComputedStyle(body),range=document.createRange();range.selectNodeContents(body);const content=range.getBoundingClientRect();const height=Math.max(24,Math.ceil(Math.max(box.bottom,content.bottom)+Math.max(0,parseFloat(style.marginBottom)||0)));if(height!==last){last=height;parent.postMessage({type:'assistant-html-size',height},'*');}};const schedule=()=>{if(!queued){queued=true;requestAnimationFrame(send);}};new ResizeObserver(schedule).observe(document.body);new MutationObserver(schedule).observe(document.body,{childList:true,subtree:true,attributes:true,characterData:true});addEventListener('load',schedule,true);addEventListener('resize',schedule);document.fonts?.ready.then(schedule);schedule();})();</script>` : '';
-  // A widget hands the user's choice back to the chat (iphonie.send); the phone takes it only after a tap in this frame.
+  // A widget proposes a message with iphonie.send; the parent page asks before sending it.
   const bridge = `<script>window.iphonie=Object.freeze({send:text=>parent.postMessage({type:'assistant-send',text:String(text||'').slice(0,500)},'*')});</script>`;
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${esc(policy)}"><meta name="referrer" content="no-referrer"><meta name="viewport" content="width=device-width,initial-scale=1"><style>:root{--ink:var(--SmartThemeBodyColor,#25314b);--muted:var(--SmartThemeEmColor,#65718a);--accent:var(--SmartThemeQuoteColor,#7dadd6);--accent-ink:var(--SmartThemeUnderlineColor,#2d6392);--line:var(--SmartThemeBorderColor,#dce5ef);--card:var(--SmartThemeBlurTintColor,#fff)}${auto ? "html,body{height:auto!important;min-height:0!important}" : ""}html{color-scheme:${dark ? 'dark' : 'light'};background:var(--SmartThemeChatTintColor,#fff);${themeCSS}}body{display:flow-root;background:var(--SmartThemeChatTintColor,#fff);margin:${auto ? 0 : 12}px;color:var(--SmartThemeBodyColor,#25314b);font:14px/1.6 system-ui,sans-serif;overflow-wrap:anywhere}img,video,canvas,svg{max-width:100%}button,input,textarea,select{font:inherit}pre{white-space:pre-wrap}p{margin:.65em 0}p:first-child{margin-top:0}p:last-child{margin-bottom:0}h1,h2,h3,h4,h5,h6{line-height:1.4;margin:.9em 0 .45em}ul,ol{padding-left:1.5em;margin:.6em 0}li{margin:.25em 0}blockquote{margin:.6em 0;padding-left:1em;border-left:2px solid var(--SmartThemeQuoteColor,#7dadd6)}table{border-collapse:collapse;max-width:100%}td,th{padding:4px 8px;border:1px solid var(--SmartThemeBorderColor,#dce5ef)}</style>${bridge}</head><body>${themeSync}${String(html)}${sizing}</body></html>`;
 }
@@ -192,7 +192,7 @@ export function assistantPictureHTML(text, attrs = '', {live = false} = {}) {
   return `<div class="aui aui-pic"><div class="aui-pic-head">${icon('image')}<strong>出图块</strong><span class="aui-tag">${esc(size)}</span></div>`
     + (spec.tags ? row('场景', esc(spec.tags)) : '')
     + (tag.negative ? row('不要', esc(tag.negative)) : '')
-    + spec.cast.map(c => row(c.name, `${esc(c.tags)}${c.negative ? `<small>不要：${esc(c.negative)}</small>` : ''}${c.position ? `<small>站位 ${esc(c.position)}</small>` : ''}`)).join('')
+    + spec.cast.map(c => row(c.name, `${esc(c.tags)}${c.nl ? `<small>${esc(c.nl)}</small>` : ''}${c.negative ? `<small>不要：${esc(c.negative)}</small>` : ''}${c.position ? `<small>站位 ${esc(c.position)}</small>` : ''}`)).join('')
     + spec.register.map(r => row('新外貌', `<b>${esc(r.name)}</b> ${esc(r.appearance)}`)).join('')
     + (live ? '' : `<div class="aui-tools">${btn('pic-copy', icon('copy') + '复制', 'text-button', attrs)}${btn('pic-draw', icon('paint') + '画这张', 'aui-go', attrs)}</div>`)
     + '</div>';
@@ -274,7 +274,7 @@ function streamingParts(text) {
   let body = String(text || ''), pending = '';
   const fences = body.match(/```/g)?.length || 0;
   if (fences % 2) { const at = body.lastIndexOf('```'); if (/^```\s*ui\b/i.test(body.slice(at))) { pending = 'ui'; body = body.slice(0, at); } else if (/^```\s*html?\b/i.test(body.slice(at))) { pending = 'widget'; body = body.slice(0, at); } }
-  const open = body.search(/<img\b(?![^>]*\bsrc\s*=)[^>]*>(?![\s\S]*<\/img\s*>)/i);
+  const open = body.search(/<(?:i-img|img)(?=[\s/>])(?![^>]*\bsrc\s*=)[^>]*>(?![\s\S]*<\/(?:i-img|img)\s*>)/i);
   if (!pending && open >= 0) { pending = 'picture'; body = body.slice(0, open); }
   return {parts: assistantParts(body), pending};
 }
@@ -283,6 +283,7 @@ export function assistantApp(ctx) {
   const {api, win} = ctx, v = createView(ctx, 'assistant');
   let active = true, liveClock = null;
   let mode = 'chat', threadId = null, thread = null, epoch = 0, selectionEpoch = 0, presetsEpoch = 0, settings = null;
+  v.pagePath = () => mode === 'chat' ? [threadId] : [threadId, mode];
   let tavern = [], tavernLoading = false, tavernError = '', settingsSaving = false;
   let renderedThreadId = null, renderedMessages = new Map(), renameId = null, editing = null;
   const imageURLs = new Map(), imageLoads = new Set(), fullURLs = new Map();
@@ -306,7 +307,11 @@ export function assistantApp(ctx) {
   function contextCopy(s = state()) {
     if (!s.readContext) return '不读取正文上下文';
     const c = api.assistantContext?.();
-    return c?.available ? c.label || '最近一次正文发送快照' : c?.reason || '请先在当前酒馆聊天发送一次正文，完成后再读取快照。';
+    if (c?.then) {
+      c.then(info => { for (const el of v.root.querySelectorAll('.assistant-context span, [data-context-status]')) el.textContent = info?.available ? info.label : info?.reason || '请先发送一次正文'; }).catch(() => {});
+      return '正在读取已保存的正文提示词……';
+    }
+    return c?.available ? c.label : c?.reason || '请先发送一次正文';
   }
   function attachmentHTML(files, removable = false) {
     return files.length ? `<div class="assistant-attachments">${files.map((file, i) => `<div class="assistant-attachment">${file.kind === 'image' ? `<img src="${esc(file.data)}" alt="${esc(file.name)}" loading="lazy">` : icon('book')}<span>${esc(file.name)}</span>${removable ? btn('remove-file', icon('close'), 'icon-button', `data-file="${i}" aria-label="移除附件 ${esc(file.name)}"`) : ''}</div>`).join('')}</div>` : '';
@@ -480,7 +485,7 @@ export function assistantApp(ctx) {
       const composer = previous.querySelector('.assistant-composer'), nextComposer = incoming.querySelector('.assistant-composer');
       const tray = composer.querySelector('[data-attachment-tray]'), nextTray = nextComposer.querySelector('[data-attachment-tray]');
       if (tray.innerHTML !== nextTray.innerHTML) tray.replaceChildren(...nextTray.childNodes);
-      composer.querySelector('[data-action=attach]').disabled = nextComposer.querySelector('[data-action=attach]').disabled;
+      for (const action of ['attach', 'album-pick']) composer.querySelector(`[data-action=${action}]`).disabled = nextComposer.querySelector(`[data-action=${action}]`).disabled;
       const box = composer.querySelector('textarea'); if (box.value !== draft()) box.value = draft();
       const button = composer.querySelector('.assistant-send'), nextButton = nextComposer.querySelector('.assistant-send');
       if (button.outerHTML === nextButton.outerHTML) button.disabled = nextButton.disabled;
@@ -512,24 +517,41 @@ export function assistantApp(ctx) {
     return `<article class="assistant-live" data-phase="${esc(phase)}"><span class="assistant-who">${icon('star')}助手${progress.rerollId ? ' · 重新生成' : progress.continueId ? ' · 接着写' : ''}${replyInfo({meta:{...meta,elapsedMs:elapsed}})}</span><div class="assistant-bubble">${reason || phase === 'thinking' ? `<details class="assistant-reasoning" data-group="live-${esc(progress.id)}"><summary>${label}</summary>${show && reason ? `<div class="assistant-prose">${prose(reason)}</div>` : ''}</details>` : ''}${phase === 'waiting' ? `<span role="status">${label}</span>` : phase === 'responding' ? `<span class="assistant-stream-status" role="status">正在回复 · ${(elapsed / 1000).toFixed(1)} 秒</span>` : ''}${body}</div></article>`;
   }
   function syncClock(running) {
-    if (running && !liveClock && active) liveClock = win.setInterval(() => { if (!v.disposed && active && mode === 'chat') drawLive(); }, 250);
+    if (running && !liveClock && active) liveClock = win.setInterval(() => { if (!v.disposed && active && mode === 'chat') drawLive(true); }, 250);
     if ((!running || !active) && liveClock) { win.clearInterval(liveClock); liveClock = null; }
   }
   /**
    * While a reply streams in, only its own bubble is drawn again; the conversation above it stays as it is. Drawing the
    * whole conversation at every step took longer the longer it was (about a second each time for 120 messages, many
-   * times a second). A long reply is drawn a little less often, as all its words are read again each time.
+   * times a second). Pure timer ticks only update the elapsed-seconds text without re-parsing Markdown.
    */
-  let liveAt = 0;
-  function drawLive() {
+  let liveAt = 0, liveSig = '';
+  function drawLive(fromClock = false) {
     // the bubble being written, or at first the 「正在准备回复」 it takes the place of
     const list = v.root.querySelector('.assistant-messages'), current = list?.querySelector(':scope > .assistant-live') || list?.querySelector(':scope > .assistant-wait');
     const progress = busy(threadId) && pending.get(threadId)?.kind !== 'save' ? api.assistantProgress?.(threadId) : null;
-    if (!current || !progress || renderedThreadId !== threadId || mode !== 'chat' || editing) return drawChat();
+    if (!current || !progress || renderedThreadId !== threadId || mode !== 'chat' || editing) { liveSig = ''; return drawChat(); }
     syncClock(true);
+    const sig = `${progress.id}|${progress.phase}|${String(progress.text || '').length}|${String(progress.reasoning || '').length}|${String(progress.status || '')}`;
+    if (fromClock && current.classList.contains('assistant-live') && sig === liveSig) {
+      const elapsed = Math.max(0, Date.now() - (progress.startedAt || Date.now()));
+      const seconds = (elapsed / 1000).toFixed(1);
+      if (progress.phase === 'responding') {
+        const st = current.querySelector('.assistant-stream-status');
+        if (st) st.textContent = `正在回复 · ${seconds} 秒`;
+      } else if (progress.phase === 'thinking') {
+        const sum = current.querySelector('.assistant-reasoning > summary');
+        if (sum) sum.textContent = `正在思考 · ${seconds} 秒`;
+      } else {
+        const st = current.querySelector('.assistant-bubble > [role="status"]');
+        if (st) st.textContent = `等待回复 · ${seconds} 秒`;
+      }
+      return;
+    }
     const now = Date.now();
     if (String(progress.text || '').length > 20000 && now - liveAt < 450 && current.dataset.phase === progress.phase) return;
     liveAt = now;
+    liveSig = sig;
     const template = ctx.doc.createElement('template'); template.innerHTML = liveHTML(progress);
     const fresh = template.content.firstElementChild;
     if (!fresh) return drawChat();
@@ -538,15 +560,21 @@ export function assistantApp(ctx) {
     current.replaceWith(fresh);
     if (bottom) list.scrollTop = list.scrollHeight;
   }
-  let lastWidgetSend = 0;
+  let lastWidgetSend = 0, widgetPrompt = false;
   const resizePreview = event => {
-    // iphonie.send from a widget: only from a frame of this app the user has tapped into (it has the focus), not
-    // more than once a second and a half, and only into the conversation on screen.
+    // A focused iframe can run timers indefinitely. Each proposed send needs approval in the parent UI.
     if (event.data?.type === 'assistant-send' && typeof event.data.text === 'string') {
       const frame = [...v.root.querySelectorAll('.assistant-preview')].find(f => f.contentWindow === event.source);
       const text = event.data.text.trim().slice(0, 500), now = Date.now();
-      if (!frame || !text || ctx.doc.activeElement !== frame || now - lastWidgetSend < 1500 || mode !== 'chat') return;
-      lastWidgetSend = now; sendNow(text); return;
+      if (!frame || !text || widgetPrompt || ctx.doc.activeElement !== frame || now - lastWidgetSend < 1500 || mode !== 'chat' || busy(threadId)) return;
+      if (draft().trim() || attachments().length) { ctx.notify('先发送或清空输入框里的草稿和附件，再使用小部件发送'); return; }
+      const id = threadId; widgetPrompt = true; lastWidgetSend = now;
+      (async () => {
+        if (!await ctx.confirm('发送小部件的这条消息？', text)) return;
+        if (v.disposed || threadId !== id || mode !== 'chat' || !frame.isConnected || draft().trim() || attachments().length) return;
+        await sendNow(text);
+      })().catch(error => ctx.notify(error.message, {error: true})).finally(() => { widgetPrompt = false; });
+      return;
     }
     if (event.data?.type !== 'assistant-html-size' || !Number.isFinite(event.data.height)) return;
     for (const frame of v.root.querySelectorAll('.assistant-auto-preview')) if (event.source === frame.contentWindow) {
@@ -562,9 +590,11 @@ export function assistantApp(ctx) {
     syncClock(!!progress);
     const previous = v.root.querySelector('[data-assistant-draft]'), focused = previous === ctx.doc.activeElement;
     const selection = focused ? [previous.selectionStart, previous.selectionEnd] : null;
-    const scroller = v.root.querySelector('.assistant-messages'), bottom = !scroller || scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 70;
+    const scroller = v.root.querySelector('.assistant-messages');
+    const newThread = renderedThreadId !== threadId;
+    const bottom = newThread || (scroller && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 70);
     v.root.classList.add('assistant-chat-mode');
-    patchChat(`<div class="assistant-chat"><header class="assistant-header"><div><span class="eyebrow">Assistant</span><h1>助手</h1></div><div class="heading-actions">${btn('threads', icon('layers'), 'round-button', 'aria-label="会话记录"')}${btn('new', icon('add'), 'round-button', 'aria-label="新建会话"')}${threadId && api.assistantMemoryBook ? btn('memory', icon('book'), 'round-button', 'aria-label="会话记忆"') : ''}${btn('settings', icon('sliders'), 'round-button', 'aria-label="助手设置"')}</div></header><div class="assistant-context">${icon(state().readContext ? 'book' : 'bubble')}<span>${esc(contextCopy())}</span></div><div class="assistant-messages" data-keep-scroll="assistant-messages" aria-label="助手对话" role="log">${list.length ? `<p class="assistant-conversation-title">${esc(thread.title || '当前会话')}</p>` + list.map(messageHTML).join('') : `<div class="assistant-welcome"><span class="assistant-mascot">${glyph('assistant')}</span><h2>陪你聊聊，帮你想想</h2></div>`}${progress ? liveHTML(progress) : waiting ? `<div class="assistant-wait" role="status"><i></i><span>${saving ? '正在发送……' : '正在准备回复……'}</span></div>` : ''}${error ? `<p class="assistant-error" role="alert">${esc(error)}</p>` : ''}${!waiting && error && last?.role === 'user' ? `<div class="assistant-retry">${btn('retry', icon('refresh') + '重新回复', 'secondary small')}</div>` : ''}</div><div class="assistant-composer"><div data-attachment-tray>${attachmentHTML(attachments(), true)}${fileReads.has(threadId) ? '<span class="hint">正在读取附件……</span>' : ''}</div><input type="file" data-assistant-files accept="${ASSISTANT_FILE_ACCEPT}" multiple hidden><details class="assistant-add-menu"><summary class="assistant-attach" aria-label="添加" title="添加">${icon('add')}</summary><div class="assistant-add-options">${btn('attach', icon('book') + '添加附件', 'text-button', `aria-label="附加文件" ${fileReads.has(threadId) || pending.get(threadId)?.kind === 'save' ? 'disabled' : ''}`)}${btn('album-pick', icon('album') + '从相册选', 'text-button', `aria-label="从相册选图片" ${fileReads.has(threadId) || pending.get(threadId)?.kind === 'save' ? 'disabled' : ''}`)}${btn('draw-image', icon('image') + '生图', 'text-button')}</div></details><textarea data-assistant-draft aria-label="发给助手的消息" placeholder="想说点什么……" rows="1">${esc(draft())}</textarea>${waiting ? btn('cancel', icon('stop'), 'assistant-send', 'aria-label="停止回复"') : sendButton()}</div></div>`, list);
+    patchChat(`<div class="assistant-chat"><header class="assistant-header"><div><span class="eyebrow">Assistant</span><h1>助手</h1></div><div class="heading-actions">${btn('threads', icon('layers'), 'round-button', 'aria-label="会话记录"')}${btn('new', icon('add'), 'round-button', 'aria-label="新建会话"')}${threadId && api.assistantMemoryBook ? btn('memory', icon('book'), 'round-button', 'aria-label="会话记忆"') : ''}${btn('settings', icon('sliders'), 'round-button', 'aria-label="助手设置"')}</div></header><div class="assistant-context">${icon(state().readContext ? 'book' : 'bubble')}<span>${esc(contextCopy())}</span></div><div class="assistant-messages" data-keep-scroll="assistant-messages" aria-label="助手对话" role="log">${list.length ? `<p class="assistant-conversation-title">${esc(thread.title || '当前会话')}</p>` + list.map(messageHTML).join('') : `<div class="assistant-welcome"><span class="assistant-mascot">${glyph('assistant')}</span><h2>陪你聊聊，帮你想想</h2></div>`}${progress ? liveHTML(progress) : waiting ? `<div class="assistant-wait" role="status"><i></i><span>${saving ? '正在发送……' : '正在准备回复……'}</span></div>` : ''}${error ? `<p class="assistant-error" role="alert">${esc(error)}</p>` : ''}${!waiting && error && last?.role === 'user' ? `<div class="assistant-retry">${btn('retry', icon('refresh') + '重新回复', 'secondary small')}</div>` : ''}</div><div class="assistant-composer"><div data-attachment-tray>${attachmentHTML(attachments(), true)}${fileReads.has(threadId) ? '<span class="hint">正在读取附件……</span>' : ''}</div><input type="file" data-assistant-files accept="${ASSISTANT_FILE_ACCEPT}" multiple hidden><details class="assistant-add-menu"><summary class="assistant-attach" aria-label="添加" title="添加">${icon('add')}</summary><div class="assistant-add-options">${btn('attach', icon('book') + '添加附件', 'text-button', `aria-label="附加文件" ${fileReads.has(threadId) || pending.get(threadId)?.kind === 'save' ? 'disabled' : ''}`)}${btn('album-pick', icon('album') + '选择图片', 'text-button', `aria-label="选择图片" ${fileReads.has(threadId) || pending.get(threadId)?.kind === 'save' ? 'disabled' : ''}`)}${btn('draw-image', icon('image') + '生图', 'text-button')}</div></details><textarea data-assistant-draft aria-label="发给助手的消息" placeholder="想说点什么……" rows="1">${esc(draft())}</textarea>${waiting ? btn('cancel', icon('stop'), 'assistant-send', 'aria-label="停止回复"') : sendButton()}</div></div>`, list);
     mountCodeCopies(); mountPreviews(); mountImages(); resizeComposer();
     for (const button of v.root.querySelectorAll('[data-action=reroll],[data-action=redraw],[data-action=delete-message],[data-action=edit-message],[data-action=continue],[data-action=fork]')) button.disabled = waiting;
     const editSave = v.root.querySelector('[data-action=save-edit]'); if (editSave) editSave.disabled = waiting || !!editing?.saving;
@@ -621,7 +651,7 @@ export function assistantApp(ctx) {
     const s = settings || state(), built = s.presets?.find(p => p.id === s.activePreset), external = tavern.find(p => p.id === s.tavernPreset);
     const entries = s.source === 'tavern' ? external?.entries || [] : built?.entries || [];
     v.root.classList.remove('assistant-chat-mode');
-    v.draw(heading('助手设置', btn('save-settings', settingsSaving ? '保存中' : '完成', 'primary small', settingsSaving ? 'disabled' : ''), 'Assistant') + `<div class="group">${field('预设来源', select('source', s.source, [['builtin', '助手预设'], ['tavern', '酒馆预设']]))}${s.source === 'tavern' ? field('酒馆预设', select('tavernPreset', s.tavernPreset, [['', '选择一个预设'], ...tavern.map(p => [p.id, p.name])])) : field('助手预设', `<div class="music-selfhost">${select('activePreset', s.activePreset, s.presets.map(p => [p.id, p.name]))}${btn('preset-tools', icon('more'), 'round-button', 'aria-label="新建、另存为、删除助手预设"')}</div>`) + `${field('预设名称', `<input data-preset-name value="${esc(built?.name || '')}" maxlength="80" aria-label="预设名称">`)}`}${toggle('stream', '流式显示', s.stream !== false, '开启后边生成边显示；关闭后等待完整回复。思考状态仍实时更新。')}${toggle('visuals', '智能界面', s.visuals !== false, '用文字说不清、或者做成界面更好玩的时候，助手会在回答里现做一个能用的小界面：小游戏、计算器、能拖动的图表、资料面板……平时还是用文字回答。关掉后只用文字。')}${toggle('readContext', '读取正文上下文', s.readContext, '打开后，助手会读最近一次正文请求的完整快照，保留当次正则、预设与注入；不含随后生成的回复。刷新或切换正文后，请先发送一次正文。关掉时只带助手提示词和这个会话。')}${s.readContext ? `<p class="hint">${esc(contextCopy(s))}</p>` : ''}</div>${memorySettings(s)}${s.source === 'tavern' && tavernLoading ? '<p class="hint" role="status">正在读取酒馆预设……</p>' : ''}${s.source === 'tavern' && tavernError ? `<p class="assistant-error" role="alert">${esc(tavernError)}</p>${btn('reload-presets', '重新读取', 'secondary small')}` : ''}<div class="group-title"><span>${s.source === 'tavern' ? '预设条目' : '助手提示词'}</span><small>${entries.length} 条</small>${s.source === 'builtin' ? btn('add-entry', icon('add'), 'text-button', 'aria-label="添加条目"') : ''}</div><div class="assistant-entries">${entries.map(entry => {
+    v.draw(heading('助手设置', btn('save-settings', settingsSaving ? '保存中' : '完成', 'primary small', settingsSaving ? 'disabled' : ''), 'Assistant') + `<div class="group">${field('预设来源', select('source', s.source, [['builtin', '助手预设'], ['tavern', '酒馆预设']]))}${s.source === 'tavern' ? field('酒馆预设', select('tavernPreset', s.tavernPreset, [['', '选择一个预设'], ...tavern.map(p => [p.id, p.name])])) : field('助手预设', `<div class="music-selfhost">${select('activePreset', s.activePreset, s.presets.map(p => [p.id, p.name]))}${btn('preset-tools', icon('more'), 'round-button', 'aria-label="新建、另存为、删除助手预设"')}</div>`) + `${field('预设名称', `<input data-preset-name value="${esc(built?.name || '')}" maxlength="80" aria-label="预设名称">`)}`}${toggle('stream', '流式显示', s.stream !== false, '开启后边生成边显示；关闭后等待完整回复。思考状态仍实时更新。')}${toggle('visuals', '智能界面', s.visuals !== false, '用文字说不清、或者做成界面更好玩的时候，助手会在回答里现做一个能用的小界面：小游戏、计算器、能拖动的图表、资料面板……平时还是用文字回答。关掉后只用文字。')}${toggle('readContext', '读取正文上下文', s.readContext, '读取酒馆已保存的正文提示词，刷新后仍可使用，并接上最新回复。识别出的正文预设条目默认去掉，按助手的酒馆预设条目开关保留；读不到时使用本次打开期间的发送快照。两种都没有时才需要先发送一次正文。')}${s.readContext ? `<p class="hint" data-context-status>${esc(contextCopy(s))}</p>` : ''}</div>${memorySettings(s)}${s.source === 'tavern' && tavernLoading ? '<p class="hint" role="status">正在读取酒馆预设……</p>' : ''}${s.source === 'tavern' && tavernError ? `<p class="assistant-error" role="alert">${esc(tavernError)}</p>${btn('reload-presets', '重新读取', 'secondary small')}` : ''}<div class="group-title"><span>${s.source === 'tavern' ? '预设条目' : '助手提示词'}</span><small>${entries.length} 条</small>${s.source === 'builtin' ? btn('add-entry', icon('add'), 'text-button', 'aria-label="添加条目"') : ''}</div><div class="assistant-entries">${entries.map(entry => {
       const enabled = s.source === 'tavern' ? s.tavernEntries?.[s.tavernPreset]?.[entry.id] ?? entry.enabled !== false : entry.enabled !== false;
       return `<details class="group assistant-entry" data-group="entry-${esc(entry.id)}"><summary><span>${esc(entry.title || entry.id)}${entry.marker ? '<small> · 上下文位置</small>' : ''}</span><input class="switch" type="checkbox" data-entry="${esc(entry.id)}" aria-label="启用 ${esc(entry.title || entry.id)}" ${enabled ? 'checked' : ''}></summary>${s.source === 'builtin' ? `<div class="assistant-entry-edit"><input data-entry-title="${esc(entry.id)}" value="${esc(entry.title)}" maxlength="100" aria-label="条目名称">${btn('delete-entry', icon('trash'), 'text-button', `data-entry-id="${esc(entry.id)}" aria-label="删除条目"`)}</div><textarea data-entry-text="${esc(entry.id)}" aria-label="${esc(entry.title || entry.id)}的内容" rows="6">${esc(entry.text)}</textarea>` : `<pre class="assistant-code">${esc(entry.text || (entry.marker ? '正文快照完整保留当次发送内容，不由此处的条目开关裁剪。' : '这个条目没有文字内容。'))}</pre>`}</details>`;
     }).join('')}</div>`);
@@ -651,14 +681,14 @@ export function assistantApp(ctx) {
     const label = writing ? '发送消息' : '让助手回复';
     return btn('send', icon(writing ? 'send' : 'bubble'), 'assistant-send', `aria-label="${label}" title="${label}" ${ready ? '' : 'disabled'}`);
   }
-  async function send(retry = false) {
+  async function send(retry = false, payload = null) {
     if (busy(threadId) || fileReads.has(threadId)) return;
-    const files = retry ? [] : attachments();
-    const text = retry ? '' : draft().trim();
+    const files = retry ? [] : payload ? payload.files : attachments();
+    const text = retry ? '' : payload ? String(payload.text).trim() : draft().trim();
     if (!text && !files.length && (!threadId || thread?.messages.at(-1)?.role !== 'user')) return;
     // Lock before the first await: double Enter cannot create/send two conversations.
     const originalId = threadId, selected = selectionEpoch, job = {cancelled: false, kind: text || files.length ? 'save' : 'reply'}; pending.set(originalId, job);
-    if (!retry) { saveDraft('', originalId); fileDrafts.delete(originalId); }
+    if (!retry && !payload) { saveDraft('', originalId); fileDrafts.delete(originalId); }
     drawChat();
     let id = originalId;
     try {
@@ -679,11 +709,12 @@ export function assistantApp(ctx) {
     } catch (error) {
       if (error?.name !== 'AbortError') errors.set(id, error.message || '回复没有完成，请重试。');
       // If generation failed before saving the user message, put the unsent text back.
-      if (!job.saved) {
+      if (!job.saved && !payload) {
         if (text && !draft(id)) saveDraft(text, id);
         if (files.length) fileDrafts.set(id, [...files, ...attachments(id)]);
       }
     } finally { for (const key of [originalId, id]) if (pending.get(key) === job) pending.delete(key); if (!v.disposed) await render(); }
+    return job.saved ? id : '';
   }
   /** Plays the reply's songs from one of them (through the phone's 音乐, which finds each by name). */
   function playSongs(message, from = 0) {
@@ -700,8 +731,8 @@ export function assistantApp(ctx) {
   /** A tap on a 智能界面 button: sends that text and asks for the reply at once. */
   async function sendNow(text) {
     if (!text || busy(threadId) || fileReads.has(threadId)) return;
-    saveDraft(text); await send();
-    if (!errors.get(threadId) && thread?.messages.at(-1)?.role === 'user') await send(true);
+    const id = await send(false, {text, files: []});
+    if (id && threadId === id && !errors.get(id) && thread?.messages.at(-1)?.role === 'user') await send(true);
   }
   async function drawBlock(block) {
     if (!block || busy(threadId)) return;
@@ -741,6 +772,9 @@ export function assistantApp(ctx) {
     try { const added = await api.assistantReadFiles(files); if (!v.disposed) fileDrafts.set(id, assistantAttachments([...attachments(id), ...added])); }
     finally { fileReads.delete(id); if (!v.disposed && mode === 'chat') drawChat(); }
   }
+  v.on('change', '.aui-pick input[type=radio]', el => {
+    for (const label of el.closest('.aui-field')?.querySelectorAll('.aui-pick') || []) label.classList.toggle('on', !!label.querySelector('input')?.checked);
+  });
   v.on('change', '[data-assistant-files]', el => { const id = threadId, files = [...el.files]; el.value = ''; return addFiles(files, id); });
   // 粘贴 a picture (a screenshot) or files: they become attachments. Words on the clipboard paste as words.
   v.on('paste', '[data-assistant-draft]', (el, event) => {
@@ -773,7 +807,7 @@ export function assistantApp(ctx) {
     saveDraft(el.value); resizeComposer(); const button = v.root.querySelector('[data-action=send]'); if (button) { const template = ctx.doc.createElement('template'); template.innerHTML = sendButton(); button.replaceWith(template.content.firstElementChild); }
   });
   v.on('keydown', '[data-assistant-draft]', (el, event) => {
-    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) { event.preventDefault(); return send(); }
+    if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); return send(); }
   });
   v.on('input', '[data-preset-name]', el => { const p = settings?.presets.find(p => p.id === settings.activePreset); if (p) p.name = el.value; });
   v.on('input', '[data-entry-title]', el => { const entry = settings?.presets.find(p => p.id === settings.activePreset)?.entries.find(e => e.id === el.dataset.entryTitle); if (entry) entry.title = el.value; });
@@ -855,11 +889,13 @@ export function assistantApp(ctx) {
       }
       case 'album-pick': {
         v.root.querySelector('.assistant-add-menu').open = false;
-        const id = threadId, {pickPicture} = await import('./draw-images.js');
-        const blob = await pickPicture(ctx, api, '从相册选', {albumOnly: true});
-        if (!blob || v.disposed) return;
-        const type = blob.type || 'image/png', ext = {'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif'}[type] || 'png';
-        return addFiles([new win.File([blob], `相册图片.${ext}`, {type})], id);
+        const id=threadId, {pickReplacement}=await import('./replacement-album.js');
+        const selected=await pickReplacement(ctx,api,{title:'选择图片',accept:'image/png,image/jpeg,image/webp,image/gif'});
+        if(!selected || v.disposed)return;
+        const photo=typeof selected==='string'?await api.getPhoto(selected):selected;
+        if(!photo || v.disposed)return;
+        const blob=photo.blob || photo;
+        return addFiles([new win.File([blob],photo.name || '图片.png',{type:blob.type})],id);
       }
       case 'cancel-edit': if (!editing?.saving) { editing = null; drawChat(); } return;
       case 'save-edit': {
@@ -909,7 +945,9 @@ export function assistantApp(ctx) {
       }
       case 'delete-entry': {
         const preset = settings?.source === 'builtin' && settings.presets.find(p => p.id === settings.activePreset); if (!preset) return;
-        preset.entries = preset.entries.filter(e => e.id !== el.dataset.entryId); drawSettings(); return;
+        const id = el.dataset.entryId, entry = preset.entries.find(e => e.id === id);
+        if (!entry || !await ctx.confirm(`删除「${entry.title || '未命名条目'}」？`, '完成并保存设置后，这条提示词会从当前预设移除。') || v.disposed || !settings?.presets.includes(preset)) return;
+        preset.entries = preset.entries.filter(e => e.id !== id); drawSettings(); return;
       }
       case 'settings': closePreviews(); settings = structuredClone(state()); mode = 'settings'; drawSettings(); return loadPresets();
       case 'reload-presets': return loadPresets();

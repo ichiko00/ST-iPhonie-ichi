@@ -11,7 +11,7 @@ export const FREE_CONTRACT_PROMPT='【自由正文配音】正文显示与配音
 // Earlier default; replies written with it keep their waves.
 export const LEGACY_FORMATS = Object.freeze(['“{译文}”<tts role="{角色}" emotion="{情绪}">{文本}</tts>']);
 /** Formats tried when reading a reply: the active preset first, then the other presets, then the built-in ones. */
-export function knownFormats(settings){const p=settings.presets.find(p=>p.id===settings.activePreset);return [...new Set([p?.format,...settings.presets.map(p=>p.format),DEFAULT_FORMAT,...LEGACY_FORMATS].filter(Boolean))];}
+export function knownFormats(settings){const p=settings.presets.find(p=>p.id===settings.activePreset);return [...new Set([p?.format,...settings.presets.map(p=>p.format),DEFAULT_FORMAT,FREE_FORMAT,shortVoiceFormat(DEFAULT_FORMAT),shortVoiceFormat(FREE_FORMAT),...LEGACY_FORMATS].filter(Boolean))];}
 const fields=['译文','角色','情绪','文本'];
 export const escapeHTML=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 export function decodeText(s){return s.replace(/&(?:amp|lt|gt|quot|apos|#\d+|#x[\da-f]+);/gi,m=>{const names={'&amp;':'&','&lt;':'<','&gt;':'>','&quot;':'"','&apos;':"'"};if(names[m.toLowerCase()])return names[m.toLowerCase()];const hex=m[2].toLowerCase()==='x',n=parseInt(m.slice(hex?3:2,-1),hex?16:10);return n>0&&n<=0x10ffff?String.fromCodePoint(n):m;});}
@@ -169,3 +169,10 @@ export function waveMarks(html, marker, roles = [], inner = []) {
 }
 /** Marks without their waves (inside a framed block, or when nothing turns them into waves). */
 export const unmark = text => String(text).replace(MARKED, '$2').replace(MARK_LEFT, '');
+
+export const isFreeFormat = format => format === FREE_FORMAT || format === shortVoiceFormat(FREE_FORMAT);
+export function shortVoiceFormat(format) { return format.replaceAll('<tts>', '<i-tts>').replaceAll('</tts>', '</i-tts>'); }
+export function builtinVoiceFormat(format, short) {
+  for (const base of [DEFAULT_FORMAT, FREE_FORMAT]) if (format === base || format === shortVoiceFormat(base)) return short ? shortVoiceFormat(base) : base;
+  return format;
+}

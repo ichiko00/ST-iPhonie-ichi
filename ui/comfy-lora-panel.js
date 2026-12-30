@@ -8,21 +8,20 @@ const amount = value => { const n = Number(value); return Number.isFinite(n) ? n
 
 export function comfyLoraPanel({ctx, api, rerender}) {
   // LoRA files read from ComfyUI (shared by every 添加 sheet while the app is open).
-  let names = [], loaded = false, request = 0, controller = null, armed = '', disposed = false;
+  let names = [], loaded = false, request = 0, controller = null, disposed = false;
   function row(n, off) {
     const name = esc(shortLora(n.name));
     if (n.reason) return `<div class="lora-row locked"><div class="lora-head"><strong title="${esc(n.name)}">${name}</strong></div><p class="hint error-copy">${esc(n.reason)}${n.manager ? ` · ${off ? '未启用' : '已启用'} · 强度 ${esc(String(amount(n.strength_model)))}` : ''}</p></div>`;
     // −2 to 2 covers nearly every LoRA; a workflow's own stronger value widens the range instead of being cut down.
-    const slider = (key, label, value) => `<label class="lora-strength"><span>${label}</span><input class="slider" type="range" min="${Math.min(-2, Math.floor(amount(value)))}" max="${Math.max(2, Math.ceil(amount(value)))}" step="0.05" value="${amount(value)}" data-lora-strength="${key}" data-id="${esc(n.id)}" aria-label="${name} ${label}"${off ? ' disabled' : ''}><output>${amount(value)}</output></label>`;
+    const slider = (key, label, value) => `<div class="field lora-slider"><div class="meter-label"><span>${label}</span><output>${amount(value)}</output></div><input class="slider" type="range" min="${Math.min(-2, Math.floor(amount(value)))}" max="${Math.max(2, Math.ceil(amount(value)))}" step="0.05" value="${amount(value)}" data-lora-strength="${key}" data-id="${esc(n.id)}" aria-label="${name} ${label}"${off ? ' disabled' : ''}></div>`;
     return `<div class="lora-row${off ? ' off' : ''}">
-      <div class="lora-head"><input type="checkbox" class="switch" data-lora-toggle="${esc(n.id)}" ${off ? '' : 'checked'} aria-label="使用 ${name}"><strong title="${esc(n.name)}">${name}</strong>${n.manager ? '<span class="hint">LoRA Manager</span>' : btn('lora-remove', armed === n.id ? '再点移除' : icon('trash'), 'text-button', `data-id="${esc(n.id)}" aria-label="从方案里移除 ${name}"`)}</div>
+      <div class="lora-head"><input type="checkbox" class="switch" data-lora-toggle="${esc(n.id)}" ${off ? '' : 'checked'} aria-label="使用 ${name}"><strong title="${esc(n.name)}">${name}</strong>${n.manager ? '<span class="hint">LoRA Manager</span>' : btn('lora-remove', icon('trash'), 'text-button', `data-id="${esc(n.id)}" aria-label="从方案里移除 ${name}"`)}</div>
       ${slider('strength_model', '强度', n.strength_model)}${n.modelOnly ? '' : slider('strength_clip', '文字', n.strength_clip)}
     </div>`;
   }
   function html(info) {
     if (!info) return '';
-    const off = new Set(info.disabled), isOff = n => n.manager ? !n.active : off.has(n.id);
-    const using = info.nodes.filter(n => !isOff(n)).length;
+    const off = new Set(info.disabled), isOff = n => n.manager ? !n.active : off.has(n.id), using = info.nodes.filter(n => !isOff(n)).length;
     return groupTitle(`LoRA · ${using}/${info.nodes.length} 在用`, help('每行一个 LoRA。开关决定这次画不画进去，关掉的仍留在方案里；「强度」是对画面的影响，「文字」是对提示词理解的影响，1 是原样，0 是没有。改动马上保存进正在用的方案。'))
       + (info.error ? `<p class="hint error-copy">${esc(info.error)}</p>` : '')
       + (info.nodes.length ? `<div class="group pad lora-list">${info.nodes.map(n => row(n, isOff(n))).join('')}</div>` : '<p class="hint">这套方案里还没有 LoRA。</p>')
@@ -85,10 +84,11 @@ export function comfyLoraPanel({ctx, api, rerender}) {
   async function click(el) {
     switch (el.dataset.action) {
       case 'lora-add': addSheet(); return true;
-      case 'lora-remove':
-        // Two taps: the first turns the bin into 「再点移除」.
-        if (armed !== el.dataset.id) { const id = armed = el.dataset.id; rerender(); setTimeout(() => { if (armed === id && !disposed) { armed = ''; rerender(); } }, 3000); return true; }
-        armed = ''; edit({remove: el.dataset.id}); return true;
+      case 'lora-remove': {
+        const id = el.dataset.id, plan = api.getState().draw.comfy.activeWorkflow;
+        if (await ctx.confirm('从方案里移除 LoRA？', '会移除这个方案里的 LoRA 设置。ComfyUI 上的原文件会保留。') && !disposed && plan === api.getState().draw.comfy.activeWorkflow) edit({remove: id});
+        return true;
+      }
     }
     return false;
   }
@@ -96,6 +96,6 @@ export function comfyLoraPanel({ctx, api, rerender}) {
     if (el.matches('[data-lora-toggle]')) edit({enabled: {[el.dataset.loraToggle]: el.checked}});
     else if (el.matches('[data-lora-strength]')) edit({updates: [{id: el.dataset.id, [el.dataset.loraStrength]: Number(el.value)}]});
   }
-  const slide = el => { el.nextElementSibling.textContent = el.value; };
+  const slide = el => { const out = el.closest('.lora-slider,.lora-strength')?.querySelector('output'); if (out) out.textContent = el.value; };
   return {html, click, change, slide, dispose() { disposed = true; request++; controller?.abort(); }};
 }

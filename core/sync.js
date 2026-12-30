@@ -1,18 +1,20 @@
 // 保存到酒馆: the phone's own data (see SYNC_PARTS) kept as files in the tavern user's folder, so another browser or device
 // of the same tavern account sees the same phone, and clearing a browser loses nothing.
-// Settings and the authorized credential-transfer copy live in tavern settings; the voice cache stays local (a voice can be made
-// again). How the phone looks now is each device's own; the themes it can put on (我的主题) are kept here too.
+// Settings already live in the tavern; encrypted keys optionally sync in myphone-app-keys.json (core/key-vault.js);
+// the voice cache stays local (a voice can be made again).
 //
 // Files (in data/<user>/user/files, written with the tavern's /api/files/upload):
 //   myphone-app-sync.json        {app, kind:'sync', format, savedAt, device, deviceName, parts:{part:{hash, count}}}
+//   myphone-app-keys.json        optional password-encrypted key vault (core/key-vault.js)
 //   myphone-app-chats.json       chat threads          myphone-app-moments.json   朋友圈 posts
 //   myphone-app-notes.json       notes                 myphone-app-photos.json    album index (no pictures)
 //   myphone-app-memories.json    complete chat books   myphone-app-assistant.json assistant threads with memory: book | null
-//   myphone-app-forum.json, -peek, -music, -sounds, -paint, -ledger, -looks, -albums, -games, -wardrobe, -theater, -books, -vibes, -favorites, -references  the same way
+//   myphone-app-forum.json, -peek, -music, -sounds, -paint, -ledger, -looks, -albums, -games, -wardrobe, -theater, -books, -vibes, -favorites, -references, -bookshelf, -phone  the same way
 //   myphone-app-p-<id>.<ext>     one file per picture, written once (a picture never changes); a photo made smaller by
 //                               压缩旧图 is another picture, myphone-app-p-<id>-c<when>.<ext>, and wins over the original
 //   myphone-app-m-, -s-, -v-, -f-, -r-<id>   a song, a sound, a vibe, a saved voice, a reference voice: one file each, like
 //                               the pictures; a part's JSON lists them without the file (FILES)
+//   myphone-app-b-<id>.bin       a bookshelf original book file (when bookshelfFiles is enabled and within size cap)
 //   myphone-app-w-<id>-<when>.json   a work of 画画: its layers, a new file each time it was saved
 //   myphone-app-t-<id>-<when>.zip    a 主题 (core/looks.js), a new file each time it was saved
 //
@@ -22,9 +24,11 @@
 // What was deleted (a chat, a message, a post, a comment, a note, a photo) is remembered for a while, here and in the
 // manifest, so a merge does not bring it back from a copy that still has it.
 import {sha256Hex} from './hash.js';
+import {KEY_VAULT_FILE} from './key-vault.js';
 
-export const SYNC_FORMAT = 2;
-export const SYNC_PARTS = Object.freeze({chats: '聊天记录', moments: '朋友圈', notes: '备忘录', photos: '相册', memories: '聊天记忆', assistant: '助手会话与记忆', forum: '论坛', peek: '查手机', books: '绘本', vibes: 'Vibe', favorites: '收藏的语音', references: '参考音频', music: '音乐', sounds: '音效', paint: '画画的作品', ledger: '账本', looks: '我的主题', albums: '相册的分类', games: '大游戏存档', wardrobe: '衣柜', theater: '小剧场'});
+export const SYNC_FORMAT = 3;
+export const SYNC_PARTS = Object.freeze({chats: '聊天记录', moments: '朋友圈', notes: '备忘录', photos: '相册', memories: '聊天记忆', assistant: '助手会话与记忆', forum: '论坛', peek: '查手机', books: '绘本', vibes: 'Vibe', favorites: '收藏的语音', references: '参考音频', music: '音乐', sounds: '音效', paint: '画画的作品', ledger: '账本', looks: '我的主题', albums: '相册的分类', games: '大游戏存档', wardrobe: '衣柜', theater: '小剧场', bookshelf: '书架'});
+export const OPTIONAL_SYNC_PARTS = Object.freeze({phone: '当前手机外观'});
 export const MANIFEST = 'myphone-app-sync.json';
 export const partFile = part => `myphone-app-${part}.json`;
 const EXT = {'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif', 'image/avif': 'avif'};
@@ -45,31 +49,45 @@ export const FILES = Object.freeze({
   paint: row => `myphone-app-w-${plain(row.id)}-${(Number(row.updatedAt) || 0).toString(36)}.json`,
   // A new name changes its row, not its file: made is when the file was written.
   looks: row => `myphone-app-t-${plain(row.id)}-${(Number(row.made) || 0).toString(36)}.zip`,
+  // Bookshelf original file (raw binary, synced when bookshelfFiles is on and within size cap).
+  bookshelf: row => row.fileSynced ? `myphone-app-b-${plain(row.id)}.bin` : null,
 });
 
-export function defaultSync() { return {enabled: false}; }
-export function normalizeSync(value) { return {enabled: value?.enabled === true}; }
+export function defaultSync() { return {enabled: false, bookshelfFiles: true, phoneAppearance: false, keyVault: false, hintDismissed: false}; }
+export function normalizeSync(value) {
+  return {
+    enabled: value?.enabled === true,
+    bookshelfFiles: value?.bookshelfFiles !== false,
+    phoneAppearance: value?.phoneAppearance === true,
+    keyVault: value?.keyVault === true,
+    hintDismissed: value?.hintDismissed === true,
+  };
+}
 
 const byId = list => [...list].sort((a, b) => String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
-const wholePart = part => part === 'memories' || part === 'assistant';
+const wholePart = part => part === 'memories' || part === 'assistant' || part === 'phone';
 // Key order must not decide ties or keep equal books from converging after a store validates them.
 const stableValue = value => Array.isArray(value) ? value.map(stableValue) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, stableValue(value[key])])) : value;
 const stableText = value => JSON.stringify(stableValue(value));
-const rowTime = row => Number.isFinite(row.updatedAt) ? row.updatedAt : Number.isFinite(row.at) ? row.at : 0;
+const rowTime = row => Number.isFinite(row.updatedAt) ? row.updatedAt : Number.isFinite(row.lastRead) ? row.lastRead : Number.isFinite(row.at) ? row.at : 0;
 const newerWhole = (a, b) => rowTime(b) > rowTime(a) || (rowTime(b) === rowTime(a) && stableText(b) > stableText(a)) ? b : a;
 /** The JSON that is compared and written for a part: items in id order, the album without its pictures. */
 export function canonical(part, items) {
-  if (part === 'photos') return byId(items.map(({id, name, type, size, createdAt, updatedAt, packed}) => ({id, name, type, size, createdAt, updatedAt, ...(packed ? {packed} : {})})));
+  if (part === 'photos') return byId(items.map(({id, name, type, size, createdAt, updatedAt, packed, info}) => ({id, name, type, size, createdAt, updatedAt, ...(packed ? {packed} : {}), ...(info ? {info} : {})})));
   if (wholePart(part)) return byId(items).map(stableValue);
   // The files are apart; a work's list has its small picture in its file too.
-  if (part in FILES) return byId(items.map(({blob, thumb, layers, ...row}) => row));
+  if (part in FILES) return byId(items.map(({blob, thumb, layers, cover, ...row}) => row)).map(part === 'bookshelf' ? stableValue : row => row);
   return byId(items);
+}
+function readPart(text, part) {
+  try { const rows = JSON.parse(text); if (!Array.isArray(rows)) throw Error(); return rows; }
+  catch { throw Error(`酒馆里的 ${partFile(part)} 内容损坏，这次未完成同步；请先备份本机资料，再检查酒馆中的这份文件；不要反复重试`); }
 }
 export async function hashText(text) { return sha256Hex(text); }
 
 const GONE_DAYS = 90, GONE_MAX = 3000;
-const REMADE = new Set(['forum', 'peek', 'books', 'vibes', 'favorites', 'references', 'music', 'sounds', 'paint', 'ledger', 'looks', 'games', 'wardrobe']);
+const REMADE = new Set(['forum', 'peek', 'books', 'vibes', 'favorites', 'references', 'music', 'sounds', 'paint', 'ledger', 'looks', 'games', 'wardrobe', 'bookshelf', 'phone']);
 /**
  * Deletions: {part: {key: at}}. The key is the item's id, or `itemId/childId` for a chat message or a post comment.
  * Joins several lists, keeps the last GONE_DAYS days and at most GONE_MAX keys a part (the newest).
@@ -77,7 +95,8 @@ const REMADE = new Set(['forum', 'peek', 'books', 'vibes', 'favorites', 'referen
 export function joinGone(lists, now = Date.now()) {
   const out = {}, since = now - GONE_DAYS * 864e5;
   for (const list of lists) for (const [part, keys] of Object.entries(list && typeof list === 'object' ? list : {})) {
-    if (!(part in SYNC_PARTS) || !keys || typeof keys !== 'object') continue;
+    if (!(part in SYNC_PARTS) && !(part in OPTIONAL_SYNC_PARTS)) continue;
+    if (!keys || typeof keys !== 'object') continue;
     for (const [key, at] of Object.entries(keys)) if (Number.isFinite(at) && at > since) (out[part] ||= {})[key] = Math.max(out[part][key] || 0, at);
   }
   for (const part of Object.keys(out)) {
@@ -87,17 +106,18 @@ export function joinGone(lists, now = Date.now()) {
   return out;
 }
 /** A part's items without what was deleted. */
-export function prune(part, items, gone = {}) {
+export function prune(part, items, gone = {}, revived = {}) {
   const has = key => Object.hasOwn(gone, key);
+  const restoredKey = key => Math.max(revived[key] || 0, revived[key.split('/')[0]] || 0) > (gone[key] || 0);
   // Only an explicit backup restore can supersede an assistant deletion. Ordinary edits cannot revive old copies.
-  const restored = x => part === 'assistant' && Number.isFinite(x.restoredAt) && x.restoredAt > gone[String(x.id)];
+  const restored = x => restoredKey(String(x.id)) || (part === 'assistant' && Number.isFinite(x.restoredAt) && x.restoredAt > gone[String(x.id)]);
   // Here an id can come again (the same person's phone looked at again, today's 账本 after clearing it): what was made
   // after it was deleted is a new one, and only an older copy stays deleted.
   const remade = x => REMADE.has(part) && rowTime(x) > gone[String(x.id)];
   return items.filter(x => !has(String(x.id)) || restored(x) || remade(x)).map(x =>
-    part === 'chats' && Array.isArray(x.messages) && x.messages.some(m => has(`${x.id}/${m.id}`)) ? {...x, messages: x.messages.filter(m => !has(`${x.id}/${m.id}`))}
-    : part === 'moments' && Array.isArray(x.comments) && x.comments.some(c => has(`${x.id}/${c.id}`)) ? {...x, comments: x.comments.filter(c => !has(`${x.id}/${c.id}`))}
-    : part === 'forum' && Array.isArray(x.replies) && x.replies.some(r => has(`${x.id}/${r.id}`)) ? {...x, replies: x.replies.filter(r => !has(`${x.id}/${r.id}`))}
+    part === 'chats' && Array.isArray(x.messages) && x.messages.some(m => has(`${x.id}/${m.id}`)) ? {...x, messages: x.messages.filter(m => !has(`${x.id}/${m.id}`) || restoredKey(`${x.id}/${m.id}`))}
+    : part === 'moments' && Array.isArray(x.comments) && x.comments.some(c => has(`${x.id}/${c.id}`)) ? {...x, comments: x.comments.filter(c => !has(`${x.id}/${c.id}`) || restoredKey(`${x.id}/${c.id}`))}
+    : part === 'forum' && Array.isArray(x.replies) && x.replies.some(r => has(`${x.id}/${r.id}`)) ? {...x, replies: x.replies.filter(r => !has(`${x.id}/${r.id}`) || restoredKey(`${x.id}/${r.id}`))}
     : x);
 }
 const newer = (a, b, time) => (time(b) || 0) > (time(a) || 0) ? b : a;
@@ -134,6 +154,7 @@ function rebase(part, before, incoming, current) {
     for (const key of new Set([...Object.keys(previous), ...Object.keys(row)])) {
       if (JSON.stringify(row[key]) === JSON.stringify(previous[key])) continue;
       if ((part === 'chats' && key === 'messages') || (part === 'moments' && key === 'comments') || (part === 'forum' && key === 'replies')) merged[key] = rebase('', previous[key] || [], merged[key] || [], row[key] || []).sort((a, b) => a.at - b.at);
+      else if (part === 'chats' && key === 'phoneReceipts') merged[key] = [...new Set([...(merged[key] || []), ...(row[key] || [])])].slice(-500);
       else if (Object.hasOwn(row, key)) merged[key] = row[key];
       else delete merged[key];
     }
@@ -142,8 +163,8 @@ function rebase(part, before, incoming, current) {
   return [...result.values()];
 }
 /** Both sides changed a part: joins them item by item; what either side deleted stays deleted. */
-export function mergePart(part, local, remote, gone = {}) {
-  local = prune(part, local, gone); remote = prune(part, remote, gone);
+export function mergePart(part, local, remote, gone = {}, revived = {}) {
+  local = prune(part, local, gone, revived); remote = prune(part, remote, gone, revived);
   const mine = new Map(local.map(x => [x.id, x])), out = [];
   for (const theirs of remote) {
     const here = mine.get(theirs.id);
@@ -151,9 +172,15 @@ export function mergePart(part, local, remote, gone = {}) {
     if (!here) { out.push(theirs); continue; }
     if (part === 'chats') {
       const base = newer(here, theirs, t => t.updatedAt);
-      out.push({...base, messages: mergeMessages(here.messages, theirs.messages), unread: Math.max(here.unread || 0, theirs.unread || 0)});
+      const messages = mergeMessages(here.messages, theirs.messages);
+      const incoming = row => (row.messages || []).filter(m => m.from !== 'me' && !['system', 'notice', 'recall'].includes(m.kind));
+      const read = new Set([here, theirs].flatMap(row => [...(row.readMessages || []), ...incoming(row).slice(0, Math.max(0, incoming(row).length - (row.unread || 0))).map(m => m.id)]));
+      out.push({...base, ...((here.phoneReceipts || theirs.phoneReceipts) ? {phoneReceipts: [...new Set([...(here.phoneReceipts || []), ...(theirs.phoneReceipts || [])])].slice(-500)} : {}), messages, readMessages: messages.filter(m => read.has(m.id)).map(m => m.id), unread: incoming({messages}).filter(m => !read.has(m.id)).length});
     } else if (part === 'moments') {
-      out.push({...here, ...theirs, likes: [...new Set([...(here.likes || []), ...(theirs.likes || [])])], comments: union(here.comments, theirs.comments).sort((a, b) => a.at - b.at), photoId: theirs.photoId || here.photoId});
+      const image = (theirs.imageUpdatedAt || 0) > (here.imageUpdatedAt || 0) ? theirs : (here.imageUpdatedAt || 0) > (theirs.imageUpdatedAt || 0) ? here : null;
+      const row = {...here, ...theirs, likes: [...new Set([...(here.likes || []), ...(theirs.likes || [])])], comments: union(here.comments, theirs.comments).sort((a, b) => a.at - b.at), photoId: theirs.photoId || here.photoId};
+      if (image) for (const key of ['photoId','imageVersions','imageRemoved','imageState','imageNote','imageTags','imageUpdatedAt']) { if (Object.hasOwn(image, key)) row[key] = image[key]; else delete row[key]; }
+      out.push(row);
     } else if (wholePart(part)) out.push(newerWhole(here, theirs));
     else if (part === 'notes') out.push(newer(here, theirs, n => n.updatedAt));
     // a photo made smaller (压缩旧图) on one side is smaller on both; otherwise this side's copy is the same picture
@@ -173,7 +200,7 @@ export function mergePart(part, local, remote, gone = {}) {
  * files: {read(name, {blob}) → text | Blob | null, write(name, text | Blob), remove(name)}; memory: {hashes, savedAt}.
  * Returns {memory, pulled:[parts], pushed:[parts], merged:[parts], savedAt, remote}.
  */
-export async function runSync({stores, files, memory = {}, readGone = () => memory.gone, device = '', deviceName = '', now = () => Date.now(), parts = Object.keys(SYNC_PARTS)}) {
+export async function runSync({stores, files, memory = {}, readGone = () => memory.gone, readRestores = () => memory.restores, onRevived = () => {}, onPartApplied = () => {}, device = '', deviceName = '', now = () => Date.now(), parts = Object.keys(SYNC_PARTS)}) {
   const blobOf = (part, row) => stores.fileBlob ? stores.fileBlob(part, row) : stores.photoBlob(row);
   const hashes = {...(memory.hashes || {})}, pulled = [], pushed = [], merged = [];
   let gone = joinGone([memory.gone], now());
@@ -186,19 +213,49 @@ export async function runSync({stores, files, memory = {}, readGone = () => memo
   }
   const remoteParts = manifest?.parts || {}, next = {};
   gone = joinGone([gone, manifest?.gone], now());
+  // Restores are explicit operations, not ordinary row edits. Rebase their local tokens above the remote deletion
+  // clocks on the next sync, including a remote deletion this device had not seen when the backup was imported.
+  const localRevived = joinGone([memory.revived], now()), remoteRevived = joinGone([manifest?.revived], now());
+  const localGone = joinGone([readGone()], now());
+  gone = joinGone([gone, localGone], now());
+  const appliedRestores = structuredClone(Object.fromEntries(Object.entries(readRestores() || {}).filter(([part]) => parts.includes(part))));
+  for (const [part, keys] of Object.entries(appliedRestores)) {
+    if (!Object.hasOwn(SYNC_PARTS, part) && !Object.hasOwn(OPTIONAL_SYNC_PARTS, part)) continue;
+    for (const [id, token] of Object.entries(keys)) {
+      if (!Number.isFinite(token)) continue;
+      const deletions = Object.entries(gone[part] || {}).filter(([key]) => key === id || key.startsWith(id + '/'));
+      const at = Math.max(now(), token, (remoteRevived[part]?.[id] || 0) + 1, ...deletions.map(([, n]) => n + 1));
+      (localRevived[part] ||= {})[id] = at;
+      // A child deleted locally AFTER the restore must still be deleted after the clock rebase.
+      for (const [key, deleted] of Object.entries(localGone[part] || {})) if (key.startsWith(id + '/') && deleted > token) (gone[part] ||= {})[key] = Math.max(deleted, at + 1);
+    }
+  }
+  const revived = joinGone([localRevived, remoteRevived], now());
+  onRevived(localRevived, gone, revived);
   for (const part of parts) {
     gone = joinGone([gone, readGone()], now());
     let items = await stores.read(part);
     let text = JSON.stringify(canonical(part, items)), hash = await hashText(text);
     const remoteHash = remoteParts[part]?.hash, base = hashes[part];
-    let result = prune(part, items, gone[part]), changedHere = false, fromRemote = false;
-    if (remoteHash && remoteHash !== base && remoteHash !== hash) {
+    let result = prune(part, items, gone[part], revived[part]), changedHere = false, fromRemote = false;
+    const remoteRestored = Object.entries(remoteRevived[part] || {}).some(([id, at]) => at > (localRevived[part]?.[id] || 0));
+    if (remoteHash && remoteHash !== hash && (remoteHash !== base || remoteRestored)) {
       const body = await files.read(partFile(part));
       if (body === null) throw Error(`酒馆里少了 ${partFile(part)}，这次先不同步`);
-      const theirs = JSON.parse(body);
+      const theirs = readPart(body, part);
       changedHere = base !== undefined ? hash !== base : items.length > 0;
+      if (Object.entries(localRevived[part] || {}).some(([id, at]) => at > (remoteRevived[part]?.[id] || 0))) changedHere = true;
       fromRemote = true;
-      result = changedHere ? mergePart(part, items, theirs, gone[part]) : prune(part, theirs, gone[part]);
+      result = changedHere ? mergePart(part, items, theirs, gone[part], revived[part]) : prune(part, theirs, gone[part], revived[part]);
+      // A newly restored snapshot wins over the older revision as a whole. Once both devices have that version,
+      // ordinary chat/comment merging resumes; stale edits cannot replace restored fields on their first pull.
+      const rows = new Map(result.map(row => [String(row.id), row]));
+      for (const [side, own, other] of [[items, localRevived, remoteRevived], [theirs, remoteRevived, localRevived]])
+        for (const row of side) if ((own[part]?.[row.id] || 0) > (other[part]?.[row.id] || 0)) {
+          const [kept] = prune(part, [row], gone[part], revived[part]);
+          if (kept) rows.set(String(row.id), kept);
+        }
+      result = [...rows.values()];
       if (part === 'photos') {
         const have = new Map(items.map(r => [r.id, r]));
         result = await Promise.all(result.map(async row => {
@@ -206,18 +263,21 @@ export async function runSync({stores, files, memory = {}, readGone = () => memo
           if (mine && packedAt(mine) >= packedAt(row)) return mine;
           // theirs is new here, or was made smaller there: its picture (what was drawn with stays from here)
           const blob = await files.read(photoFile(row), {blob: true});
-          return blob ? {...mine, ...row, blob} : mine || null;
+          return blob ? {...mine, ...row, blob: blob.slice(0, blob.size, EXT[row.type] ? row.type : blob.type)} : mine || null;
         }));
         result = result.filter(row => row?.blob);
       } else if (FILES[part]) {
         const have = new Map(items.map(r => [r.id, r])), fileOf = FILES[part], out = [];
         for (const row of result) {
           const mine = have.get(row.id), name = fileOf(row);
-          // no file of its own, or the same one as here
-          if (!name || (mine && fileOf(mine) === name)) { out.push({...mine, ...row}); continue; }
+          // no file of its own, or the same one as here (and we already hold the blob)
+          if (!name || (mine && fileOf(mine) === name && (part !== 'bookshelf' || mine.blob))) { out.push({...mine, ...row}); continue; }
           const blob = await files.read(name, {blob: true});
-          if (blob) out.push({...mine, ...row, blob: blob.slice(0, blob.size, row.mime || row.type || blob.type)});
-          else if (mine) out.push(mine);
+          if (blob) {
+            const mime = part === 'bookshelf' ? (row.fileMime || blob.type) : (row.mime || row.type || blob.type);
+            out.push({...mine, ...row, blob: blob.slice(0, blob.size, mime)});
+          } else if (mine) out.push(mine);
+          else if (part === 'bookshelf') out.push({...row, fileSynced: false});
         }
         result = out;
       }
@@ -227,36 +287,45 @@ export async function runSync({stores, files, memory = {}, readGone = () => memo
       await stores.write(part, result, {replace: true, merge: current => {
         gone = joinGone([gone, readGone()], now());
         if (JSON.stringify(canonical(part, current)) !== text) changedHere = true;
-        return prune(part, rebase(part, before, result, current), gone[part]);
+        return prune(part, rebase(part, before, result, current), gone[part], revived[part]);
       }});
       if (fromRemote) (changedHere ? merged : pulled).push(part);
       items = await stores.read(part);
       text = JSON.stringify(canonical(part, items));
       hash = await hashText(text);
     }
+    // Remember applied versions per part, even if a later part/network write fails. Merely seeing the manifest must
+    // not mark all its restores as applied to rows that have not been read yet.
+    onPartApplied(part, revived[part] || {});
     if (hash !== remoteHash) {
-      const fileOf = FILES[part];
+      const fileOf = FILES[part], obsolete = [];
       if (fileOf) {
         // The files first: a list in the tavern never names one that is not there.
-        const theirs = new Set((remoteHash ? JSON.parse(await files.read(partFile(part)) || '[]') : []).map(fileOf).filter(Boolean));
+        const theirs = new Set((remoteHash ? readPart(await files.read(partFile(part)) || '[]', part) : []).map(fileOf).filter(Boolean));
         const mine = new Set(items.map(fileOf).filter(Boolean));
         for (const row of items) { const name = fileOf(row); if (name && !theirs.has(name)) await files.write(name, await blobOf(part, row)); }
-        for (const name of theirs) if (!mine.has(name)) await files.remove(name).catch(() => {});
+        for (const name of theirs) if (!mine.has(name)) obsolete.push(name);
       }
       await files.write(partFile(part), text);
+      for (const name of obsolete) await files.remove(name).catch(() => {});
       pushed.push(part);
     }
     next[part] = {hash, count: items.length};
     hashes[part] = hash;
   }
-  const told = Object.entries(gone).some(([part, keys]) => Object.keys(keys).some(key => !manifest?.gone?.[part]?.[key]));
+  const told = Object.entries(gone).some(([part, keys]) => Object.entries(keys).some(([key, at]) => at > (manifest?.gone?.[part]?.[key] || 0)))
+    || Object.entries(revived).some(([part, keys]) => Object.entries(keys).some(([key, at]) => at > (manifest?.revived?.[part]?.[key] || 0)));
   let remote = manifest ? {savedAt: manifest.savedAt, deviceName: manifest.deviceName || '', device: manifest.device || ''} : null;
   if (pushed.length || !manifest || told || manifest.format !== SYNC_FORMAT) {
     remote = {savedAt: now(), deviceName, device};
-    await files.write(MANIFEST, JSON.stringify({app: 'ST-iPhonie', kind: 'sync', format: SYNC_FORMAT, ...remote, parts: {...remoteParts, ...next}, gone}));
+    await files.write(MANIFEST, JSON.stringify({app: 'ST-iPhonie', kind: 'sync', format: SYNC_FORMAT, ...remote, parts: {...remoteParts, ...next}, gone, revived}));
   }
   // The tavern's copy is now what this device holds.
-  return {memory: {hashes, savedAt: remote.savedAt, gone}, pulled, pushed, merged, savedAt: remote.savedAt, remote};
+  const restores = {};
+  for (const [part, keys] of Object.entries(readRestores() || {})) for (const [id, at] of Object.entries(keys))
+    if (at !== appliedRestores[part]?.[id]) (restores[part] ||= {})[id] = at;
+  const appliedRevived = joinGone([localRevived, Object.fromEntries(parts.map(part => [part, revived[part]]))], now());
+  return {memory: {hashes, savedAt: remote.savedAt, gone, revived: appliedRevived, restores}, pulled, pushed, merged, savedAt: remote.savedAt, remote};
 }
 
 /**
@@ -265,15 +334,24 @@ export async function runSync({stores, files, memory = {}, readGone = () => memo
  */
 export async function removeSync(files) {
   const raw = await files.read(MANIFEST);
-  if (raw === null) return 0;
+  const vault = await files.read(KEY_VAULT_FILE).catch(() => null);
+  if (raw === null && vault === null) return 0;
   let parts = [];
   const own = [];
-  try { parts = Object.keys(JSON.parse(raw)?.parts || {}); } catch { /* a broken manifest: the known parts below */ }
-  for (const [part, fileOf] of Object.entries(FILES)) {
-    try { own.push(...(JSON.parse(await files.read(partFile(part)) || '[]') || []).map(fileOf).filter(Boolean)); } catch { /* no list */ }
+  if (raw !== null) {
+    try { parts = Object.keys(JSON.parse(raw)?.parts || {}); } catch { /* Known lists below still identify this app's files. */ }
+    for (const [part, fileOf] of Object.entries(FILES)) {
+      const text = await files.read(partFile(part));
+      if (text !== null) own.push(...readPart(text, part).map(fileOf).filter(Boolean));
+    }
   }
   // Removing a file that is not there counts as removed.
-  const names = [...own, ...[...new Set([...Object.keys(SYNC_PARTS), ...parts])].map(partFile), MANIFEST];
+  const names = [
+    ...own,
+    ...(raw !== null ? [...new Set([...Object.keys(SYNC_PARTS), ...Object.keys(OPTIONAL_SYNC_PARTS), ...parts])].map(partFile) : []),
+    ...(vault !== null ? [KEY_VAULT_FILE] : []),
+    ...(raw !== null ? [MANIFEST] : []),
+  ];
   for (const name of names) await files.remove(name);
   return names.length;
 }

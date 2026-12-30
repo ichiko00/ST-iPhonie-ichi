@@ -13,9 +13,35 @@ import {icon} from './icons.js';
 import {saveFile} from '../download.js';
 import {openAlbum} from './album-viewer.js';
 import {cutoutHistory, openCutoutEditor, cutoutRenderer} from './cutout-editor.js';
-import {VN_SPEED_NAMES, VN_WAITS, VN_FONTS, VN_BOXES, SPRITE_RULE, EXPRESSIONS, opaqueBounds} from '../core/vn.js';
+import {VN_SPEED_NAMES, VN_WAITS, VN_FONTS, VN_BOXES, VN_LAYOUTS, SPRITE_RULE, EXPRESSIONS, opaqueBounds} from '../core/vn.js';
+import {lockSliders} from './slider-lock.js';
 
 const SWATCH = {night: ['#1c1d3c', '#ff8fb1'], day: ['#ffffff', '#4f9cf5'], sakura: ['#ffe3ee', '#e85d8f'], ink: ['#161310', '#c9a45c'], tavern: ['#2a2a30', '#e18a24'], phone: ['var(--card)', 'var(--accent)']};
+const PREVIEW_THEMES = {
+  night: {box: '18,20,44', box2: '34,26,64', ink: '#f6f4ff', plate: '#ff8fb1', plateInk: '#fff', line: 'rgba(255,255,255,.22)'},
+  day: {box: '255,255,255', box2: '236,244,255', ink: '#26304a', plate: '#4f9cf5', plateInk: '#fff', line: 'rgba(79,156,245,.35)'},
+  sakura: {box: '255,236,243', box2: '255,214,229', ink: '#5b2740', plate: '#e85d8f', plateInk: '#fff', line: 'rgba(232,93,143,.4)'},
+  ink: {box: '12,12,12', box2: '28,24,20', ink: '#f3ead8', plate: '#c9a45c', plateInk: '#1a140a', line: 'rgba(201,164,92,.45)', font: '"Songti SC","STSong","Noto Serif SC",serif'},
+  tavern: {box: '34,34,42', box2: '48,48,58', ink: '#ececf4', plate: '#e18a24', plateInk: '#fff', line: 'rgba(255,255,255,.22)'},
+};
+const PREVIEW_FONTS = {s: '11.5px', m: '12.8px', l: '14.2px', small: '11.5px', medium: '12.8px', large: '14.2px'};
+const PREVIEW_MODES = [
+  {id: 'normal', label: '台词', feel: 'happy', text: '「夜风刚好吹过长廊……准备好继续这一幕了吗？」'},
+  {id: 'shout', label: '怒吼', feel: 'angry', tone: 'shout', text: '「站住！不准再往前走一步了！！」'},
+  {id: 'shy', label: '心动', feel: 'shy', text: '「那、那个……离得太近了啦……」'},
+  {id: 'thought', label: '独白', feel: 'sad', thought: true, text: '（明明已经下定决心，声音却还是忍不住轻了下来。）'},
+  {id: 'narrate', label: '旁白', narrate: true, text: '雨声沿着雕花窗棂缓缓滑落，走廊尽头的烛火轻轻晃了一下。'},
+];
+function previewStyle(s) {
+  const op = Math.max(.3, Math.min(1, Number(s.opacity) || .88));
+  const fs = PREVIEW_FONTS[s.font] || PREVIEW_FONTS.medium;
+  if (s.box === 'phone') {
+    const pct = Math.round(op * 100);
+    return `--pv-box:color-mix(in srgb,var(--card) ${pct}%,transparent);--pv-box2:color-mix(in srgb,var(--card2) ${pct}%,transparent);--pv-ink:var(--ink);--pv-plate:var(--accent);--pv-plate-ink:var(--on-accent);--pv-line:var(--line);--pv-fs:${fs}`;
+  }
+  const t = PREVIEW_THEMES[s.box] || PREVIEW_THEMES.night;
+  return `--pv-box:rgba(${t.box},${op});--pv-box2:rgba(${t.box2},${op});--pv-ink:${t.ink};--pv-plate:${t.plate};--pv-plate-ink:${t.plateInk};--pv-line:${t.line};--pv-fs:${fs}${t.font ? `;--pv-font:${t.font}` : ''}`;
+}
 const segmented = (key, value, list) => `<div class="segmented" style="margin:0">${list.map(([k, l]) => `<button type="button" data-vn-set="${key}" data-value="${esc(k)}" aria-pressed="${String(value) === String(k)}">${l}</button>`).join('')}</div>`;
 const checker = url => url ? `<img src="${esc(url)}" alt="" loading="lazy" draggable="false">` : '';
 /** 跟随小手机: the phone's colours now, for the stage on the tavern page (which cannot read them itself). */
@@ -26,7 +52,10 @@ function phonePalette(win, el) {
 
 export function vnApp(ctx) {
   const {api} = ctx, v = createView(ctx, 'vn');
-  let closeReview = null;
+  let closeReview = null, previewMode = 'normal', redrawAfterSlider = false;
+  const sliderHeld = () => v.root.querySelector('.has-lock.held');
+  const deferDraw = () => { redrawAfterSlider = !!sliderHeld(); return redrawAfterSlider; };
+  const sliderEnded = () => { if (redrawAfterSlider && !sliderHeld()) render(); };
   const dispose = v.dispose;
   // A 立绘 whose file is gone from the tavern shows as 「图丢了」 (redraw, upload or take it away), not a broken picture.
   const lostPicture = e => { const img = e.target; if (img?.tagName === 'IMG') img.closest('.vn-look-pic, .vn-sprite-thumb')?.classList.add('lost'); };
@@ -55,8 +84,8 @@ export function vnApp(ctx) {
     if (!cast.length) return '<p class="hint">这张卡还没有登记的角色。正文里出现过的角色会自动登记，也可以在角色 App 里添加。</p>';
     return '<div data-cast-picker></div>';
   }
-  function mountCastPicker(){
-    const root=v.root.querySelector('[data-cast-picker]');if(!root)return;
+  function mountCastPicker(rootEl = v.root){
+    const root=rootEl.querySelector('[data-cast-picker]');if(!root)return;
     const worn=wearNow();
     pagedPicker(root,{items:castNow(),pageSize:8,placeholder:'搜索角色…',text:c=>c.name,listClass:'vn-cast-list',render:c=>{
       const w = setFor(c, worn[c.name] || '') ? worn[c.name] || '' : '', all = looksOf(c, w);
@@ -76,38 +105,85 @@ export function vnApp(ctx) {
     return true;
   }
   function render() {
+    if (v.disposed || deferDraw()) return;
     const s = state();
     // 跟随小手机: the copy of the phone's colours is kept up to date (another skin, dark mode). Drawn while it is not on the
     // page (the first drawing comes before the app is put on screen; another app open), the view reads no colours: the
     // copy stays (saving them wiped it) and they are read again once it is on screen.
     if (s.box === 'phone' && !keepPalette()) ctx.win.requestAnimationFrame(() => { if (!v.disposed && state().box === 'phone') keepPalette(); });
+    const cast = castNow();
+    const readySprites = cast.filter(c => c.sprite || c.model || (c.outfits || []).some(o => o.sprite)).length;
+    const bodyTags = api.getState().narration?.body || [];
+    const skipTags = s.skip || [];
+    const tagSummaryParts = [];
+    if (bodyTags.length) tagSummaryParts.push(`正文 ${bodyTags.length}`);
+    if (skipTags.length) tagSummaryParts.push(`排除 ${skipTags.length}`);
+    const tagSummary = tagSummaryParts.length ? tagSummaryParts.join(' · ') : '默认全部演出';
+    const leadName = cast[0]?.name || '剧场预览';
+    const layout = Object.hasOwn(VN_LAYOUTS, s.layout) ? s.layout : 'classic';
+    const opPct = Math.round((Number(s.opacity) || .88) * 100);
+    const pv = PREVIEW_MODES.find(m => m.id === previewMode) || PREVIEW_MODES[0];
+    const pvAttrs = [
+      pv.feel ? `data-pv-feel="${pv.feel}"` : '',
+      pv.tone ? `data-pv-tone="${pv.tone}"` : '',
+      pv.thought ? 'data-pv-thought' : '',
+      pv.narrate ? 'data-pv-narrate' : '',
+    ].filter(Boolean).join(' ');
     v.draw(heading('视觉小说', '', 'Visual Novel')
-      + `<div class="vn-hero"><strong class="vn-hero-title">开演</strong>
-        <p>把酒馆里的剧情放成 galgame：背景、立绘、对话框，配音一句一句来。看到最后还能直接写下一段。</p>
+      + `<div class="vn-hero"><div class="vn-hero-top"><strong class="vn-hero-title">开演</strong><span class="vn-hero-badge"><i></i>${readySprites ? `已备立绘 ${readySprites} 位` : '沉浸剧场'}</span></div>
+        <p>把酒馆里的剧情演成全屏视觉小说：场景光影、角色表情动作与配音逐句展开。</p>
         <div class="actions"><button type="button" class="primary" data-action="vn-start" data-from="latest">${icon('play', true)}从最新一条开始</button><button type="button" class="secondary" data-action="vn-pick">选一条开始</button><button type="button" class="secondary" data-action="vn-start" data-from="first">从头开始</button></div>
         ${inTavern() ? '' : '<p class="hint">要在酒馆里打开小手机才能开演。</p>'}</div>`
-      + `<div class="group-title"><span>立绘</span>${help('点一个角色，给 TA 画立绘：平常的一张，开心、生气、难过、惊讶、害羞五种表情，还能加自己的动作（比如抱臂、托腮）。台词的情绪对上哪种表情就换哪张，正文里出现动作的词就换成那个动作。\n\n用绘图 App 现在的引擎和画风画，外貌用角色 App 里登记的，背景画成纯绿色（角色穿绿色就换蓝色）再去掉，浅色衣服和头发缝都好处理。表情用平常那张的种子画，脸和衣服会尽量一样。也可以上传自己的图。\n\n立绘存在酒馆的图片文件夹里，换设备也能看到。没有立绘的角色，说话时在对话框左边显示头像。')}</div>
-        <div class="group">${castRows()}
+      + `<div class="group-title"><span>立绘与角色</span>${help('点一个角色，给 TA 画立绘：平常的一张，开心、生气、难过、惊讶、害羞五种表情，还能加自己的动作（比如抱臂、托腮）。台词的情绪对上哪种表情就换哪张，正文里出现动作的词就换成那个动作。\n\n用绘图 App 现在的引擎和画风画，外貌用角色 App 里登记的，背景画成纯绿色（角色穿绿色就换蓝色）再去掉，浅色衣服和头发缝都好处理。表情用平常那张的种子画，脸和衣服会尽量一样。也可以上传自己的图。\n\n立绘存在酒馆的图片文件夹里，换设备也能看到。没有立绘的角色，说话时在对话框左边显示头像。')}</div>
+        <div class="group vn-cast-card">${castRows()}
         <details class="vn-rule" data-group="vn-rule"><summary>立绘要求</summary>
           <p class="hint">每张立绘都会带上这些。画风、外貌、表情动作和背景插件会自己加（NovelAI V5 直接画透明背景，别的用纯色背景再去掉）；这里写了 background 就不另加背景。</p>
           <textarea data-field="vn-rule" rows="3" aria-label="立绘要求">${esc(s.rule)}</textarea>
           <div class="actions"><button type="button" class="text-button" data-action="vn-rule-reset">恢复默认</button></div></details></div>`
-      + `<div class="group-title"><span>观感</span></div><div class="group pad">
-        <div class="field"><span>文字速度</span>${segmented('speed', s.speed, VN_SPEED_NAMES.map((n, i) => [i, n]))}</div>
-        <div class="field"><span>自动播放停顿${help('「自动」时，一句显示完（有配音的等配音读完）再停这么久翻页。没有配音的句子按字数多停一会儿，够读完。')}</span>${segmented('wait', s.wait, VN_WAITS.map((n, i) => [i, n + ' 秒']))}</div>
-        <div class="field"><span>对话框${help('跟随酒馆：用酒馆主题（用户设置里的主题颜色）的颜色。跟随小手机：用小手机现在的皮肤和日间 / 夜间的颜色，换了皮肤再打开一次这个 App 就会跟上。')}</span><div class="vn-boxes">${Object.entries(VN_BOXES).map(([k, l]) => `<button type="button" class="vn-box-pick" data-vn-set="box" data-value="${k}" aria-pressed="${s.box === k}" style="--a:${SWATCH[k][0]};--b:${SWATCH[k][1]}"><i></i>${l}</button>`).join('')}</div></div>
-        <div class="field"><span>对话框透明度</span><input type="range" data-field="vn-opacity" min="30" max="100" step="2" value="${Math.round(s.opacity * 100)}" aria-label="对话框透明度"></div>
-        <div class="field"><span>字号</span>${segmented('font', s.font, Object.entries(VN_FONTS))}</div>
-        ${toggle('vn-effects', '特效', s.effects, '立绘会呼吸，说话时轻轻起伏。台词按情绪演，每种情绪有好几种演法，同一句每次一样、不同的句子不一样：镜头推近、特写（背景虚化）、急推、拉远、晃动，人物跳一下、跺脚、往前一冲、后退、低头、别过脸、凑近，开心的暖光、害羞心动的爱心和柔光，边缘泛红泛蓝；喊出来的话会有切入画面、对话框一震、字一个个砸出来，小声的话字小而轻，害怕时字在抖，难过时字慢慢浮现；安静沉重的时候上下出现电影黑边。叙述里写到点头、摇头、鞠躬、蹦跳、别过脸、歪头这些，立绘就照做。字按标点停顿。叙述里的天气可以几种一起：雨、暴风雨（带闪电）、雪、雾、樱花、落叶、星空、流星、萤火虫、篝火火星、光尘、闪光、气泡、风、烟花；写到夜晚、黄昏、清晨、烛光会换成那时候的光；阳光照进来有光束，一拳打中有冲击画面，画面扭曲有故障效果，还有闪电、爆炸、心跳、眼前一黑、回忆。一条消息开头写着「第二天清晨」「三天后」这种，先出一张时间字卡。正文图片有几种展开方式。手机或电脑设置了「减弱动态效果」时自动关掉。')}
-        ${toggle('vn-voice', '播放配音', s.voice, '有音色的台词显示时自动读出来。在记录里可以再听一次。语音总开关关着时不播。')}
-        <div class="field"><span>正文标签${help('回复用这些标签包着正文时（比如 <content>…</content>），只演标签里面的，前后的状态栏、摘要、小剧场都不演。写标签名，用顿号或逗号隔开；回复里没有这些标签时照常演整条，清空就总是演整条。和设置里的「整篇朗读」共用。')}</span><input type="text" data-field="vn-body" value="${esc((api.getState().narration?.body || []).join('、'))}" placeholder="content、正文" aria-label="正文标签"></div>
-        <div class="field vn-skip"><span>不演的标签${help('正文里这些标签包着的内容不进剧场，比如状态栏、成就美化、生图提示词。<status>…</status> 这种写标签名 status 就行；前后不一样的写成「开头…结尾」，比如 [状态]…[/状态]。[HUD_START]…[HUD_END] 这种 XXX_START / XXX_END 不用写，自动不演。设置里「整篇朗读」跳过的标签也不演。')}</span>
-          <div class="vn-chips">${(s.skip || []).map(t => `<span class="vn-chip">${esc(t)}<button type="button" data-skip-del="${esc(t)}" aria-label="不再排除 ${esc(t)}">${icon('close')}</button></span>`).join('') || '<small class="hint">还没有</small>'}</div>
-          <div class="vn-skip-add"><input type="text" data-field="vn-skip-new" placeholder="标签名，或 开头…结尾" aria-label="加一个不演的标签"><button type="button" class="secondary" data-action="vn-skip-add">${icon('add')}添加</button></div>
-          ${narrationSkip().length ? `<small class="hint">整篇朗读里跳过的也不演：${esc(narrationSkip().join('、'))}</small>` : ''}</div>
-        ${toggle('vn-narrate', '旁白读叙述', s.narrate, '台词以外的叙述也读出来，用设置里「整篇朗读」选的旁白声音：系统朗读免费；用配音引擎的话要先在角色 App 里给「旁白」选音色，按字数花额度。正文里的音效、氛围音和背景音乐，演到那里就会响（要开着音效和自动放的背景音乐）。')}</div>`
-      + `<p class="hint vn-keys">电脑上：Enter / 空格 / 滚轮向下翻页，← 上一页，滚轮向上或 ↑ 看记录，按住 Ctrl 快进，A 自动，H 隐藏，Esc 退出。手机上点屏幕翻页。</p>`);
-    mountCastPicker();
+      + `<div class="group-title"><span>对话框与外观</span>${help('跟随酒馆：用酒馆主题的颜色。跟随小手机：用小手机现在的皮肤和日间 / 夜间的颜色，换了皮肤再打开一次这个 App 就会跟上。')}</div>
+        <div class="group vn-look-card">
+          <div class="vn-mini-stage" data-pv-layout="${esc(layout)}">
+            <div class="vn-mini-bar">
+              <div class="vn-mini-modes" role="group" aria-label="试演对话框演出态">${PREVIEW_MODES.map(m => `<button type="button" class="vn-mini-pill" data-vn-preview-mode="${m.id}" aria-pressed="${m.id === pv.id}">${m.label}</button>`).join('')}</div>
+              <span class="vn-mini-tag">${esc(VN_BOXES[s.box] || '夜色')} · ${opPct}%</span>
+            </div>
+            <div class="vn-mini-canvas">
+              <div class="vn-mini-box" data-vn-preview ${pvAttrs} style="${previewStyle(s)}">
+                ${pv.narrate ? '' : `<span class="vn-mini-plate"><i></i>${esc(leadName)}</span>`}
+                <p class="vn-mini-line">${esc(pv.text)}<span class="vn-mini-caret">▾</span></p>
+                <i class="vn-mini-tail" aria-hidden="true"></i>
+                <i class="vn-mini-prog" aria-hidden="true"></i>
+              </div>
+            </div>
+          </div>
+          <div class="field"><span>对白版式${help('经典底框：传统底部对话框。\n漫画气泡：对白浮在上半屏，双人对话时自动左右跟着说话人，底部留空方便打字；独白变虚线气泡，旁白变顶部横条。\n竖排对白：日漫竖排贴在右上角，中间与左侧立绘几乎不遮挡。\n开演后点右上角「⋯」也能随时切换版式。')}</span>${segmented('layout', layout, Object.entries(VN_LAYOUTS))}</div>
+          <div class="vn-boxes" role="group" aria-label="对话框主题">${Object.entries(VN_BOXES).map(([k, l]) => `<button type="button" class="vn-box-pick" data-vn-set="box" data-value="${k}" aria-pressed="${s.box === k}" style="--a:${SWATCH[k][0]};--b:${SWATCH[k][1]}"><i></i>${l}</button>`).join('')}</div>
+          <div class="field"><div class="meter-label"><span>透明度</span><output data-vn-op-out>${opPct}%</output></div><input class="slider" type="range" data-field="vn-opacity" data-vn-slider="opacity" min="30" max="100" step="2" value="${opPct}" aria-label="对话框透明度"></div>
+          <div class="field"><span>字号</span>${segmented('font', s.font, Object.entries(VN_FONTS))}</div>
+        </div>`
+      + `<div class="group-title"><span>演出与节奏</span></div>
+        <div class="group vn-pace-card">
+          <div class="field"><span>文字速度</span>${segmented('speed', s.speed, VN_SPEED_NAMES.map((n, i) => [i, n]))}</div>
+          <div class="field"><span>自动播放停顿${help('「自动」时，一句显示完（有配音的等配音读完）再停这么久翻页。没有配音的句子按字数多停一会儿，够读完。')}</span>${segmented('wait', s.wait, VN_WAITS.map((n, i) => [i, n + ' 秒']))}</div>
+          <div class="vn-toggles">
+            ${toggle('vn-effects', '剧场演出特效', s.effects, '立绘呼吸与情绪演法、人物头顶漫画情绪气泡（生气/惊讶/汗滴/爱心/脸红等）、情绪共振对话框光脉与名牌光泽、对话/旁白/独白三态变形与动态字效、场景环境光缘与双人走位、暴风雨分叉闪电与落雨涟漪、前景光斑、飘羽与极光、镜头特写与电影黑边、时间与地点片头字卡。系统开启「减弱动态效果」时自动关闭。')}
+            ${toggle('vn-voice', '播放配音', s.voice, '有音色的台词显示时自动读出来。在记录里可以再听一次。语音总开关关着时不播。')}
+            ${toggle('vn-narrate', '旁白读叙述', s.narrate, '台词以外的叙述也读出来，用设置里「整篇朗读」选的旁白声音：系统朗读免费；用配音引擎的话要先在角色 App 里给「旁白」选音色，按字数花额度。正文里的音效、氛围音和背景音乐，演到那里就会响（要开着音效和自动放的背景音乐）。')}
+          </div>
+        </div>`
+      + `<details class="vn-tags-fold" data-group="vn-tags"><summary><span>正文与排除标签</span><span class="vn-tags-meta"><span class="vn-tags-badge${tagSummaryParts.length ? ' has' : ''}">${esc(tagSummary)}</span></span></summary><div class="vn-tags-body">
+          <div class="field"><span>正文标签${help('回复用这些标签包着正文时（比如 <content>…</content>），只演标签里面的，前后的状态栏、摘要、小剧场都不演。写标签名，用顿号或逗号隔开；回复里没有这些标签时照常演整条，清空就总是演整条。和整篇朗读、单独配音、单独配图及小手机读取的剧情共用。')}</span><input type="text" data-field="vn-body" value="${esc(bodyTags.join('、'))}" placeholder="content、正文" aria-label="正文标签"></div>
+          <div class="field vn-skip"><span>不演的标签${help('正文里这些标签包着的内容不进剧场，比如状态栏、成就美化、生图提示词。<status>…</status> 这种写标签名 status 就行；前后不一样的写成「开头…结尾」，比如 [状态]…[/状态]。[HUD_START]…[HUD_END] 这种 XXX_START / XXX_END 不用写，自动不演。设置里「整篇朗读」跳过的标签也不演。')}</span>
+            <div class="vn-chips">${skipTags.map(t => `<span class="vn-chip">${esc(t)}<button type="button" data-skip-del="${esc(t)}" aria-label="不再排除 ${esc(t)}">${icon('close')}</button></span>`).join('') || '<small class="hint">还没有</small>'}</div>
+            <div class="vn-skip-add"><input type="text" data-field="vn-skip-new" placeholder="标签名，或 开头…结尾" aria-label="加一个不演的标签"><button type="button" class="secondary" data-action="vn-skip-add">${icon('add')}添加</button></div>
+            ${narrationSkip().length ? `<small class="hint">整篇朗读里跳过的也不演：${esc(narrationSkip().join('、'))}</small>` : ''}</div>
+        </div></details>`
+      + `<p class="hint vn-keys">快捷操作：Enter / 空格 / 滚轮下翻页 · ← 上一页 · ↑ 看记录 · R 重演 · 按住 Ctrl 快进 · A 自动 · H 隐藏 · Esc 退出</p>`,
+    root => {
+      // Mount cast list & locked slider BEFORE v.draw restores scrollTop so page height never shrinks mid-redraw!
+      mountCastPicker(root);
+      lockSliders(root, ctx.win, sliderEnded);
+    });
   }
 
   async function start(from) {
@@ -147,9 +223,9 @@ export function vnApp(ctx) {
       const c = castOf(name), set = setFor(c, outfit) || c, all = looksOf(c, outfit), missing = all.filter(l => l.id && !l.action && !l.sprite);
       const worn = setFor(c, wearNow()[name] || '') ? wearNow()[name] || '' : '';
       const chips = [{id: '', label: '默认'}, ...c.outfits.map(o => ({id: o.id, label: o.label}))];
-      d.body.innerHTML = `${lastPickNote(name, c)}${api.vnModel ? modelCard(c) : ''}<div class="vn-outfit-control"><button type="button" class="vn-outfit" data-action="vn-pick-outfit">${esc(chips.find(o=>o.id===outfit)?.label||'默认')} ▾</button><button type="button" class="vn-outfit add" data-action="vn-add-outfit">${icon('add')}形象</button></div><div data-look-picker></div>
-        <div class="actions">${c.outfits.length && outfit !== worn ? `<button type="button" class="primary" data-action="vn-wear">${icon('check')}穿这套</button>` : ''}${outfit ? `<button type="button" class="secondary" data-action="vn-edit-outfit">${icon('edit')}改形象</button>` : ''}<button type="button" class="secondary" data-action="vn-add-expression" ${c.actions.length>=24?'disabled':''}>${icon('add')}表情</button><button type="button" class="secondary" data-action="vn-add-action" ${c.actions.length>=24?'disabled':''}>${icon('add')}动作</button>${missing.length ? `<button type="button" class="secondary" data-action="vn-all" ${set.sprite ? '' : 'disabled'}>${icon('paint')}补齐 ${missing.length} 种表情</button>` : ''}</div>`;
-      pagedPicker(d.body.querySelector('[data-look-picker]'),{items:all,pageSize:9,placeholder:'搜索表情、动作…',listClass:'vn-looks',text:l=>l.label+' '+l.tags,render:l=>`<button type="button" class="vn-look${l.sprite?' has':''}" data-look="${esc(l.id)}"><span class="vn-look-pic">${l.sprite?checker(l.sprite):`<i>${icon(l.action?'hand':l.id?'smile':'person')}</i>`}${l.count>1?`<em class="vn-look-n">${l.mix?'随机 ':''}${l.count}</em>`:''}</span><strong>${esc(l.label)}</strong><small>${l.sprite?l.count+' 张':l.action?(l.action.kind==='expression'?'表情':'动作'):l.id?'表情':'平常'}</small></button>`});
+      d.body.innerHTML = `${lastPickNote(name, c)}${api.vnModel ? modelCard(c) : ''}<div class="vn-outfit-control"><button type="button" class="vn-outfit" data-action="vn-pick-outfit">${esc(chips.find(o=>o.id===outfit)?.label||'默认')} ▾</button><button type="button" class="vn-outfit add" data-action="vn-add-outfit">${icon('add')}形象</button></div><button type="button" class="text-button" data-action="vn-defaults">恢复默认配置</button><div data-look-picker></div>
+        <div class="actions">${c.outfits.length && outfit !== worn ? `<button type="button" class="primary" data-action="vn-wear">${icon('check')}穿这套</button>` : ''}${outfit ? `<button type="button" class="secondary" data-action="vn-edit-outfit">${icon('edit')}改形象</button>` : ''}<button type="button" class="secondary" data-action="vn-add-expression">${icon('add')}表情</button><button type="button" class="secondary" data-action="vn-add-action">${icon('add')}动作</button>${missing.length ? `<button type="button" class="secondary" data-action="vn-all" ${set.sprite ? '' : 'disabled'}>${icon('paint')}补齐 ${missing.length} 种表情</button>` : ''}</div>`;
+      pagedPicker(d.body.querySelector('[data-look-picker]'),{items:all,pageSize:9,placeholder:'搜索表情、动作…',listClass:'vn-looks',text:l=>l.label+' '+l.tags,render:l=>`<button type="button" class="vn-look${l.sprite?' has':''}" data-look="${esc(l.id)}"><span class="vn-look-pic">${l.sprite?checker(l.sprite):`<i>${icon(l.action?'hand':l.id?'smile':'person')}</i>`}${l.count>1?`<em class="vn-look-n">${l.mix?'随机 ':''}${l.count}</em>`:''}</span><strong>${esc(l.label)}</strong><small>${state().globalActions?.some(a=>a.id===l.id)?'全局 · ':''}${l.sprite?l.count+' 张':l.action?(l.action.kind==='expression'?'表情':'动作'):l.id?'表情':'平常'}</small></button>`});
 
     };
     paint();
@@ -164,6 +240,14 @@ export function vnApp(ctx) {
         if (b.dataset.action === 'vn-add-outfit') { const id = await editOutfit(name); looks(name, id || outfit); return; }
         if (b.dataset.action === 'vn-edit-outfit') { const gone = await outfitMenu(name, outfit); looks(name, gone ? '' : outfit); return; }
         if (b.dataset.action === 'vn-wear') { api.vnSetWear(name, outfit); ctx.notify(`这个聊天里${name}穿「${setFor(castOf(name), outfit)?.label || '默认'}」`); paint(); return; }
+        if(b.dataset.action==='vn-defaults') {
+          const which=await menu(ctx,'恢复默认配置',[{key:'one',label:'仅这个角色'},{key:'all',label:'全局配置'}]);
+          if(which && await ctx.confirm('恢复'+(which==='all'?'全局':name)+'默认配置？','移除这个范围的自定义项目，保留立绘文件。')) {
+            if(which==='all') api.saveVn({globalActions:[]});
+            else {const s=state(),key=castOf(name).key||name;api.saveVn({cast:{...s.cast,[key]:{...s.cast[key],actions:[],hiddenActions:[]}}});}
+          }
+          looks(name,outfit);return;
+        }
         if (b.dataset.action === 'vn-add-expression') { await editAction(name,null,'expression'); looks(name,outfit); return; }
         if (b.dataset.action === 'vn-add-action') { await editAction(name); looks(name, outfit); return; }
         if (b.dataset.action === 'vn-all') { await drawAll(name, outfit); looks(name, outfit); return; }
@@ -174,19 +258,26 @@ export function vnApp(ctx) {
           l.sprite && {key: 'view', icon: 'image', label: '看大图', note: l.count > 1 ? `这组 ${l.count} 张，左右滑着看，可以下载` : '可以下载'},
           {key: 'draw', icon: 'paint', label: l.sprite ? '再画一张' : '画这张', note: l.id ? (set.seed >= 0 ? '用平常那张的种子，加上「' + (l.tags || l.label) + '」' : '加上「' + (l.tags || l.label) + '」') : '外貌和立绘要求可以先改'},
           {key: 'upload', icon: 'import', label: l.sprite ? '再上传一张' : '上传图片', note: '用自己的图，白底、纯色底或透明 PNG 都行'},
-          l.count > 1 && {key: 'group', icon: 'gallery', label: `这组图（${l.count} 张）`, note: l.mix ? '正在轮换随机出' : '选用哪一张，或者轮换随机出'},
+          l.count > 1 && {key: 'group', icon: 'album', label: `这组图（${l.count} 张）`, note: l.mix ? '正在轮换随机出' : '选用哪一张，或者轮换随机出'},
           l.action && {key: 'edit', icon: 'edit', label: l.action?.kind==='expression'?'改这个表情':'改这个动作', note: '名字、怎么画、什么时候用'},
           l.sprite && {key: 'remove', icon: 'trash', label: '去掉这张', note: l.count > 1 ? '换成这组的下一张' : '', danger: true},
-          l.action && {key: 'delete', icon: 'trash', label: l.action?.kind==='expression'?'删掉这个表情':'删掉这个动作', note: '每套形象里的对应图片都会删掉', danger: true}]);
+          l.action && {key: 'delete', icon: 'trash', label: l.action?.kind==='expression'?'删掉这个表情':'删掉这个动作', note: '移除配置，保留立绘文件', danger: true}]);
         if (key === 'view') viewSprites(name, l);
         else if (key === 'draw') draw(name, l);
         else if (key === 'upload') upload(name, l);
         else if (key === 'group') groupSheet(name, l);
         else if (key === 'edit') { await editAction(name, l.action); looks(name, outfit); }
         else if (key === 'remove' && await ctx.confirm(`去掉「${name} · ${l.label}」这张？`, '酒馆里的图片文件也会删掉。')) { await api.vnSprite(name, null, {look: l.id, outfit}); ctx.notify('去掉了'); looks(name, outfit); }
-        else if (key === 'delete' && await ctx.confirm(`删掉${l.action?.kind==='expression'?'表情':'动作'}「${l.label}」？`, '画好的图也会删掉。')) {
-          for (const o of ['', ...c.outfits.map(x => x.id)]) while (looksOf(castOf(name), o).find(x => x.id === l.id)?.sprite) await api.vnSprite(name, null, {look: l.id, outfit: o});
-          changeActions(name, list => list.filter(a => a.id !== l.id)); looks(name, outfit);
+        else if (key === 'delete') {
+          const s=state(),global=s.globalActions?.some(a=>a.id===l.id);
+          const which=global ? await menu(ctx,'移除'+l.label,[{key:'one',label:'仅对这个角色停用'},{key:'all',label:'从所有角色移除'}]) : 'one';
+          if(which && await ctx.confirm('移除「'+l.label+'」？',which==='all'?'所有角色都会停用这一项，同名的角色专属配置会保留。':'仅影响'+name+'。')) {
+            const latest=state(),key=c.key||name;
+            if(which==='all') api.saveVn({globalActions:latest.globalActions.filter(a=>a.id!==l.id)});
+            else if(global) api.saveVn({cast:{...latest.cast,[key]:{...latest.cast[key],hiddenActions:[...(latest.cast[key]?.hiddenActions||[]),l.id]}}});
+            else changeActions(name,list=>list.filter(a=>a.id!==l.id));
+          }
+          looks(name,outfit);
         }
         else if (key == null) looks(name, outfit);
       } catch (error) { ctx.notify(error.message, {error: true}); }
@@ -229,10 +320,10 @@ export function vnApp(ctx) {
       if (!b) return;
       const u = b.dataset.pic, g = now(), first = g?.sprite === u;
       try {
-        const key = await menu(ctx, `${name} · ${l.label}`, [{key: 'view', icon: 'image', label: '看大图', note: '可以下载'}, !first && {key: 'use', icon: 'check', label: '用这张', note: g?.mix ? '轮换时也会出现其他几张' : ''}, {key: 'drop', icon: 'trash', label: '去掉这张', danger: true}]);
-        if (key === 'view') { viewSprites(name, l, u, () => groupSheet(name, l)); return; }
+        const key = await menu(ctx, `${name} · ${l.label}`, [{key: 'view', icon: 'image', label: '看大图', note: '可以下载'}, !first && {key: 'use', icon: 'check', label: '用这张', note: g?.mix ? '轮换时也会出现其他几张' : ''}, {key: 'drop', icon: 'trash', label: '去掉这张', danger: true}], {over: true});
+        if (key === 'view') { viewSprites(name, l, u, () => { if (d.live) paint(); }); return; }
         else if (key === 'use') await api.vnSprite(name, null, {look: l.id, outfit: l.outfit, use: u});
-        else if (key === 'drop' && await ctx.confirm('去掉这张？', '酒馆里的图片文件也会删掉。')) await api.vnSprite(name, null, {look: l.id, outfit: l.outfit, drop: u});
+        else if (key === 'drop' && await ctx.confirm('去掉这张？', '酒馆里的图片文件也会删掉。', {over: true})) await api.vnSprite(name, null, {look: l.id, outfit: l.outfit, drop: u});
       } catch (error) { ctx.notify(error.message, {error: true}); }
       if (d.live) paint();
     });
@@ -287,20 +378,32 @@ export function vnApp(ctx) {
   function editAction(name, action = null, kind = action?.kind || 'action') {
     const expression=kind==='expression', noun=expression?'表情':'动作';
     return new Promise(resolve => {
-      const d = ctx.dialog((action?'改':'加一个')+noun, `<div class="group pad">
-        <div class="field"><span>名字</span><input data-field="a-label" maxlength="12" value="${esc(action?.label || '')}" placeholder="${expression?'比如 紧张':'比如 抱臂'}"></div>
+      const d = ctx.dialog((action?(state().globalActions?.some(a=>a.id===action.id)?'改全局':'改'):'加一个')+noun, `<div class="group pad">
+        ${action ? '' : '<div class="field"><span>应用范围</span><div class="segmented" role="group" aria-label="应用范围"><button type="button" data-scope="one" aria-pressed="true">仅当前角色</button><button type="button" data-scope="all" aria-pressed="false">所有角色</button></div><small class="hint" data-global-note hidden>以后添加的角色也会使用</small></div>'}<div class="field"><span>名字</span><input data-field="a-label" maxlength="12" value="${esc(action?.label || '')}" placeholder="${expression?'比如 紧张':'比如 抱臂'}"></div>
         <div class="field"><span>怎么画${help('写给绘图模型的英文 tag，比如 crossed arms、hand on own chin、waving、pointing at viewer。')}</span><input data-field="a-tags" value="${esc(action?.tags || '')}" placeholder="${expression?'nervous expression':'crossed arms'}"></div>
         <div class="field"><span>什么时候用${help(expression?'只匹配台词的情绪；中英文同义词自动对应。多个词用顿号、逗号或分号隔开（全角半角都行），英文短语里的空格会保留。':'台词前后紧挨着的叙述（或台词的情绪）里出现这些词，就换成这张。中文词中间隔一两个字也算：写「抱臂」，「抱着手臂」「抱起双臂」都能对上。叙述里离这个词最近的名字是别人时不算。多个词用顿号、逗号、分号或空格隔开（全角半角都行）。')}</span><input data-field="a-words" value="${esc((action?.words || []).join('、'))}" placeholder="${expression?'紧张、nervous、uneasy':'抱臂、双臂交叉'}"></div></div>
         <div class="actions"><button type="button" class="primary" data-action="a-save">${icon('check')}保存</button></div>`);
       d.onClose(() => resolve());
       d.body.addEventListener('click', e => {
+        const scope = e.target.closest('[data-scope]');
+        if (scope) {
+          for (const button of d.body.querySelectorAll('[data-scope]')) button.setAttribute('aria-pressed', String(button === scope));
+          d.body.querySelector('[data-global-note]').hidden = scope.dataset.scope !== 'all';
+          return;
+        }
         if (!e.target.closest('[data-action=a-save]')) return;
         const val = k => d.body.querySelector(`[data-field=${k}]`).value.trim();
         const label = val('a-label'), tags = val('a-tags'), words = val('a-words').split(expression?/[,，、;；\n]+/:/[,，、;；\s]+/).map(w=>w.trim()).filter(Boolean);
         if (!label) { ctx.notify('写个名字', {error: true}); return; }
         if (!words.length) words.push(label);
         try {
-          changeActions(name, list => action ? list.map(a => a.id === action.id ? {...a, label, tags, words} : a) : [...list, {id: 'a-' + Date.now().toString(36), label, tags, words,...(expression?{kind:'expression'}:{})}]);
+          const s=state(),global=action ? s.globalActions?.some(a=>a.id===action.id) : d.body.querySelector('[data-scope="all"]').getAttribute('aria-pressed') === 'true';
+          const update=list=>{
+            if(!action && list.length>=24) throw Error('这个范围最多可添加 24 项');
+            return action ? list.map(a=>a.id===action.id?{...a,label,tags,words}:a) : [...list,{id:'a-'+crypto.randomUUID(),label,tags,words,...(expression?{kind:'expression'}:{})}];
+          };
+          if(global) api.saveVn({globalActions:update(s.globalActions||[])});
+          else changeActions(name,update);
           d.close();
         } catch (error) { ctx.notify(error.message, {error: true}); }
       });
@@ -477,7 +580,9 @@ export function vnApp(ctx) {
   v.on('click', '[data-action=vn-start]', el => start(el.dataset.from === 'first' || el.dataset.from === 'latest' ? el.dataset.from : Number(el.dataset.from)));
   v.on('click', '[data-action=vn-pick]', () => pick());
   v.on('click', '[data-action=vn-looks]', el => looks(el.dataset.name));
-  v.on('click', '[data-action=vn-rule-reset]', () => save({rule: SPRITE_RULE}));
+  v.on('click', '[data-action=vn-rule-reset]', async () => {
+    if (await ctx.confirm('恢复默认立绘规则？', '你修改过的立绘提示词会被默认规则替换。') && !v.disposed) save({rule: SPRITE_RULE});
+  });
   /** 不演的标签: added one at a time, each shown with its ×. */
   const narrationSkip = () => api.getState().narration?.skip || [];
   function addSkip() {
@@ -489,10 +594,24 @@ export function vnApp(ctx) {
   }
   v.on('click', '[data-action=vn-skip-add]', addSkip);
   v.on('click', '[data-skip-del]', el => save({skip: (state().skip || []).filter(t => t !== el.dataset.skipDel)}));
-  v.root.addEventListener('keydown', e => { if (e.target.dataset?.field === 'vn-skip-new' && e.key === 'Enter' && !e.isComposing) { e.preventDefault(); addSkip(); } });
+  v.root.addEventListener('keydown', e => { if (e.target.dataset?.field === 'vn-skip-new' && e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); addSkip(); } });
+  v.on('click', '[data-vn-preview-mode]', el => {
+    previewMode = el.dataset.vnPreviewMode || 'normal';
+    render();
+  });
   v.on('click', '[data-vn-set]', el => {
     const k = el.dataset.vnSet, raw = el.dataset.value;
-    save(k === 'box' ? {box: raw, ...(raw === 'phone' ? {palette: phonePalette(ctx.win, v.root)} : {})} : {[k]: k === 'font' ? raw : Number(raw)});
+    save(k === 'box' ? {box: raw, ...(raw === 'phone' ? {palette: phonePalette(ctx.win, v.root)} : {})} : {[k]: k === 'font' || k === 'layout' ? raw : Number(raw)});
+  });
+  v.root.addEventListener('input', e => {
+    if (e.target.dataset?.field !== 'vn-opacity') return;
+    const pct = Number(e.target.value);
+    const out = v.root.querySelector('[data-vn-op-out]');
+    if (out) out.textContent = pct + '%';
+    const tag = v.root.querySelector('.vn-mini-tag');
+    if (tag) tag.textContent = `${VN_BOXES[state().box] || '夜色'} · ${pct}%`;
+    const box = v.root.querySelector('[data-vn-preview]');
+    if (box) box.setAttribute('style', previewStyle({...state(), opacity: pct / 100}));
   });
   v.root.addEventListener('change', e => {
     const f = e.target.dataset.field;

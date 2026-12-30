@@ -2,7 +2,7 @@
 // as it is for the tools (放大, 导演工具), the brush that marks what 局部重绘 draws again, picking a picture from the
 // album or the device, and reading back what a NovelAI PNG was drawn with.
 import {esc} from './common.js';
-import {eachThumb} from './thumbs.js';
+import {pickReplacement} from './replacement-album.js';
 import {icon} from './icons.js';
 import {REFERENCE_SIZES, NAI_MODELS} from '../core/novelai.js';
 import {normalizeMaskLook, MASK_PATTERNS} from '../core/draw.js';
@@ -11,14 +11,46 @@ import {pngStealth} from '../core/png-stealth.js';
 
 export {pngText};
 
-/** A blob as a loaded <img> (its object URL is let go once it is drawn). */
-export function loadImage(win, blob) {
+function imageAt(win, src) {
   return new Promise((resolve, reject) => {
-    const url = win.URL.createObjectURL(blob), img = new win.Image();
-    img.onload = () => { win.URL.revokeObjectURL(url); resolve(img); };
-    img.onerror = () => { win.URL.revokeObjectURL(url); reject(Error('这张图打不开')); };
-    img.src = url;
+    const img = new win.Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(Error('图片解码失败'));
+    img.src = src;
   });
+}
+
+async function imageDataUrl(win, blob) {
+  const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer());
+  const ascii = (start, end) => String.fromCharCode(...head.subarray(start, end));
+  const type = head[0] === 0x89 && ascii(1, 4) === 'PNG' ? 'image/png'
+    : head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff ? 'image/jpeg'
+    : ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP' ? 'image/webp'
+    : blob.type;
+  const data = type === blob.type ? blob : blob.slice(0, blob.size, type);
+  return new Promise((resolve, reject) => {
+    const reader = new win.FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.onabort = () => reject(Error('图片读取已中断'));
+    reader.readAsDataURL(data);
+  });
+}
+
+/** Prefer object URLs. WebViews that cannot open one can still decode the bytes directly. */
+export async function loadImage(win, blob) {
+  if (!blob?.size) throw Error('这张图是空文件，请重新选图');
+  let url;
+  try {
+    url = win.URL.createObjectURL(blob);
+    return await imageAt(win, url);
+  } catch {
+    // Some WebViews reject blob: URLs across the app's document and embedded phone.
+  } finally {
+    if (url) win.URL.revokeObjectURL(url);
+  }
+  try { return await imageAt(win, await imageDataUrl(win, blob)); }
+  catch { throw Error('这张图打不开，可能是文件损坏或当前浏览器不支持该格式。可以另存为 PNG 或 JPG 再试'); }
 }
 const base64Of = canvas => canvas.toDataURL('image/png').split(',')[1];
 function canvasOf(doc, width, height) { const c = doc.createElement('canvas'); c.width = width; c.height = height; return c; }
@@ -36,15 +68,25 @@ export async function fitBase(win, blob, area = 1024 * 1024) {
   return {image: base64Of(canvas), width, height, preview: canvas.toDataURL('image/jpeg', .8)};
 }
 
-/** 角色参考: the picture fitted whole into the reference size nearest its shape, the rest black. {image, preview}. */
-export async function fitReference(win, blob) {
+// V5 reference canvas sizes are symmetric about 1024×1024, in 64 px steps within each width's range.
+const v5PortraitRefs = [[256,4096,3328], [320,3264,2752], [384,2688,2368], [448,2304,2112], [512,2048,1856],
+  [576,1792,1664], [640,1600,1536], [704,1472,1408], [768,1344,1280], [832,1216,1216], [896,1152,1152], [960,1088,1088]]
+  .flatMap(([width, max, min]) => Array.from({length: (max - min) / 64 + 1}, (_, i) => [width, max - 64 * i]));
+const v5ReferenceSizes = [...v5PortraitRefs, [1024, 1024], ...v5PortraitRefs.map(([w, h]) => [h, w]).reverse()];
+
+/** V4.5 fits the entire image on a black canvas. V5 center-crops to its nearest aspect ratio and preserves alpha. */
+export async function fitReference(win, blob, {v5 = false} = {}) {
   const img = await loadImage(win, blob), ratio = img.naturalWidth / img.naturalHeight;
-  const [width, height] = REFERENCE_SIZES.reduce((best, s) => Math.abs(Math.log(s[0] / s[1] / ratio)) < Math.abs(Math.log(best[0] / best[1] / ratio)) ? s : best);
-  const canvas = canvasOf(win.document, width, height), g = canvas.getContext('2d'), k = Math.min(width / img.naturalWidth, height / img.naturalHeight);
-  g.fillStyle = '#000'; g.fillRect(0, 0, width, height);
+  const sizes = v5 ? v5ReferenceSizes : REFERENCE_SIZES, distance = ([w, h]) => Math.abs(Math.log(w / h / ratio));
+  const [width, height] = sizes.reduce((best, size) => distance(size) < distance(best) ? size : best);
+  const canvas = canvasOf(win.document, width, height), g = canvas.getContext('2d');
+  const sx = width / img.naturalWidth, sy = height / img.naturalHeight, k = v5 ? Math.max(sx, sy) : Math.min(sx, sy);
+  if (!v5) { g.fillStyle = '#000'; g.fillRect(0, 0, width, height); }
+  else g.imageSmoothingQuality = 'high';
   const w = img.naturalWidth * k, h = img.naturalHeight * k;
   g.drawImage(img, (width - w) / 2, (height - h) / 2, w, h);
-  const thumb = canvasOf(win.document, 160, Math.round(160 * img.naturalHeight / img.naturalWidth));
+  const scale = 160 / Math.max(img.naturalWidth, img.naturalHeight);
+  const thumb = canvasOf(win.document, Math.max(1, Math.round(img.naturalWidth * scale)), Math.max(1, Math.round(img.naturalHeight * scale)));
   thumb.getContext('2d').drawImage(img, 0, 0, thumb.width, thumb.height);
   return {image: base64Of(canvas), preview: thumb.toDataURL('image/jpeg', .8)};
 }
@@ -120,31 +162,17 @@ export async function composeGrid(win, {cells, columns, rows, axisX = '', axisY 
   return new Promise(resolve => canvas.toBlob(blob => resolve(blob && {blob, width: canvas.width, height: canvas.height}), 'image/jpeg', .9));
 }
 
-/** Picks a picture from the album or the device: its Blob, or null when nothing was picked. multiple: several files
- *  may be picked from the device at once, and the answer is a list (one from the album). albumOnly: the album alone
- *  (where the device's files have their own button already). */
-export function pickPicture(ctx, api, title = '选一张图', {multiple = false, albumOnly = false} = {}) {
-  if (!multiple && api.listAlbums) {
-    return import('./replacement-album.js').then(async ({pickReplacement}) => {
-      const selection = await pickReplacement(ctx, api, {title, albumOnly});
-      return typeof selection === 'string' ? (await api.getPhoto(selection))?.blob ?? null : selection;
-    });
+/** Uses the shared album picker and returns the picture data needed by drawing tools. */
+export async function pickPicture(ctx, api, title = '选一张图', {multiple = 0, albumOnly = false, returnId = false, over = false} = {}) {
+  const selected = await pickReplacement(ctx, api, {title, over, multiple, device: !albumOnly});
+  if (!selected) return null;
+  async function picture(value) {
+    if (typeof value !== 'string' || returnId) return value;
+    const photo = await api.getPhoto(value);
+    if (!photo?.blob) throw Error('这张照片已找不到');
+    return photo.blob;
   }
-  return new Promise(async resolve => {
-    let done = false;
-    const finish = value => { if (done) return; done = true; resolve(value); d.close(); };
-    const rows = (await api.listPhotos()).slice(0, 60), urls = [];
-    const d = ctx.dialog(title, `${albumOnly ? '' : `<div class="actions" style="margin-top:0"><label class="secondary file-button">${icon('import')}从手机里选${multiple ? '（可以多选）' : ''}<input type="file" data-pick-file accept="image/png,image/jpeg,image/webp"${multiple ? ' multiple' : ''} hidden></label></div>`}
-      ${rows.length ? `${albumOnly ? '' : '<p class="hint">或者从相册里选：</p>'}<div class="photo-grid pick-photos">${rows.map(r => `<button type="button" data-pick-photo="${esc(r.id)}" aria-label="选 ${esc(r.name)}"><img alt="${esc(r.name)}"></button>`).join('')}</div>` : '<p class="hint">相册里还没有图。</p>'}`);
-    d.onClose?.(() => { for (const url of urls) ctx.win.URL.revokeObjectURL(url); if (!done) { done = true; resolve(null); } });
-    d.body.addEventListener('change', e => { const files = [...(e.target.closest('[data-pick-file]')?.files || [])]; if (files.length) finish(multiple ? files : files[0]); });
-    d.body.addEventListener('click', async e => { const id = e.target.closest('[data-pick-photo]')?.dataset.pickPhoto; if (!id) return; const photo = await api.getPhoto(id); if (photo?.blob) finish(multiple ? [photo.blob] : photo.blob); });
-    await eachThumb(api, rows, (id, blob) => {
-      const img = [...d.body.querySelectorAll('[data-pick-photo]')].find(el => el.dataset.pickPhoto === id)?.querySelector('img');
-      if (!img) return;
-      const url = ctx.win.URL.createObjectURL(blob); urls.push(url); img.src = url;
-    }, () => !done);
-  });
+  return multiple ? Promise.all(selected.map(picture)) : picture(selected);
 }
 
 /**
@@ -335,7 +363,10 @@ export async function readNovelAI(buffer, options) {
   const source = String(text.Source || '') + ' ' + String(text.Software || '');
   const model = MODEL_WORDS.find(([version, kind]) => version.test(source) && (!kind || kind.test(source)))?.[2];
   const num = v => Number.isFinite(Number(v)) ? Number(v) : undefined;
-  const params = Object.fromEntries(Object.entries({model: NAI_MODELS.includes(model) ? model : undefined, width: num(c.width), height: num(c.height), steps: num(c.steps), scale: num(c.scale),
+  const effort = model === 'nai-diffusion-5-full'
+    ? (/medium/i.test(source) || (num(c.steps) === 14 && c.cfg_rescale === undefined && c.tag_hint_uc_preset === 2) ? 'medium' : 'high')
+    : undefined;
+  const params = Object.fromEntries(Object.entries({model: NAI_MODELS.includes(model) ? model : undefined, effort, width: num(c.width), height: num(c.height), steps: num(c.steps), scale: num(c.scale),
     sampler: c.sampler, schedule: c.noise_schedule, cfgRescale: num(c.cfg_rescale), seed: num(c.seed),
     // What the settings had added is in the prompt already: read back, the presets start off so as not to add it twice.
     quality: 'none', ucPreset: 'none', decrisper: c.dynamic_thresholding === true ? true : undefined, variety: c.skip_cfg_above_sigma ? true : undefined,

@@ -6,10 +6,11 @@ export const FAVORITES = 'albums:favorites';
 export const ALBUM_LIMITS = Object.freeze({albums: 100, name: 30});
 /** The photos the phone drew, told apart by the name they are given: [key, label, pattern]. */
 export const DRAWN_SOURCES = Object.freeze([
-  ['draw', '绘图 App', /^(?:NovelAI|GPT ?生图|ComfyUI)-\d+\.(?:png|jpe?g|webp)$/],
+  ['draw', '绘图 App', /^(?:NovelAI|GPT ?生图|通用生图|ComfyUI)-\d+\.(?:png|jpe?g|webp)$/],
   ['chat', '正文图片', /^chat-\d+\.(?:png|jpe?g|webp)$/],
   ['peek', '查手机', /^查手机-.+-\d+\.(?:png|jpe?g|webp)$/],
   ['moments', '朋友圈', /^朋友圈-.+-\d+\.(?:png|jpe?g|webp)$/],
+  ['forum', '论坛配图', /^论坛-.+-\d+\.(?:png|jpe?g|webp)$/],
   ['assistant', '助手生图', /^assistant-\d+\.(?:png|jpe?g|webp)$/],
   ['chatapp', '聊天图片', /^聊天-.+-\d+\.(?:png|jpe?g|webp)$/],
   ['book', '绘本插图', /^绘本-.+-\d+\.(?:png|jpe?g|webp)$/],
@@ -17,10 +18,13 @@ export const DRAWN_SOURCES = Object.freeze([
   ['plugin', '其他插件', /^插件-\d+\.(?:png|jpe?g|webp)$/],
 ]);
 /** What the drawing app's tools make (放大, 去背景, 网格 …) is the drawing app's too, though 清除绘图 has never counted it. */
-const FROM_DRAW = /^(?:NovelAI|GPT ?生图|ComfyUI)-/;
+const FROM_DRAW = /^(?:NovelAI|GPT ?生图|通用生图|ComfyUI)-/;
 export const OWN_SOURCE = Object.freeze(['own', '自己导入的']);
-/** Photos kept by an app that it did not draw, told apart the same way: the 衣柜's are the user's own clothes, so 清除绘图 never counts them. */
-export const KEPT_SOURCES = Object.freeze([['closet', '衣柜', /^衣柜-.+-\d+\.(?:png|jpe?g|webp)$/]]);
+/**
+ * Photos kept by an app, told apart the same way, that 清除绘图 never counts: the 衣柜's are the user's own clothes; a
+ * role's 表情包 are what that role sends (gone, their stickers would be empty); 聊天长图 are the user's own (0.9.33).
+ */
+export const KEPT_SOURCES = Object.freeze([['sprite', '立绘', /^立绘-\d+\.(?:png|jpe?g|webp)$/], ['trial', '试画', /^试画-.+-\d+\.(?:png|jpe?g|webp)$/], ['cover', '画风效果图', /^效果图-.+-\d+\.(?:png|jpe?g|webp)$/], ['closet', '衣柜', /^衣柜-.+-\d+\.(?:png|jpe?g|webp)$/], ['stickers', '表情包', /^表情包-.+-\d+\.(?:png|jpe?g|webp|gif)$/], ['longshot', '聊天长图', /^聊天长图-\d{8}-\d{6}\.(?:png|jpe?g)$/]]);
 const SOURCES = [...DRAWN_SOURCES, ...KEPT_SOURCES];
 /** Where a photo came from, by its name. */
 export function sourceOf(name) {

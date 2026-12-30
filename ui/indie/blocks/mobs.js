@@ -357,7 +357,7 @@ export class Mobs {
     }
     if (!m.carried && Math.random() < 1 / 20) {
       const x = Math.floor(m.x - 2 + Math.random() * 4), y = Math.floor(m.y + Math.random() * 3), z = Math.floor(m.z - 2 + Math.random() * 4), v = this.world.get(x, y, z);
-      if (HOLDABLE.has(v & 0xFFF) && this.sees(m, x, y, z)) { this.ctx.setBlock(x, y, z, 0); m.carried = v & 0xFFF; }
+      if (HOLDABLE.has(v & 0xFFF) && this.seesBlock(m, x, y, z)) { this.ctx.setBlock(x, y, z, 0); m.carried = v & 0xFFF; }
     } else if (m.carried && Math.random() < 1 / 2000) {
       const x = Math.floor(m.x - 1 + Math.random() * 2), y = Math.floor(m.y + Math.random() * 2), z = Math.floor(m.z - 1 + Math.random() * 2), under = this.world.get(x, y - 1, z);
       const full = collisionBoxes(under)?.some(q => q[0] === 0 && q[2] === 0 && q[3] === 1 && q[5] === 1 && q[4] >= 1);
@@ -366,7 +366,7 @@ export class Mobs {
     return false;
   }
   /** Whether an enderman sees a block from its eyes (it is the first thing on the way to its middle). */
-  sees(m, x, y, z) {
+  seesBlock(m, x, y, z) {
     const ex = m.x, ey = m.y + m.body.height * 0.88, ez = m.z, dx = x + 0.5 - ex, dy = y + 0.5 - ey, dz = z + 0.5 - ez, l = Math.hypot(dx, dy, dz) || 1;
     const hit = raycast(this.world, ex, ey, ez, dx / l, dy / l, dz / l, l + 0.5);
     return !!hit && hit.x === x && hit.y === y && hit.z === z;

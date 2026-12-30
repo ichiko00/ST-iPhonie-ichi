@@ -28,7 +28,7 @@ const PLAYED = ['float', 'shape', 'orb', 'pill', 'lift', 'icon'];
 const TIPS = 'myphone-floating-tips';
 // The glow colours of floating.css (--glow-rgb), for the waves' canvas. Kept here: reading them from the page's styles
 // makes the browser work out the whole tavern page's styles in the middle of a frame.
-export const FLOAT_GLOW = Object.freeze({idle: '255,198,42', fish: '255,198,42', mini: '255,198,42', eleven: '255,198,42', mimo: '255,198,42', doubao: '255,198,42', custom: '255,198,42'});
+export const FLOAT_GLOW = Object.freeze({idle: '58,156,240', fish: '34,104,196', mini: '242,169,59', eleven: '194,68,122', mimo: '228,85,42', doubao: '96,120,19', custom: '46,148,100'});
 const clamp = (v, lo = 0, hi = 1) => Math.min(hi, Math.max(lo, v));
 
 function ensureStyle() {
@@ -219,7 +219,9 @@ export class FloatingPlayer {
   arm(delay = 3200) {
     clearTimeout(this.timer);
     if (this.mode === 'rest' && !this.hidden) this.timer = setTimeout(() => {
-      if (this.mode !== 'rest' || this.hidden || this.drag || this.orb.matches(':focus-visible')) return;
+      let focused;
+      try { focused = this.orb.matches(':focus-visible'); } catch { focused = this.orb.ownerDocument?.activeElement === this.orb; }
+      if (this.mode !== 'rest' || this.hidden || this.drag || focused) return;
       this.setMode('docked');
       if (this.barForm) this.tip('bar');
     }, delay);
@@ -741,6 +743,7 @@ export class FloatingPlayer {
       this.ripples.length = 0;
       return;
     }
+    if (!glowing && !this.ripples.length && !this.ctx && !this.painted && this.worker === undefined) return;
     const ctx = this.ctx ??= this.canvas.getContext?.('2d') || null;
     if (!ctx) return;
     const drawing = paintWaves(ctx, st, this.ripples, now);
@@ -771,6 +774,7 @@ export class FloatingPlayer {
     canvas.height = Math.round(WAVES_H * this.dpr);
     this.canvas.replaceWith(canvas);
     this.canvas = this.parts.waves = canvas;
+    this.ctx = null; this.painted = false;
     this.drop('waves');
     this.placeWaves(this.side === 'right', this.target().y);
   }

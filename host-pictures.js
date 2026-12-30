@@ -1,3 +1,8 @@
+import {storyDrawSource, storyRefCandidates, activeStyle, pickRandomStyle, DRAW_PROMPT_LIMITS} from './core/draw.js';
+import {findChatScroller, preserveChatScroll} from './host-scroll.js';
+import {replacePicture,storyPickerContext} from './ui/replace-picture.js';
+import {replyBody, replyRevision, hasCompletionTag} from './core/reply-revision.js';
+import {storyScope, skippedRanges, mapStory, cleanBody, cleanSkip, NARRATION_BODY, NARRATION_SKIP} from './core/story-scope.js';
 // In-chat pictures: fills the placeholders left by <img>…</img> tags, generates them with NovelAI,
 // uploads the result to the tavern's image folder and remembers it on the message (message.extra.myphone_pics),
 // so every device that opens the chat sees the same picture.
@@ -11,15 +16,17 @@
 // When the last version is deleted the record becomes {removed: true, versions: []}, so it is not drawn again
 // automatically. Older records ({url, seed, …}) read as a single version.
 import {storyReply} from './core/outgoing.js';
-import {tavernPicture, sizeFor, parsePictures, pictureInputs, planRequest, planLength, tagTextRequest, tagTextAnswer, insertPlanned, withoutPictures, sameExact, suggestRequest, writeRequest, promptLength, readSuggestion, budgetNumbers, fillUpRequest, sameName, sentenceCount} from './core/draw.js';
+import {tavernPicture, sizeFor, parsePictures, pictureInputs, planRequest, planLength, tagTextRequest, tagTextAnswer, insertPlanned, withoutPictures, sameExact, suggestRequest, writeRequest, promptLength, readSuggestion, selectionRequest, selectionBlock, budgetNumbers, fillUpRequest, sameName, sentenceCount, PIC_MARK_RE, unmarkPictures} from './core/draw.js';
 import {tokenBudget, loadCounter, countField, tagCost, estimateTokens} from './core/tokens.js';
 import {editTags} from './host-ask.js';
 import {downloadAction} from './download.js';
 import {plainStory, activeChatPreset} from './core/chat.js';
 import {worldInfoFor, loreOptions} from './host-lore.js';
-import {voicePlanRequest, combinedRequest, insertVoiced} from './core/voice-plan.js';
+import {voicePlanBody, emptyVoiceBody, voicePlanRequest, combinedRequest, voicedRows, insertVoiced, audioPlanRequest, withAudio, audioSection, insertAudio} from './core/voice-plan.js';
+import {parseBgm} from './core/music.js';
+import {parseSounds} from './core/sounds.js';
 import {withPhone, phoneSection} from './core/chat.js';
-import {TIER_NAMES, NAI_MODEL_NAMES} from './core/novelai.js';
+import {TIER_NAMES, NAI_MODEL_NAMES, isV5, takesReference} from './core/novelai.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 const versionsOf = record => !record ? [] : Array.isArray(record.versions) ? record.versions : record.url ? [{...record}] : [];
@@ -31,7 +38,53 @@ const versionsOf = record => !record ? [] : Array.isArray(record.versions) ? rec
 // the viewer (image-viewer.js) is loaded the first time a picture is opened, not with the tavern
 let viewerLoad = null;
 const viewerCode = () => viewerLoad ||= import('./image-viewer.js').catch(error => { viewerLoad = null; throw error; });
-export function createPictureHost({context, redrawMessage = (id, message) => context().updateMessageBlock?.(id, message), settings, backend, marker, scheduleRender, openDraw, notice, voice = null, phone = null, speakers = () => [], voiced: lined = () => {}}) {
+export function createPictureHost({context, redrawMessage = (id, message) => context().updateMessageBlock?.(id, message), settings, backend, marker, scheduleRender, openDraw, notice, voice = null, phone = null, audio = null, speakers = () => [], voiced: lined = () => {}, wardrobeTags = () => null, wardrobeReady = () => Promise.resolve(null)}) {
+  const storyLooks = new WeakMap(), parsedPics = new WeakMap();
+  function messagePics(message) {
+    const raw = message?.mes || '';
+    if (!/(?:<|&lt;)(?:i-img|img)\b/i.test(raw)) return [];
+    const hit = parsedPics.get(message);
+    if (hit?.raw === raw) return hit.tags;
+    const tags = parsePictures(raw);
+    parsedPics.set(message, {raw, tags});
+    return tags;
+  }
+  function appearanceEvents(message, text, skip) {
+    if (!text?.includes('外貌变化')) return [];
+    const cached = storyLooks.get(message);
+    if (cached?.text === text && cached.skip === skip) return cached.events;
+    const skipped = skippedRanges(text, skip, []);
+    const events = parsePictures(text).filter(tag => tag.spec?.appearanceChanges?.length &&
+      !skipped.some(([from, to]) => from < tag.start && tag.start < to));
+    storyLooks.set(message, {text, skip, events});
+    return events;
+  }
+  let lastRandomStyleId = '';
+  function chooseStyle(curDraw) {
+    if (curDraw?.randomStyle === true && (curDraw.styles?.length || 0) >= 2) {
+      const avoidId = lastRandomStyleId || activeStyle(curDraw)?.id || '';
+      const picked = pickRandomStyle(curDraw, {avoidId});
+      if (picked?.id) lastRandomStyleId = picked.id;
+      return {style: picked, override: picked};
+    }
+    return {style: activeStyle(curDraw), override: null};
+  }
+  function inputsFor(s, tag, text = '', message = null, styleOverride = null) {
+    const appearanceChanges = [];
+    if (message && s.routes.some(r => r.storyAppearance === true)) {
+      const chat = context()?.chat || [], end = chat.indexOf(message), skip = s.narration?.skip;
+      for (let i = 0; i < end; i++) {
+        const earlier = chat[i];
+        if (!earlier || earlier.is_user || earlier.is_system) continue;
+        for (const event of appearanceEvents(earlier, earlier.mes, skip)) appearanceChanges.push(...event.spec.appearanceChanges);
+      }
+      for (const event of appearanceEvents(message, text, skip)) {
+        if (event.start >= tag.start) break;
+        appearanceChanges.push(...event.spec.appearanceChanges);
+      }
+    }
+    return pictureInputs(s, tag, text, {wardrobeTags: wardrobeTags?.(), appearanceChanges, styleOverride});
+  }
   const jobs = new Map(); // queue key -> {state: 'generating'|'error', message}
   const folds = new Map(); // `${id}:${hash}` -> true/false, this session's fold choice per picture
   // The latest single tap on a picture: {key, id, message, tag, was, at, rect, timer, done}. It folds or unfolds the
@@ -53,11 +106,19 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
     message.extra.myphone_pics ??= {};
     message.extra.myphone_pics[hash] = list.length ? {versions: list, index: Math.min(list.length - 1, Math.max(0, index))} : {removed: true, versions: [], at: Date.now()};
   }
-  const jobKey = (id, tag) => `pic:${context()?.chatId ?? ''}:${id}:${tag.hash}`;
+  const normPicChatId = value => String(value ?? '').replace(/\.jsonl$/i, '');
+  const samePicChatId = (a, b) => normPicChatId(a) === normPicChatId(b);
+  const jobKey = (id, tag) => `pic:${normPicChatId(context()?.getCurrentChatId?.() ?? context()?.chatId)}:${id}:${tag.hash}`;
   const saveSoon = () => (context().saveChatDebounced || context().saveChat)?.();
 
-  // The queue changes often (positions, retry countdowns): redraw the placeholders when it does.
-  backend.subscribe?.(event => { if (event.type === 'draw' && event.queue) scheduleRender(); });
+  // The queue changes often (positions, retry countdowns): redraw only messages with active picture jobs.
+  let hadActivePicJobs = false;
+  backend.subscribe?.(event => {
+    if (event.type !== 'draw' || !event.queue) return;
+    const ids = [...jobs.keys()].map(k => Number(String(k).split(':').at(-2))).filter(Number.isInteger);
+    if (ids.length) { hadActivePicJobs = true; scheduleRender(ids); }
+    else if (hadActivePicJobs) { hadActivePicJobs = false; scheduleRender(); }
+  });
   // 收藏 in the viewer: which album photos have the heart, read when it opens. A picture of the story has its copy in the
   // album (generate), or gets one when it is first given the heart.
   let hearts = new Set();
@@ -90,7 +151,7 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
     const base64 = await backend.base64(blob);
     const response = await fetch('/api/images/upload', {
       method: 'POST', headers: ctx.getRequestHeaders(),
-      body: JSON.stringify({image: base64, format: 'png', ch_name: folder, filename: String(name).replace(/\./g, '_')})
+      body: JSON.stringify({image: base64, format: ({'image/jpeg':'jpg','image/webp':'webp'})[blob.type] || 'png', ch_name: folder, filename: String(name).replace(/\./g, '_')})
     });
     if (!response.ok) throw Error('图片已生成，但上传到酒馆失败（' + response.status + '）');
     return tavernPicture((await response.json()).path);
@@ -103,16 +164,17 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
   }
 
   /** Asks before spending Anlas (or paying for a GPT picture). Returns 'free', 'paid' or false (declined, or no key). params: the picture's, when they are its own; who: the other plugin asking. */
-  async function allowed(interactive, params, who = '') {
+  async function allowed(interactive, params, who = '', refs = [], batchNote = '') {
     if (!backend.drawReady()) { if (interactive) notice(backend.drawMissing() + '，请在小手机的引擎卡包里填写'); return false; }
     const engine = settings().draw.engine;
     // Through a relay counted as Opus, a subscription it does not pass on is expected, not worth a notice.
     if (engine === 'nai') try { await backend.naiSubscription(); } catch (error) { const relay = settings().draw.relay; if (!relay.url&&interactive)notice(error.message);else backend.reportDiagnostic?.('绘图订阅查询',{message:error.message,drawStillAvailable:true},'warn'); }
-    const quote = backend.drawQuote(params);
+    const quote = backend.drawQuote(params, {refs});
     if (quote.free === true) return 'free';
     if (!interactive) return false;
-    const why = (who ? `「${who}」想用小手机画一张图。\n` : '') + (engine === 'gpt' ? 'GPT 生图每张都要花钱（按 OpenAI 或中转的价格）。' : quote.free === null ? '暂时读不到 NovelAI 订阅信息，无法确认是否免费。' : '按当前参数和订阅，这张图会扣 Anlas。');
-    return globalThis.confirm(why + '\n确定要生成吗？') ? 'paid' : false;
+    const why = (who ? `「${who}」想用小手机画一张图。\n` : '') + (engine === 'gpt' ? '通用生图每张都要花钱（按所连接口的价格）。' : quote.free === null ? '暂时读不到 NovelAI 订阅信息，无法确认是否免费。' : '按当前参数和订阅，这张图会扣 Anlas。');
+    const note = batchNote || (quote.referenceAnlas ? `参考图额外 +${quote.referenceAnlas} Anlas。` : '');
+    return globalThis.confirm([why, note, '确定要生成吗？'].filter(Boolean).join('\n')) ? 'paid' : false;
   }
 
   /**
@@ -121,62 +183,120 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
    * its address. signal: an AbortSignal, to take it back.
    */
   async function drawFor({prompt, negative, characters = [], size, seed, ask = true, signal, from}) {
-    const words = String(prompt ?? '').trim().slice(0, 4000), who = String(from ?? '').trim().slice(0, 40);
+    const words = String(prompt ?? '').trim(), who = String(from ?? '').trim().slice(0, 40);
     if (!words) throw Object.assign(Error('请先写提示词'), {code: 'NO_PROMPT'});
+    if (words.length > DRAW_PROMPT_LIMITS.picturePrompt) throw Object.assign(Error(`提示词超出上限（当前 ${words.length} 字符，上限 ${DRAW_PROMPT_LIMITS.picturePrompt} 字符）`), {code: 'PROMPT_TOO_LONG'});
+    const unwanted = String(negative ?? '').trim();
+    if (unwanted.length > DRAW_PROMPT_LIMITS.picturePrompt) throw Object.assign(Error(`负面提示词超出上限（当前 ${unwanted.length} 字符，上限 ${DRAW_PROMPT_LIMITS.picturePrompt} 字符）`), {code: 'PROMPT_TOO_LONG'});
     if (!backend.drawReady()) throw Object.assign(Error(backend.drawMissing()), {code: 'NOT_READY'});
     const s = settings(), own = {...sizeFor(s.draw.params, size), ...(Number.isInteger(seed) && seed >= 0 ? {seed} : {})};
-    const inputs = pictureInputs({...s, draw: {...s.draw, params: {...s.draw.params, ...own}}}, {prompt: words, characters: characters.map(String), spec: null});
+    await wardrobeReady?.().catch(() => null);
+    const chosen = chooseStyle(s.draw);
+    const inputs = inputsFor({...s, draw: {...s.draw, params: {...s.draw.params, ...own}}}, {prompt: words, characters: characters.map(String), spec: null}, '', null, chosen.override);
     const permission = await allowed(ask, inputs.params, who || '其他插件');
     if (!permission) throw Object.assign(Error(ask ? '这张图要花钱，没有确认' : '这张图要花钱，需要确认后再画'), {code: 'PAID'});
     if (signal?.aborted) throw Object.assign(Error('已取消'), {cancelled: true});
     const key = 'plugin-' + crypto.randomUUID(), stop = () => backend.drawQueue?.cancel(key);
     signal?.addEventListener('abort', stop, {once: true});
     try {
-      const unwanted = String(negative ?? '').trim();
-      const result = await backend.generateImage({...inputs, ...(unwanted ? {negative: [inputs.negative, unwanted].filter(Boolean).join(', ')} : {}), allowPaid: permission === 'paid', name: '插件', key, label: `${who || '其他插件'} · ${words.slice(0, 24)}`});
+      const result = await backend.generateImage({...inputs, ...(unwanted ? {negative: [inputs.negative, unwanted].filter(Boolean).join(', ')} : {}), ...(chosen.style?.name ? {styleName: chosen.style.name} : {}), allowPaid: permission === 'paid', name: '插件', key, label: `${who || '其他插件'} · ${words.slice(0, 24)}`});
       // The picture is in the album either way: no address is no reason to lose it.
       const url = await upload(result.blob, 'myphone-app-' + Date.now(), 'ST-iPhonie').catch(() => '');
       return {url, blob: result.blob, photoId: result.photoId, seed: result.seed, width: result.params.width, height: result.params.height, model: result.params.model, engine: result.engine, prompt: result.prompt};
     } finally { signal?.removeEventListener('abort', stop); }
   }
 
+  const referencePlans = new WeakMap(), preparingImages = new Set();
+  const noReferences = {refs: [], name: ''};
+  function storyReferences(message, tag, inputs) {
+    const model = inputs.params?.model;
+    const candidates = takesReference(model) ? storyRefCandidates(settings(), tag, inputs) : [];
+    let entries = referencePlans.get(message);
+    if (!candidates.length) { entries?.delete(tag.hash); return noReferences; }
+    if (!entries) referencePlans.set(message, entries = new Map());
+    const key = JSON.stringify([model, candidates]);
+    const previous = entries.get(tag.hash);
+    if (previous?.key === key && (!previous.retryAt || previous.retryAt > Date.now())) return previous;
+    const plan = {key, refs: [], name: '', pending: true};
+    entries.set(tag.hash, plan);
+    plan.ready = (async () => {
+      for (const candidate of candidates) {
+        const image = await backend.storyReferenceImage(candidate.path, model);
+        if (!image) continue;
+        plan.refs = [{image, label: candidate.name, kind: 'character', sameOutfit: false, fidelity: .5, strength: isV5(model) ? 1 : .6}];
+        plan.name = candidate.name;
+        break;
+      }
+      plan.pending = false;
+      if (!plan.name) plan.retryAt = Date.now() + 60000;
+      const idx = context()?.chat?.indexOf?.(message);
+      scheduleRender(Number.isInteger(idx) && idx >= 0 ? [idx] : undefined);
+    })();
+    return plan;
+  }
+
+  const sameStoryMsg = (a, b) => !!a && !!b && (a === b || (!!b.send_date && a.send_date === b.send_date && a.name === b.name));
+
   /** Queues one picture. Redrawing adds a version; the earlier versions stay. */
-  async function generate(id, tag, {interactive = false, permission = null} = {}) {
-    const ctx = context(), message = ctx.chat[id], key = jobKey(id, tag);
-    if (!message || jobs.get(key)?.state === 'generating') return;
-    permission ??= await allowed(interactive);
-    if (!permission) return;
-    jobs.set(key, {state: 'generating'});
-    scheduleRender();
+  async function generate(id, tag, {interactive = false, permission = null, valid = null, prepared = null} = {}) {
+    const ctx = context(), message = ctx.chat[id], key = jobKey(id, tag), swipe = message?.swipe_id;
+    if (!message || preparingImages.has(key) || jobs.get(key)?.state === 'generating' || selectionJobs.has(message)) return;
+    const source = storyDrawSource(settings().draw);
+    let inputs, plan, current, pickedStyle = null;
+    preparingImages.add(key);
     try {
-      const inputs = pictureInputs(settings(), tag, message.mes);
-      const result = await backend.generateImage({...inputs, allowPaid: permission === 'paid', name: 'chat', key, label: '正文图片 · ' + tag.prompt.slice(0, 24)});
+      if (!prepared) {
+        await wardrobeReady?.().catch(() => null);
+        const live = context().chat[id];
+        if (!sameStoryMsg(live, message) || live.swipe_id !== swipe || storyDrawSource(settings().draw) !== source || (valid && !valid()) || selectionJobs.has(message)) return;
+      }
+      const curDraw = settings().draw;
+      const chosen = prepared ? {style: prepared.style || activeStyle(curDraw), override: prepared.style || null} : chooseStyle(curDraw);
+      pickedStyle = chosen.style;
+      inputs = prepared?.inputs ?? inputsFor(settings(), tag, message.mes, message, chosen.override);
+      plan = prepared?.plan ?? storyReferences(message, tag, inputs);
+      current = () => {
+        const live = context().chat[id];
+        return sameStoryMsg(live, message) && live.swipe_id === swipe && storyDrawSource(settings().draw) === source &&
+          (!plan.refs.length || settings().draw.storyNaiRef === true) && (!valid || valid()) &&
+          (permission !== 'free' || backend.drawQuote(inputs.params, {refs:plan.refs}).free === true);
+      };
+      await plan.ready;
+      if (!current()) return;
+      permission ??= await allowed(interactive, inputs.params, '', plan.refs);
+      if (!permission || !current() || selectionJobs.has(message)) return;
+    } finally { preparingImages.delete(key); }
+    jobs.set(key, {state: 'generating', engine: settings().draw.engine});
+    scheduleRender([id]);
+    try {
+      const result = await backend.generateImage({...inputs, refs: plan.refs, ...(pickedStyle?.name ? {styleName: pickedStyle.name} : {}), allowPaid: permission === 'paid', valid: current, name: 'chat', key, label: '正文图片 · ' + tag.prompt.slice(0, 24)});
       const url = await upload(result.blob, 'myphone-app-' + Date.now());
-      // Only store the picture when the same message is still there with this tag.
+      // Only store the picture when the same message is still there with this tag (tolerating setChatMessages object clones).
       const now = context().chat[id];
-      if (now === message && parsePictures(now.mes).some(t => t.hash === tag.hash)) {
+      if (sameStoryMsg(now, message) && now.swipe_id === swipe && parsePictures(now.mes).some(t => t.hash === tag.hash)) {
         const list = versionsOf(stored(now, tag.hash));
-        list.push({url, photoId: result.photoId, seed: result.seed, width: result.params.width, height: result.params.height, model: result.params.model, steps: result.params.steps, prompt: tag.prompt, characters: inputs.names, at: Date.now()});
+        list.push({url, photoId: result.photoId, seed: result.seed, width: result.params.width, height: result.params.height, model: result.params.model, steps: result.params.steps, prompt: tag.prompt, characters: inputs.names, referenceRole: plan.name, ...(pickedStyle?.name ? {styleName: pickedStyle.name} : {}), at: Date.now()});
         keep(now, tag.hash, list, list.length - 1);
         await context().saveChat();
         if (settings().general.hideStoryWaves) redrawMessage(id, now);
       }
+      referencePlans.get(message)?.delete(tag.hash);
       jobs.delete(key);
     } catch (error) {
       if (error.cancelled) jobs.delete(key); else { jobs.set(key, {state: 'error', message: error.message}); if (settings().general.hideStoryWaves) notice(error.message); }
     }
-    scheduleRender();
+    scheduleRender([id]);
   }
 
-  const planning = new Set();
+  const planning = new Set(), selectionJobs = new WeakSet();
   /** Who the rules may name: the open card's people and who speaks now (core/draw.js drawCast). */
-  const castNow = () => backend.drawCast?.(speakers()) ?? null;
+  const castNow = () => backend.drawCast?.(speakers(), {strict: true}) ?? [];
   /** 世界书 for planning pictures: what the tavern would turn on for this story, through the phone's choice of books. */
   async function storyLore(prior, source) {
     const preset = activeChatPreset(settings().chat);
     if (preset.lore === false) return '';
     return worldInfoFor(context, {...loreOptions(preset), report: (...args) => backend.reportDiagnostic?.(...args), persona: String(context()?.powerUserSettings?.persona_description || '').slice(0, 1500),
-      texts: [...prior.map(m => `${m.name}: ${m.text}`), plainStory(withoutPictures(source))]});
+      texts: [...prior.map(m => `${m.name}: ${m.text}`), plainStory(withoutPictures(source), [], settings().narration)]});
   }
   /** The picture planner's request for one reply, with the story's 世界书 and the card's 名单. */
   async function pictureRequest(id, source) {
@@ -189,17 +309,20 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
     for (let i = id - 1; i >= 0 && out.length < limit; i--) {
       const m = chat[i];
       if (!m || m.is_system) continue;
-      const text = plainStory(withoutPictures(m.mes));
+      const text = plainStory(withoutPictures(m.mes), [], settings().narration);
       if (text) out.unshift({name: m.name || (m.is_user ? '我' : '角色'), text: text.slice(0, 600)});
     }
     return out;
   }
   /** The pictures of a reply asked for on their own: put in, asked once more when none came out. {text, count} */
-  async function planOnce(id, source) {
+  async function planOnce(id, source, valid = () => true) {
     let last = {text: source, count: 0};
     for (let round = 0; round < 2 && !last.count; round++) {
-      const reply = await backend.generateText(context(), {use: 'picture', prompt: await pictureRequest(id, source), trimNames: false, responseLength: planLength(settings(), activeDrawPreset().count)});
-      last = insertPlanned(source, reply);
+      const prompt = await pictureRequest(id, source);
+      if (!valid()) throw new DOMException('回复已变化，已取消旧的配图任务', 'AbortError');
+      const reply = await backend.generateText(context(), {use: 'picture', prompt, trimNames: false, responseLength: planLength(settings(), activeDrawPreset().count)});
+      if (!valid()) throw new DOMException('回复已变化，旧结果未写入', 'AbortError');
+      last = {...insertPlanned(source, reply, settings().narration), reply};
       if (!last.count) backend.reportDiagnostic?.('正文出图', {message: round ? '又试了一次，还是没有挑出画面' : '没有挑出画面，再试一次', reply: String(reply ?? '').slice(0, 2000)}, 'warn');
     }
     return last;
@@ -211,20 +334,27 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
    */
   async function planPictures(id, {force = false} = {}) {
     const ctx = context(), message = ctx.chat[id];
-    if (!message || message.is_user || message.is_system || planning.has(id)) return false;
+    if (!storyReply(message) || planning.has(id)) return false;
     if (!force && parsePictures(message.mes).length) return false;
     planning.add(id);
     notice('正在给这条回复挑画面……');
     try {
-      const source = force ? withoutPictures(message.mes) : message.mes;
-      const {text, count} = await planOnce(id, source);
-      if (context().chat[id] !== message) return false;
+      const raw = message.mes, swipe = message.swipe_id, priorSwipe = message.swipes?.[swipe ?? 0];
+      const source = force ? withoutPictures(raw) : raw;
+      const {text, count} = await planOnce(id, source, () => { const cur = context().chat[id]; return sameStoryMsg(cur, message) && cur.swipe_id === swipe; });
+      const liveTarget = context().chat[id];
+      if (!sameStoryMsg(liveTarget, message) || liveTarget.swipe_id !== swipe) return false;
       if (!count) throw Error('这次没有挑出画面（试了两次），可以点这层楼右边的小手机工具按钮「给这层楼生图」再试；模型具体回了什么可以在小手机的「日志」App 里看');
-      message.mes = text;
+      liveTarget.mes = text;
       if (Array.isArray(message.swipes)) message.swipes[message.swipe_id ?? 0] = text;
-      await ctx.saveChat();
+      try { await ctx.saveChat(); }
+      catch (error) {
+        if (context().chat[id] === message && message.swipe_id === swipe && message.mes === text) message.mes = raw;
+        if (message.swipes?.[swipe ?? 0] === text) message.swipes[swipe ?? 0] = priorSwipe;
+        throw error;
+      }
       redrawMessage(id, message);
-      scheduleRender();
+      scheduleRender([id]);
       return true;
     } finally { planning.delete(id); }
   }
@@ -232,57 +362,146 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
    * 回复后单独配音, and with 回复后单独配图 on too, both in one request: voices the lines of a reply (and puts its
    * pictures in). force: do it again, replacing what is there. Returns what was done: {voiced, pictured}.
    */
-  async function planReply(id, {voiced: wantVoice, pictured: wantPictures, force = false, phoned = false}) {
-    const ctx = context(), s = settings(), message = ctx.chat[id];
-    if (!message || message.is_user || message.is_system || planning.has(id) || (!wantVoice && !wantPictures)) return {voiced: 0, pictured: 0};
+  const pendingAnswers = new Map();
+  const scopeKey = () => JSON.stringify([voice?.format(), settings().activePreset, settings().narration?.body, settings().narration?.skip]);
+  const stage = (id, state, extra = {}, level = 'info') => backend.reportDiagnostic?.('正文配音与配图', {reply: id, state, ...extra}, level);
+  function rememberAnswer(id, entry) {
+    pendingAnswers.delete(id); pendingAnswers.set(id, entry);
+    while (pendingAnswers.size > 8) pendingAnswers.delete(pendingAnswers.keys().next().value);
+  }
+  function reusable(id, wantVoice, wantPictures, revoice, wantSounds = false, wantBgm = false) {
+    const e = pendingAnswers.get(id);
+    if (!e || (!!e.revoice !== revoice && e.writtenBody === undefined) || Date.now() > e.until || e.key !== scopeKey()
+      || wantVoice && !e.wantVoice || wantPictures && !e.wantPictures
+      || wantSounds && !e.wantSounds || wantBgm && !e.wantBgm) return null;
+    const current = e.revision.current();
+    return current && (e.revision.target() || e.writtenBody !== undefined && replyBody(current.mes, e.scope) === e.writtenBody) ? e : null;
+  }
+  async function planReply(id, {voiced: wantVoice = false, pictured: wantPictures = false, sounded: wantSounds = false, bgmed: wantBgm = false, force = false, phoned = false, revoice = false}) {
+    const ctx = context(), s = settings(), original = ctx.chat[id];
+    const wantAudio = !!(wantSounds || wantBgm);
+    if (!storyReply(original) || (!wantVoice && !wantPictures && !wantAudio)) return {voiced: 0, pictured: 0, bgm: 0, sounds: 0};
+    if (planning.has(id)) throw Error('这条回复正在处理，请稍后再试');
     planning.add(id);
-    notice(wantVoice && wantPictures ? '正在给这条回复配音、挑画面……' : wantVoice ? '正在给这条回复配音……' : '正在给这条回复挑画面……');
+    const taskParts = [wantVoice ? '配音' : '', wantPictures ? '挑画面' : '', wantAudio ? (wantBgm && wantSounds ? '标注配乐与音效' : wantBgm ? '挑背景音乐' : '标注音效') : ''].filter(Boolean);
+    notice(`正在给这条回复${taskParts.join('、')}……`);
+    let entry = reusable(id, wantVoice, wantPictures, revoice, wantSounds, wantBgm);
+    const voiceSource = (source, scope) => revoice && voice?.has(source) ? mapStory(source, scope, text => voice.strip(text)) : source;
+    const skip = () => { stage(id, '未写入：正文、聊天或分支已变化', {}, 'warn'); return {voiced: 0, pictured: 0, bgm: 0, sounds: 0, skipped: true}; };
+    const picturesAllowed = () => !phoned || settings().draw.mode !== 'manual';
     try {
-      const source = force && wantPictures ? withoutPictures(message.mes) : message.mes, format = voice?.format();
-      const preset = s.draw.presets.find(p => p.id === s.draw.activePreset) || s.draw.presets[0];
-      const pictures = wantPictures ? await pictureRequest(id, source) : null;
-      const asked = wantVoice && wantPictures ? combinedRequest({rules: voice.rules(), format, pictures})
-        : wantVoice ? voicePlanRequest({rules: voice.rules(), format, message: source, before: before(id)}) : pictures;
-      // 正文联动手机: what happens on the phone is asked for at the end of the same request (【手机】).
-      const phoneRule = phoned && phone?.wanted() ? await phone.rule() : '';
-      const prompt = withPhone(asked, phoneRule);
-      const length = (wantVoice ? Math.min(3000, 400 + source.length * 2) : 0) + (wantPictures ? planLength(s, preset.count) : 0) + (phoneRule ? 500 : 0);
-      const answer = await backend.generateText(ctx, {use: 'picture', prompt, trimNames: false, responseLength: Math.min(10000, length)});
-      if (context().chat[id] !== message) return {voiced: 0, pictured: 0};
-      const {rest: reply, phone: sent} = phoneRule ? phoneSection(answer) : {rest: answer, phone: ''};
-      let text = source, pictured = 0, voiced = 0;
-      if (wantPictures) ({text, count: pictured} = insertPlanned(text, reply));
-      if (wantVoice) ({text, count: voiced} = insertVoiced(text, reply, format));
-      // No pictures came out with the rest: they are asked for on their own (once more at most).
-      if (wantPictures && !pictured) {
-        backend.reportDiagnostic?.('正文出图', {message: '和配音一起请求时没有挑出画面，单独再请求一次', reply: String(reply ?? '').slice(0, 2000)}, 'warn');
-        ({text, count: pictured} = await planOnce(id, text));
-        if (context().chat[id] !== message) return {voiced: 0, pictured: 0};
-      }
-      // The phone part is kept at the end of the reply like the story's own <phone> (shown as a note), then delivered.
-      if (sent) {
-        text = `${text}\n${sent}`;
-        if (!voiced && !pictured) {
-          message.mes = text;
-          if (Array.isArray(message.swipes)) message.swipes[message.swipe_id ?? 0] = text;
-          await ctx.saveChat(); redrawMessage(id, message); scheduleRender();
-          phone.deliver(id).catch(() => {});
+      if (!entry) {
+        const scope = structuredClone(s.narration), format = voice?.format(), key = scopeKey();
+        const revision = replyRevision(context, id, scope, () => backend.closed ? null : backend.space);
+        const source = voiceSource(force && wantPictures ? withoutPictures(original.mes) : original.mes, scope);
+        const body = (wantVoice || (!wantPictures && wantAudio)) ? voicePlanBody(source, scope) : null;
+        if (body) {
+          const rawLength = String(original.mes ?? '').length;
+          const reason = !rawLength ? '楼层原文为空' : revoice && body.length === 0 && source !== original.mes
+            ? '清除旧配音标签后，正文范围内没有可配音的文字' : emptyVoiceBody;
+          stage(id, body.length ? '已检查配音正文' : reason, {
+            rawLength, filteredLength: body.length, revoice,
+            bodyTags: cleanBody(scope?.body ?? NARRATION_BODY), skipRules: cleanSkip(scope?.skip ?? NARRATION_SKIP),
+          }, body.length ? 'info' : 'warn');
+          if (!body.length) {
+            if (phoned || !wantVoice) return {voiced: 0, pictured: 0, bgm: 0, sounds: 0, skipped: true, reason};
+            throw Error(reason);
+          }
         }
+        const preset = s.draw.presets.find(p => p.id === s.draw.activePreset) || s.draw.presets[0];
+        const pictures = wantPictures ? await pictureRequest(id, source) : null;
+        const phoneRule = phoned && phone?.wanted() ? await phone.rule() : '';
+        const audioRule = wantAudio && audio?.rule ? await audio.rule({sounded: wantSounds, bgmed: wantBgm}) : '';
+        if (wantPictures && !picturesAllowed()) {
+          if (!wantVoice && !audioRule) return skip();
+          wantPictures = false;
+        }
+        if (!wantVoice && !wantPictures && !audioRule) return {voiced: 0, pictured: 0, bgm: 0, sounds: 0, written: false};
+        let asked = wantVoice && wantPictures ? combinedRequest({rules: voice.rules(), format, pictures})
+          : wantVoice ? voicePlanRequest({rules: voice.rules(), format, body, before: before(id)})
+          : wantPictures ? pictures
+          : audioPlanRequest({rule: audioRule, body, before: before(id)});
+        if (audioRule && (wantVoice || wantPictures)) asked = withAudio(asked, audioRule);
+        const prompt = withPhone(asked, phoneRule);
+        const length = (wantVoice ? Math.min(3000, 400 + source.length * 2) : 0) + (wantPictures ? planLength(s, preset.count) : 0) + (audioRule ? 400 : 0) + (phoneRule ? 500 : 0);
+        if (!revision?.target()) return skip();
+        const answer = await backend.generateText(ctx, {use: 'picture', prompt, trimNames: false, responseLength: Math.min(10000, length)});
+        entry = {revision, scope, format, answer, phoneRule, audioRule, key, wantVoice, wantPictures, wantSounds: !!(wantSounds && audioRule), wantBgm: !!(wantBgm && audioRule), force, revoice, until: Date.now() + 5 * 60000};
+        if (String(answer).length <= 512000) rememberAnswer(id, entry);
+        stage(id, '模型已返回，等待匹配与写入');
+      } else stage(id, '复用已返回结果，不重复请求模型');
+      const valid = () => !!entry.revision.target() && entry.key === scopeKey();
+      let current = entry.revision.current();
+      const alreadyWritten = current && entry.writtenBody !== undefined && replyBody(current.mes, entry.scope) === entry.writtenBody;
+      if (!valid() && !alreadyWritten) return skip();
+      const {rest: noPhone, phone: sent} = entry.phoneRule ? phoneSection(entry.answer, s.general?.shortTags) : {rest: entry.answer, phone: ''};
+      let reply = noPhone, audioPart = '';
+      if (entry.audioRule) {
+        const split = audioSection(noPhone);
+        if (entry.wantVoice || entry.wantPictures) { reply = split.rest; audioPart = split.audio; }
+        else { reply = ''; audioPart = split.audio || noPhone; }
       }
-      if (!voiced && !pictured) throw Error(wantVoice ? '这次没有配上音，可以在小手机的「设置 → 正文 → 正文语音」里点「给最新回复配音」再试一次' : '这次没有挑出画面（试了两次），可以点这层楼右边的小手机工具按钮「给这层楼生图」再试；模型具体回了什么可以在小手机的「日志」App 里看');
-      message.mes = text;
-      if (Array.isArray(message.swipes)) message.swipes[message.swipe_id ?? 0] = text;
-      await ctx.saveChat();
-      redrawMessage(id, message);
-      scheduleRender();
-      if (sent) phone.deliver(id).catch(() => {});
-      // The lines are in now: 提前生成 can make them.
-      if (voiced) lined(id);
-      if (wantVoice && !voiced) notice('画面挑好了，台词这次没配上，可以在「设置 → 正文 → 正文语音」里点「给最新回复配音」');
-      if (wantPictures && !pictured) notice('台词配好了，画面这次没挑出来，可以在「设置 → 正文 → 正文出图」里点「给最新回复配图」');
-      return {voiced, pictured};
+      const assemble = source => {
+        let text = voiceSource(force && wantPictures ? withoutPictures(source) : source, entry.scope), voiced = 0, pictured = 0, bgm = 0, sounds = 0;
+        if (wantPictures && picturesAllowed()) ({text, count: pictured} = insertPlanned(text, reply, entry.scope));
+        if (audioPart && (entry.wantSounds || entry.wantBgm)) ({text, bgm, sounds} = insertAudio(text, audioPart, entry.scope, {allowBgm: entry.wantBgm, allowSounds: entry.wantSounds}));
+        if (wantVoice) ({text, count: voiced} = insertVoiced(text, reply, entry.format, entry.scope));
+        if (wantPictures && picturesAllowed() && !pictured && entry.extraReply) ({text, count: pictured} = insertPlanned(text, entry.extraReply, entry.scope));
+        return {text, voiced, pictured, bgm, sounds};
+      };
+      let result = alreadyWritten ? {text: current.mes, ...entry.counts} : assemble(current.mes);
+      if (!alreadyWritten && wantPictures && picturesAllowed() && !result.pictured && !entry.extraReply) {
+        const extra = await planOnce(id, result.text, valid);
+        entry.extraReply = extra.reply;
+        if (!valid()) return skip();
+        current = entry.revision.target(); result = assemble(current.mes);
+      }
+      const candidates = wantVoice ? voicedRows(reply, entry.format).length : 0;
+      const quoted = wantVoice ? (storyScope(current.mes, entry.scope).masked.match(/[“「『"][^”」』"\n]+[”」』"]/g) || []).length : 0;
+      const audioCount = (result.bgm || 0) + (result.sounds || 0);
+      if (!result.voiced && !result.pictured && !audioCount && !sent) {
+        pendingAnswers.delete(id);
+        if ((!wantVoice || (phoned && quoted === 0)) && !wantPictures) {
+          stage(id, '本次无需添加对白配音、背景音乐或音效', {quoted, bgm: 0, sounds: 0});
+          return {voiced: 0, pictured: 0, bgm: 0, sounds: 0, written: false};
+        }
+        if (wantPictures && !wantVoice && !picturesAllowed()) return {skipped: true};
+        stage(id, wantVoice ? (candidates ? '未匹配到正文台词：配音行有效，但在选定正文范围内找不到原句' : '模型返回中没有符合当前预设的配音行') : '未匹配到正文画面', {quoted, candidates, voiced: 0, pictured: 0}, 'warn');
+        throw Error(wantVoice ? '模型已返回，但这次没有匹配上正文台词，可用「整楼生成语音」重试；具体原因见日志' : '这次没有挑出画面，可以用「给这层楼生图」重试');
+      }
+      // Re-read the whole current reply: ignored panels belong to other tools and are never replaced by our snapshot.
+      if (!alreadyWritten) {
+        current = entry.revision.target(); if (!current || entry.key !== scopeKey()) return skip();
+        result = assemble(current.mes);
+        if (sent && entry.phoneRule && phone?.wanted()) result.text += '\n' + sent;
+      }
+      const prior = current.mes, swipe = current.swipe_id, {text, voiced, pictured, bgm = 0, sounds = 0} = result;
+      entry.writtenBody = replyBody(text, entry.scope); entry.counts = {voiced, pictured, bgm, sounds};
+      current.mes = text;
+      if (Array.isArray(current.swipes)) current.swipes[swipe ?? 0] = text;
+      try { await ctx.saveChat(); }
+      catch (error) {
+        // Roll back only the bytes still owned by us. If a panel changed meanwhile, retry can save the already inserted body.
+        const now = entry.revision.current();
+        if (now?.mes === text) { now.mes = prior; if (Array.isArray(now.swipes) && now.swipes[swipe ?? 0] === text) now.swipes[swipe ?? 0] = prior; }
+        stage(id, '台词已匹配但保存失败，已保留本次结果供补写', {message: error.message}, 'warn');
+        throw Error('配音结果已保留，但正文没保存成功；用「整楼生成语音」可重试补写：' + error.message);
+      }
+      pendingAnswers.delete(id);
+      stage(id, '已写入并保存正文', {quoted, candidates, voiced, pictured, bgm, sounds});
+      const now = entry.revision.current();
+      if (now) {
+        redrawMessage(id, now); scheduleRender([id]);
+        if (sent && entry.phoneRule && phone?.wanted()) phone.deliver(id).catch(() => {});
+        if ((bgm || sounds) && audio?.applied) audio.applied(id, {bgm, sounds});
+        if (voiced) lined(id);
+      }
+      if (wantVoice && !voiced && (!phoned || quoted > 0)) notice((pictured ? '画面' : sent ? '手机消息' : '音效/配乐') + '已写入，台词这次没配上，可用「整楼生成语音」重试');
+      if (wantPictures && picturesAllowed() && !pictured) notice('台词已写入，画面这次没挑出，可用「给这层楼生图」重试');
+      return {voiced, pictured, bgm, sounds, written: true};
     } finally { planning.delete(id); }
   }
+
   /** Saves 新外貌 lines of a reply to the 角色 App: new named characters, or roles that have no appearance yet. */
   function registerAppearances(message) {
     const added = [];
@@ -302,32 +521,101 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
    * Called after a new reply is rendered. 'separate' mode plans its pictures first; then new characters' looks are
    * saved and, when automatic drawing is on and free, all its pictures are queued.
    */
-  async function autoPictures(id) {
-    const s = settings();
-    let message = context().chat[id];
+  const afterReplies = new WeakMap(), replyTasks = new Map();
+  function prepareReply(id, {retry = false, canDraw = () => true, respectRequireTag = true} = {}) {
+    const ctx = context(), message = ctx.chat[id], s = settings(), chat = ctx.getCurrentChatId?.() ?? ctx.chatId;
+    if (!message || message.is_user || message.is_system) return Promise.resolve();
+    const sibling = replyTasks.get(id);
+    const old = afterReplies.get(message) || (sibling?.revision?.current() === message ? sibling : null);
+    if (old?.running) return old.promise;
+    const requireTag = respectRequireTag ? String(settings().general?.separateRequireTag || '').trim() : '';
+    const taskKey = scopeKey() + '\u0001' + requireTag;
+    if (old && !retry && old.raw === message.mes && old.swipe === message.swipe_id && old.key === taskKey) return old.state === 'failed' ? Promise.resolve({failed: true}) : old.promise;
+    const task = {raw: message.mes, swipe: message.swipe_id, running: true, state: 'running', key: taskKey, revision: replyRevision(context,id,s.narration,()=>backend.closed?null:backend.space)};
+    afterReplies.set(message, task); replyTasks.set(id, task);
+    while(replyTasks.size > 16) replyTasks.delete(replyTasks.keys().next().value);
+    task.promise = Promise.resolve().then(async () => {
+      const live = context().chat[id];
+      if (!sameStoryMsg(live, message) || live.swipe_id !== task.swipe || !samePicChatId(context().getCurrentChatId?.() ?? context().chatId, chat)) return;
+      const wantVoice = !!voice?.wanted() && !voice.has(storyScope(live.mes, s.narration).masked);
+      const draw = settings().draw;
+      const wantPictures = canDraw() && draw.enabled && draw.mode === 'separate' && !parsePictures(live.mes).length;
+      const wantSounds = !!audio?.soundsWanted?.() && !parseSounds(live.mes).length;
+      const wantBgm = !!audio?.bgmWanted?.() && !parseBgm(live.mes).length;
+      if (requireTag && (wantVoice || wantPictures || wantSounds || wantBgm) && !hasCompletionTag(live.mes, requireTag, context()?.powerUserSettings?.reasoning)) {
+        stage(id, '未检测到完成标签，已跳过本次自动单独配音/配图（防流式截断）', {requireTag});
+        task.state = 'skipped';
+        return {voiced: 0, pictured: 0, bgm: 0, sounds: 0, written: false, skipped: true, reason: 'missing_tag'};
+      }
+      if (!wantVoice && !storyScope(live.mes, s.narration).masked.replace(/<[^>]+>/g, '').trim()) return;
+      const result = wantVoice || wantPictures || wantSounds || wantBgm
+        ? await planReply(id, {voiced: wantVoice, pictured: wantPictures, sounded: wantSounds, bgmed: wantBgm, phoned: true})
+        : {written: true};
+      task.state = result.written ? 'written' : 'skipped';
+      if (result.written) { const now = context().chat[id]; task.raw = now?.mes; if(now) afterReplies.set(now,task); }
+      return result;
+    }).catch(error => { task.state = 'failed'; throw error; }).finally(() => { task.running = false; });
+    return task.promise;
+  }
+  async function autoPictures(id, canDraw = () => true) {
+    if (!canDraw()) return;
+    const s = settings(), ctx = context(), message = ctx.chat[id], chat = ctx.getCurrentChatId?.() ?? ctx.chatId, swipe = message?.swipe_id;
     if (!message || message.is_user || message.is_system) return;
-    const wantVoice = !!voice?.wanted() && !voice.has(message.mes);
-    const wantPictures = s.draw.enabled && s.draw.mode === 'separate' && !parsePictures(message.mes).length;
-    if (wantVoice || wantPictures) {
-      let done;
-      try { done = await planReply(id, {voiced: wantVoice, pictured: wantPictures, phoned: true}); } catch (error) { notice(error.message); return; }
-      if (wantPictures && !done.pictured) return;
-      message = context().chat[id];
-    }
+    const liveMsg = () => {
+      const now = context(), cur = now?.chat?.[id];
+      return sameStoryMsg(cur, message) && cur.swipe_id === swipe && samePicChatId(now.getCurrentChatId?.() ?? now.chatId, chat) ? cur : null;
+    };
+    const current = () => !!liveMsg();
+    const prep = await prepareReply(id,{canDraw});
+    if (prep?.reason === 'missing_tag') return;
+    const activeAfterPrepare = liveMsg();
+    if (!activeAfterPrepare) return;
     if (!s.draw.enabled) return;
-    registerAppearances(message);
-    if (!s.draw.auto) return;
-    const tags = parsePictures(message.mes).filter(tag => !stored(message, tag.hash));
+    registerAppearances(activeAfterPrepare);
+    if (!settings().draw.auto || settings().draw.mode === 'manual') return;
+    const tags = parsePictures(activeAfterPrepare.mes).filter(tag => !stored(activeAfterPrepare, tag.hash));
     if (!tags.length) return;
-    const permission = await allowed(false);
-    if (!permission) { backend.reportDiagnostic?.('正文出图', {message:'自动出图未执行，当前设置无法确认免费额度',engine:s.draw.engine,relay:!!s.draw.relay.url}, 'warn');scheduleRender(); return; }
-    await Promise.all(tags.map(tag => generate(id, tag, {permission})));
+    const source = storyDrawSource(s.draw);
+    const authorized = () => !!source && settings().draw.storyPaidSource === source && storyDrawSource(settings().draw) === source;
+    const valid = () => current() && canDraw() && settings().draw.enabled && settings().draw.auto && settings().draw.mode !== 'manual' && storyDrawSource(settings().draw) === source;
+    // Subscription lookup can be asynchronous. Recheck the exact branch and connection before queueing.
+    if (!backend.drawReady()) return;
+    if (!valid()) return;
+    await wardrobeReady?.().catch(() => null);
+    if (!valid()) return;
+    for (const tag of tags) {
+      const curMsg = liveMsg();
+      if (!valid() || !curMsg) break;
+      if (s.draw.engine === 'nai') try { await backend.naiSubscription(); } catch { /* A relay may omit subscription details. */ }
+      const latestMsg = liveMsg();
+      if (!valid() || !latestMsg || stored(latestMsg,tag.hash) || jobs.has(jobKey(id,tag))) continue;
+      const liveSettings = settings(), chosen = chooseStyle(liveSettings.draw);
+      const inputs = inputsFor(liveSettings, tag, latestMsg.mes, latestMsg, chosen.override), params = inputs.params;
+      const plan = storyReferences(latestMsg, tag, inputs);
+      await plan.ready;
+      const postRefMsg = liveMsg();
+      if (!valid() || !postRefMsg) break;
+      if (jobs.has(jobKey(id,tag)) || stored(postRefMsg,tag.hash)) continue;
+      const quote = backend.drawQuote(params, {refs:plan.refs});
+      const isFree = quote.free === true && !quote.paid;
+      if (!isFree && !authorized()) continue;
+      const stillWanted = () => {
+        const mNow = liveMsg();
+        if (!valid() || !mNow || !parsePictures(mNow.mes).some(t => t.hash === tag.hash)) return false;
+        if (!isFree) return authorized();
+        const currentQuote = backend.drawQuote(params, {refs:plan.refs});
+        return currentQuote.free === true && !currentQuote.paid;
+      };
+      await generate(id, tag, {permission:isFree?'free':'paid', valid:stillWanted, prepared:{inputs, plan, style: chosen.style}});
+    }
   }
 
   /** What the queue says about a job, for the placeholder. */
   function queueText(key) {
+    const engine = jobs.get(key)?.engine || settings().draw.engine, name = {nai: 'NovelAI', gpt: '通用生图', comfy: 'ComfyUI'}[engine] || '绘图服务';
+    if (engine !== 'nai') return `${name} 正在画……`;
     const job = backend.drawQueue?.get?.(key);
-    if (!job) return 'NovelAI 正在画……';
+    if (!job) return `${name} 正在画……`;
     if (job.state === 'running') return job.attempt ? `NovelAI 正在画……（第 ${job.attempt + 1} 次尝试）` : 'NovelAI 正在画……';
     if (job.state === 'busy') return `NovelAI 账号正忙，稍后自动重试（第 ${job.attempt} 次）`;
     if (job.state === 'spacing') return '排队中，马上开始';
@@ -339,50 +627,476 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
     return `排队中，前面还有 ${job.position} 张`;
   }
 
-  function frame(inner) { return `<span class="myphone-pic-frame">${inner}</span>`; }
-  function fill(el, id, message, tag) {
+  function frame(inner, pic = null) {
+    const w = Number(pic?.width), h = Number(pic?.height);
+    const ratio = Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0 ? ` style="aspect-ratio:${Math.round(w)}/${Math.round(h)}"` : '';
+    return `<span class="myphone-pic-frame"${ratio}>${inner}</span>`;
+  }
+  const paidButtons = new WeakMap();
+  function fill(el, id, message, tag, {eager = false, pinScroll = false} = {}) {
     const record = stored(message, tag.hash), pic = shown(message, tag.hash), key = jobKey(id, tag), job = jobs.get(key);
     const s = settings(), folded = folds.get(id + ':' + tag.hash) ?? s.draw.fold;
     const state = job?.state || (pic ? 'done' : record?.removed ? 'removed' : 'idle');
     const waiting = state === 'generating' ? queueText(key) : '';
-    const signature = [state, pic?.url, pic?.count, folded, waiting, job?.message].join('|');
+    const inputs = state === 'idle' && s.draw.enabled && backend.drawReady() ? inputsFor(s,tag,message.mes,message) : null;
+    const plan = inputs ? storyReferences(message, tag, inputs) : noReferences;
+    const quote = inputs && !plan.pending ? backend.drawQuote?.(inputs.params, {refs:plan.refs}) : null;
+    const reason = state === 'idle' ? (!s.draw.enabled ? '正文出图没有开启' : !backend.drawReady() ? backend.drawMissing() : s.draw.mode === 'manual' ? '等待手动配图' : !s.draw.auto ? '自动出图已关闭' : s.draw.engine === 'gpt' ? '通用生图每张都要花钱' : quote?.free === false || quote?.paid ? '这张图预计会扣点' : quote?.free === null ? '当前连接无法确认免费额度' : '这张图没有自动生成') : '';
+    const paidSource = state === 'idle' && s.draw.enabled && s.draw.mode !== 'manual' && s.draw.auto && backend.drawReady() &&
+      (s.draw.engine === 'gpt' || quote?.free === false || quote?.free === null) ? storyDrawSource(s.draw) : '';
+    const refNote = plan.pending ? '正在读取角色参考图' : quote?.referenceAnlas ? `${plan.name} · 参考图额外 +${quote.referenceAnlas} Anlas` : '';
+    const signature = JSON.stringify([refNote, paidSource, state, pic?.url, pic?.count, pic?.width, pic?.height, folded, waiting, job?.message, reason]);
     if (el.dataset.myphoneRendered === signature) return;
-    el.dataset.myphoneRendered = signature;
-    el.dataset.state = state;
-    el.toggleAttribute('data-folded', state === 'done' && folded);
-    if (state === 'done' && folded) {
-      el.innerHTML = `<button type="button" class="myphone-pic-fold" data-myphone-pic-action="tap" aria-label="展开图片，双击放大查看"><span class="myphone-pic-fold-mark" aria-hidden="true">▸</span>图片已收起${pic.count > 1 ? ` · ${pic.count} 个版本` : ''} · 点一下展开</button>`;
-    } else if (state === 'done') {
-      el.innerHTML = frame(`<button type="button" class="myphone-pic-zoom" data-myphone-pic-action="tap" aria-label="点一下收起，双击放大查看${pic.count > 1 ? `（${pic.count} 个版本）` : ''}、参数和操作"><img src="${esc(pic.url)}" alt="${esc(tag.prompt)}" loading="lazy"></button>`);
-    } else if (state === 'removed') {
-      el.innerHTML = `<span class="myphone-pic-removed">图片已删除<button type="button" data-myphone-pic-action="draw">重新生成</button></span>`;
-    } else if (state === 'generating') {
-      // Redrawing keeps the current picture on screen with a small note over it.
-      el.innerHTML = pic
-        ? frame(`<button type="button" class="myphone-pic-zoom" data-myphone-pic-action="tap" aria-label="点一下收起，双击放大查看"><img src="${esc(pic.url)}" alt="${esc(tag.prompt)}" loading="lazy"></button><span class="myphone-pic-note">${esc(waiting)}<button type="button" data-myphone-pic-action="cancel">取消</button></span>`)
-        : frame(`<span class="myphone-pic-wait">${esc(waiting)}<br><button type="button" data-myphone-pic-action="cancel">取消</button></span>`);
-    } else if (state === 'error') {
-      el.innerHTML = frame(`<span class="myphone-pic-wait">${esc(job.message)}<br><button type="button" data-myphone-pic-action="draw">重试</button></span>`);
-    } else {
-      const reason = !s.draw.enabled ? '正文出图没有开启' : !backend.drawReady() ? backend.drawMissing() : !s.draw.auto ? '自动出图已关闭' : s.draw.engine === 'gpt' && s.draw.gpt.ask ? 'GPT 生图每张都要花钱，点了才画' : '这张图没有自动生成';
-      el.innerHTML = frame(`<span class="myphone-pic-wait">${reason}<br><button type="button" data-myphone-pic-action="draw">点击生成</button></span>`);
-    }
+    const apply = () => {
+      el.querySelector?.(':focus')?.blur?.();
+      el.dataset.myphoneRendered = signature;
+      el.dataset.state = state;
+      el.toggleAttribute('data-folded', state === 'done' && folded);
+      const w = Number(pic?.width), h = Number(pic?.height);
+      const dims = Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0 ? ` width="${Math.round(w)}" height="${Math.round(h)}"` : '';
+      const loadAttr = eager ? '' : ' loading="lazy"';
+      if (state === 'done' && folded) {
+        el.innerHTML = `<button type="button" class="myphone-pic-fold" data-myphone-pic-action="tap" aria-label="展开图片，双击放大查看"><span class="myphone-pic-fold-mark" aria-hidden="true">▸</span>图片已收起${pic.count > 1 ? ` · ${pic.count} 个版本` : ''} · 点一下展开</button>`;
+      } else if (state === 'done') {
+        el.innerHTML = frame(`<button type="button" class="myphone-pic-zoom" data-myphone-pic-action="tap" aria-label="点一下收起，双击放大查看${pic.count > 1 ? `（${pic.count} 个版本）` : ''}、参数和操作"><img src="${esc(pic.url)}" alt="${esc(tag.prompt)}"${dims}${loadAttr}></button>`, pic);
+      } else if (state === 'removed') {
+        el.innerHTML = `<span class="myphone-pic-removed">图片已删除<button type="button" data-myphone-pic-action="draw">重新生成</button></span>`;
+      } else if (state === 'generating') {
+        // Redrawing keeps the current picture on screen with a small note over it.
+        el.innerHTML = pic
+          ? frame(`<button type="button" class="myphone-pic-zoom" data-myphone-pic-action="tap" aria-label="点一下收起，双击放大查看"><img src="${esc(pic.url)}" alt="${esc(tag.prompt)}"${dims}${loadAttr}></button><span class="myphone-pic-note">${esc(waiting)}<button type="button" data-myphone-pic-action="cancel">取消</button></span>`, pic)
+          : frame(`<span class="myphone-pic-wait">${esc(waiting)}<br><button type="button" data-myphone-pic-action="cancel">取消</button></span>`);
+      } else if (state === 'error') {
+        el.innerHTML = frame(`<span class="myphone-pic-wait">${esc(job.message)}<br><button type="button" data-myphone-pic-action="draw">重试</button></span>`);
+      } else {
+        el.innerHTML = frame(`<span class="myphone-pic-wait">${esc([reason, refNote].filter(Boolean).join(' · '))}<br><button type="button" data-myphone-pic-action="draw">${paidSource ? '同意可能扣点并生成' : '点击生成'}</button></span>`);
+        if (paidSource) paidButtons.set(el.querySelector('button'), {source: paidSource, plan});
+      }
+    };
+    if (!pinScroll) { apply(); return; }
+    const scroller = findChatScroller(el.ownerDocument || globalThis.document, el);
+    const guard = preserveChatScroll(scroller, apply, {target: el});
+    if (state === 'done' && !folded) guard.watchImages(el);
   }
 
-  /** Fills every picture placeholder in the rendered chat. The tavern's sanitizer renames classes in messages
-   *  (myphone-pic becomes custom-myphone-pic), so placeholders are found by their data attributes. */
-  function decorate(currentMessage) {
-    for (const element of document.querySelectorAll('#chat .mes[mesid]')) {
-      const placeholders = element.querySelectorAll('[data-myphone-pic]');
-      if (!placeholders.length) continue;
-      const id = Number(element.getAttribute('mesid')), message = context().chat[id];
-      if (!message || !currentMessage(id)) continue;
-      const tags = parsePictures(message.mes);
-      for (const el of placeholders) {
-        if (el.dataset.myphoneToken !== marker) continue;
-        const tag = tags.find(t => t.hash === el.dataset.myphoneHash);
-        if (tag) fill(el, id, message, tag);
+  function makePicSpan(doc, tag) {
+    const span = doc.createElement('span');
+    span.className = 'myphone-pic';
+    span.dataset.myphonePic = String(tag.index);
+    span.dataset.myphoneHash = tag.hash;
+    span.dataset.myphoneToken = marker;
+    return span;
+  }
+
+  /**
+   * Non-destructively cleans up raw <i-img> tags, unexpanded PUA marks, or DOMPurify-stripped
+   * tagless picture blocks that leaked into .mes_text when a third-party optimizer/beautifier
+   * or legacy ST (<1.19) rendered raw text without our formatter hooks.
+   * Never touches <iframe> or calls updateMessageBlock.
+   */
+  function scrubLeakedPictureDom(mesText, tags, {externalOnly = false, passive = false, rawMessage = '', strictMatch = false} = {}) {
+    if (!mesText || !tags.length) return false;
+    const doc = mesText.ownerDocument || globalThis.document;
+    let scrubbed = false;
+    const inlineMounted = () => new Set(
+      [...mesText.querySelectorAll('[data-myphone-pic]')].filter(n => n.dataset?.myphoneToken === marker).map(n => n.dataset.myphoneHash)
+    );
+    const matchTag = (candidateText, used, fallbackIndex) => {
+      const parsed = parsePictures(candidateText)[0];
+      if (parsed) {
+        const exact = tags.find(t => t.hash === parsed.hash && !used.has(t.hash))
+          || tags.find(t => t.prompt === parsed.prompt && !used.has(t.hash));
+        if (exact) return exact;
       }
+      if (strictMatch) return null;
+      return tags[fallbackIndex] || tags.find(t => !used.has(t.hash)) || null;
+    };
+
+    // Pass A: browser-parsed raw <i-img> elements inside .mes_text.
+    const rawEls = [...mesText.querySelectorAll('i-img')].filter(el => !el.closest('pre,code,textarea,.TH-render,[data-myphone-pic]'));
+    if (rawEls.length) {
+      const used = inlineMounted();
+      rawEls.forEach((rawEl, idx) => {
+        const tag = matchTag(`<i-img>${rawEl.textContent || ''}</i-img>`, used, idx);
+        if (strictMatch && !tag) return;
+        if (!externalOnly && !passive && tag && !used.has(tag.hash)) {
+          used.add(tag.hash);
+          rawEl.replaceWith(makePicSpan(doc, tag));
+        } else {
+          rawEl.remove();
+        }
+        scrubbed = true;
+      });
+    }
+
+    // Pass B: text nodes with stray PUA marks or HTML-escaped <i-img>/<img> blocks.
+    const skipTag = el => !el || !!el.closest?.('script,style,pre,code,textarea,.TH-render,[data-myphone-pic]');
+    const textNodes = [];
+    if (typeof doc.createTreeWalker === 'function') {
+      const walker = doc.createTreeWalker(mesText, 4);
+      let node;
+      while ((node = walker.nextNode())) {
+        const val = node.nodeValue || '';
+        if (!val) continue;
+        if (val.includes('\uE010') || val.includes('\uE011') || /<(?:i-img|img)\b/i.test(val)) {
+          if (!skipTag(node.parentElement)) textNodes.push(node);
+        }
+      }
+    }
+    if (textNodes.length) {
+      const used = inlineMounted();
+      const byIndex = new Map(tags.map(t => [t.index, t]));
+      for (const tn of textNodes) {
+        if (!tn.isConnected) continue;
+        const val = tn.nodeValue || '';
+        if (val.includes('\uE010') || val.includes('\uE011')) {
+          if (externalOnly || passive) {
+            const cleaned = unmarkPictures(val);
+            if (cleaned !== val) { tn.nodeValue = cleaned; scrubbed = true; }
+          } else {
+            const frag = doc.createDocumentFragment();
+            let at = 0;
+            PIC_MARK_RE.lastIndex = 0;
+            let m;
+            while ((m = PIC_MARK_RE.exec(val))) {
+              if (m.index > at) frag.append(doc.createTextNode(unmarkPictures(val.slice(at, m.index))));
+              const tag = byIndex.get(m[1].charCodeAt(0) - 0xE900);
+              if (tag && !used.has(tag.hash)) {
+                used.add(tag.hash);
+                frag.append(makePicSpan(doc, tag));
+              }
+              at = m.index + m[0].length;
+            }
+            if (at < val.length) frag.append(doc.createTextNode(unmarkPictures(val.slice(at))));
+            tn.replaceWith(frag);
+            scrubbed = true;
+          }
+          continue;
+        }
+        const leaked = parsePictures(val);
+        if (!leaked.length) continue;
+        if (externalOnly || passive) {
+          let next = '', at = 0, changed = false;
+          for (const item of leaked) {
+            const matched = strictMatch ? matchTag(val.slice(item.start, item.end), used, item.index) : item;
+            if (strictMatch && !matched) continue;
+            next += val.slice(at, item.start); at = item.end; changed = true;
+          }
+          if (!changed) continue;
+          next += val.slice(at);
+          tn.nodeValue = next;
+          scrubbed = true;
+        } else {
+          const frag = doc.createDocumentFragment();
+          let at = 0, changed = false;
+          for (const item of leaked) {
+            const tag = matchTag(val.slice(item.start, item.end), used, item.index);
+            if (strictMatch && !tag) continue;
+            if (item.start > at) frag.append(doc.createTextNode(val.slice(at, item.start)));
+            if (tag && !used.has(tag.hash)) {
+              used.add(tag.hash);
+              frag.append(makePicSpan(doc, tag));
+            }
+            at = item.end;
+            changed = true;
+          }
+          if (!changed) continue;
+          if (at < val.length) frag.append(doc.createTextNode(val.slice(at)));
+          tn.replaceWith(frag);
+          scrubbed = true;
+        }
+      }
+    }
+
+    // Pass C: multi-line leaked <i-img>…</i-img> split by <br> inside a leaf <p>/<div>/<span>.
+    const leafCandidates = [...mesText.querySelectorAll('p,div,span')].filter(el => {
+      if (skipTag(el) || el.querySelector('iframe,pre,code,textarea,button,input,video,audio,canvas,.TH-render,[data-myphone-pic]')) return false;
+      const t = el.textContent || '';
+      return /<(?:i-img|img)\b/i.test(t) && !/\bsrc\s*=/i.test(t);
+    });
+    if (leafCandidates.length) {
+      const used = inlineMounted();
+      for (const el of leafCandidates) {
+        if (!el.isConnected) continue;
+        // Skip ancestor wrappers if a tighter child block already matched.
+        if (leafCandidates.some(other => other !== el && other.isConnected && el.contains(other))) continue;
+        const normalized = el.innerHTML.replace(/<br\s*\/?>/gi, '\n');
+        const leaked = parsePictures(normalized);
+        if (!leaked.length) continue;
+        let remainder = '', at = 0, changed = false;
+        const matched = [];
+        for (const item of leaked) {
+          const tag = matchTag(normalized.slice(item.start, item.end), used, item.index);
+          if (strictMatch && !tag) continue;
+          remainder += normalized.slice(at, item.start);
+          if (tag) matched.push(tag);
+          at = item.end;
+          changed = true;
+        }
+        if (!changed) continue;
+        remainder += normalized.slice(at);
+        const plainLeft = remainder.replace(/<[^>]+>/g, '').trim();
+        if (!plainLeft) {
+          if (!externalOnly && !passive && matched.length) {
+            const frag = doc.createDocumentFragment();
+            for (const tag of matched) {
+              if (!used.has(tag.hash)) { used.add(tag.hash); frag.append(makePicSpan(doc, tag)); }
+            }
+            if (frag.childNodes.length) el.replaceWith(frag); else el.remove();
+          } else {
+            el.remove();
+          }
+        } else {
+          el.innerHTML = remainder.replace(/\n/g, '<br>');
+          if (!externalOnly && !passive && matched.length) {
+            for (const tag of matched) {
+              if (!used.has(tag.hash)) { used.add(tag.hash); el.after(makePicSpan(doc, tag)); }
+            }
+          }
+        }
+        scrubbed = true;
+      }
+    }
+
+    // Pass D: DOMPurify-stripped tagless picture blocks (ST strips unknown <i-img> tags while keeping their inner
+    // text lines such as "画幅：竖 / 场景：... / 角色：..." inside <p>/<div> or across consecutive sibling <p>s).
+    const usedD = inlineMounted();
+    const normPicText = s => String(s || '')
+      .replace(/\r\n?/g, '\n')
+      .replace(/[\u200B-\u200D\uFEFF\uE000-\uF8FF]/g, '')
+      .replace(/[*_`~]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    const stripHtmlText = html => String(html || '')
+      .replace(/<br\s*\/?>/gi, '\n')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'");
+    const taglessTargets = tags
+      .filter(t => externalOnly || passive || !usedD.has(t.hash))
+      .map(tag => {
+        let body = typeof tag.body === 'string' ? tag.body : '';
+        if (!body && rawMessage && Number.isInteger(tag.start) && Number.isInteger(tag.end) && tag.end > tag.start) {
+          const seg = String(rawMessage).slice(tag.start, tag.end);
+          const inner = seg.replace(/^(?:<|&lt;)(?:i-img|img)\b[^<>]*(?:>|&gt;)/i, '').replace(/(?:<|&lt;)\/(?:i-img|img)\s*(?:>|&gt;)$/i, '').trim();
+          if (inner && inner !== seg.trim()) body = inner;
+        }
+        const norm = normPicText(body);
+        const structured = Boolean(tag.spec) || /(?:画幅|尺寸|场景|基础|描述|角色|人物)\s*[:：]/.test(body);
+        return norm.length >= (structured ? 10 : 24) ? {tag, norm} : null;
+      })
+      .filter(Boolean);
+
+    if (taglessTargets.length) {
+      const hasForbidden = el => !!el.querySelector?.('iframe,pre,code,textarea,button,input,video,audio,canvas,script,style,.TH-render,[data-myphone-pic]');
+      const isSimpleBlock = el => !skipTag(el) && !hasForbidden(el);
+      const blockNorm = el => normPicText(stripHtmlText(el.innerHTML));
+      const replaceOrDrop = (nodes, tag) => {
+        const first = nodes[0];
+        if (!externalOnly && !passive && !usedD.has(tag.hash)) {
+          usedD.add(tag.hash);
+          first.replaceWith(makePicSpan(doc, tag));
+        } else {
+          first.remove();
+        }
+        for (let i = 1; i < nodes.length; i++) nodes[i].remove();
+      };
+      for (const target of taglessTargets) {
+        const blocks = [...mesText.querySelectorAll('p,div,span,blockquote')].filter(isSimpleBlock);
+        let matched = false;
+        // D1: exact leaf block match (innermost matching block first).
+        const exactHits = blocks.filter(el => blockNorm(el) === target.norm);
+        for (const el of exactHits) {
+          if (!el.isConnected) continue;
+          if (exactHits.some(other => other !== el && other.isConnected && el.contains(other))) continue;
+          replaceOrDrop([el], target.tag);
+          scrubbed = true;
+          matched = true;
+          break;
+        }
+        if (matched) continue;
+
+        // D2: consecutive sibling blocks (e.g. blank lines inside <i-img> split by Showdown into multiple <p>s).
+        for (const el of blocks) {
+          if (!el.isConnected) continue;
+          const t0 = blockNorm(el);
+          if (!t0 || !target.norm.startsWith(t0)) continue;
+          const run = [el];
+          let joined = t0, cur = el.nextElementSibling, steps = 0;
+          while (cur && steps < 12 && joined.length < target.norm.length) {
+            steps++;
+            if (!isSimpleBlock(cur)) break;
+            const part = blockNorm(cur);
+            run.push(cur);
+            if (part) joined = joined + ' ' + part;
+            if (joined === target.norm) {
+              replaceOrDrop(run, target.tag);
+              scrubbed = true;
+              matched = true;
+              break;
+            }
+            if (!target.norm.startsWith(joined)) break;
+            cur = cur.nextElementSibling;
+          }
+          if (matched) break;
+        }
+        if (matched) continue;
+
+        // D3: prose + leaked tagless lines mixed inside the same <p>/<div> separated by <br>.
+        const mixedHits = blocks.filter(el =>
+          el.isConnected && !el.querySelector('p,div,blockquote,table,ul,ol') && blockNorm(el).includes(target.norm)
+        );
+        for (const el of mixedHits) {
+          if (!el.isConnected) continue;
+          if (mixedHits.some(other => other !== el && other.isConnected && el.contains(other))) continue;
+          const lines = el.innerHTML.split(/<br\s*\/?>|\r?\n/i);
+          let foundRange = null;
+          for (let i = 0; i < lines.length && !foundRange; i++) {
+            const firstNorm = normPicText(stripHtmlText(lines[i]));
+            if (!firstNorm || !target.norm.startsWith(firstNorm)) continue;
+            let acc = firstNorm;
+            if (acc === target.norm) { foundRange = [i, i]; break; }
+            for (let j = i + 1; j < lines.length; j++) {
+              const part = normPicText(stripHtmlText(lines[j]));
+              if (part) acc = acc + ' ' + part;
+              if (acc === target.norm) { foundRange = [i, j]; break; }
+              if (!target.norm.startsWith(acc)) break;
+            }
+          }
+          if (!foundRange) continue;
+          const [from, to] = foundRange;
+          const kept = [...lines.slice(0, from), ...lines.slice(to + 1)];
+          const keptPlain = normPicText(stripHtmlText(kept.join('\n')));
+          if (!keptPlain) {
+            replaceOrDrop([el], target.tag);
+          } else {
+            el.innerHTML = kept.join('<br>').replace(/^(?:<br>\s*)+|(?:<br>\s*)+$/gi, '');
+            if (!externalOnly && !passive && !usedD.has(target.tag.hash)) {
+              usedD.add(target.tag.hash);
+              if (from === 0) el.before(makePicSpan(doc, target.tag));
+              else el.after(makePicSpan(doc, target.tag));
+            }
+          }
+          scrubbed = true;
+          break;
+        }
+      }
+    }
+    return scrubbed;
+  }
+
+  /** Renders pictures that belong outside .mes_text (compatGallery mode or framed/iframe floors) cleanly below .mes_text. */
+  function syncExternalGallery(element, id, message, tags, {passive = false, forceAll = false, allowMissing = false} = {}) {
+    const existing = [...element.querySelectorAll('[data-myphone-owned="pic-gallery"]')].find(n => n.closest('.mes[mesid]') === element) || null;
+    const mesText = element.querySelector('.mes_text');
+    const inlineRoot = mesText || element;
+    const inlineHashes = new Set(
+      [...inlineRoot.querySelectorAll('[data-myphone-pic]')]
+        .filter(n => !n.closest?.('[data-myphone-owned="pic-gallery"]') && n.dataset?.myphoneToken === marker)
+        .map(n => n.dataset.myphoneHash)
+    );
+    const wanted = !tags.length ? [] : forceAll ? tags : allowMissing ? tags.filter(t => !inlineHashes.has(t.hash)) : [];
+    if (!wanted.length) {
+      existing?.remove();
+      return false;
+    }
+    const doc = element.ownerDocument || globalThis.document;
+    if (passive) {
+      const plainUrls = forceAll ? new Set() : new Set(
+        [...inlineRoot.querySelectorAll('img[data-myphone-plain]')]
+          .filter(n => !n.closest?.('[data-myphone-owned="pic-gallery"]'))
+          .map(n => n.getAttribute('src') || '')
+      );
+      const done = wanted.map(tag => ({tag, pic: shown(message, tag.hash)})).filter(x => x.pic?.url && !plainUrls.has(x.pic.url));
+      if (!done.length) { existing?.remove(); return false; }
+      const gallery = existing || doc.createElement('div');
+      gallery.className = 'myphone-pic-gallery';
+      gallery.dataset.myphoneOwned = 'pic-gallery';
+      gallery.dataset.myphoneToken = marker;
+      const sig = 'passive|' + done.map(x => `${x.tag.hash}:${x.pic.url}`).join(',');
+      if (gallery.dataset.myphoneGallery !== sig) {
+        gallery.dataset.myphoneGallery = sig;
+        gallery.innerHTML = done.map(({tag, pic}) => `<img data-myphone-plain src="${esc(pic.url)}" alt="${esc(tag.prompt)}" loading="lazy">`).join('');
+      }
+      if (!gallery.isConnected) { if (mesText?.parentElement) mesText.after(gallery); else element.append(gallery); }
+      return true;
+    }
+    const gallery = existing || doc.createElement('div');
+    gallery.className = 'myphone-pic-gallery';
+    gallery.dataset.myphoneOwned = 'pic-gallery';
+    gallery.dataset.myphoneToken = marker;
+    const sig = wanted.map(t => t.hash).join(',') + '|' + marker;
+    if (gallery.dataset.myphoneGallery !== sig) {
+      const byHash = new Map([...gallery.querySelectorAll(':scope > [data-myphone-pic]')].filter(n => n.dataset?.myphoneToken === marker).map(n => [n.dataset.myphoneHash, n]));
+      const nextNodes = wanted.map(tag => byHash.get(tag.hash) || makePicSpan(doc, tag));
+      gallery.replaceChildren(...nextNodes);
+      gallery.dataset.myphoneGallery = sig;
+    }
+    if (!gallery.isConnected) {
+      if (mesText?.parentElement) mesText.after(gallery);
+      else element.append(gallery);
+    }
+    for (const el of gallery.querySelectorAll('[data-myphone-pic]')) {
+      if (el.dataset.myphoneToken !== marker) continue;
+      const tag = wanted.find(t => t.hash === el.dataset.myphoneHash);
+      if (tag) fill(el, id, message, tag, {pinScroll: true});
+    }
+    return true;
+  }
+
+  /** Fills every picture placeholder in the rendered chat (scoped to `only` message IDs when provided).
+   *  The tavern's sanitizer renames classes in messages (myphone-pic becomes custom-myphone-pic), so placeholders are found by their data attributes. */
+  function decorate(currentMessage, only = null, {allowExternal = null, isEditing = null, isLive = null} = {}) {
+    const elements = only
+      ? [...only].map(id => document.querySelector(`#chat .mes[mesid="${id}"]`)).filter(Boolean)
+      : document.querySelectorAll('#chat .mes[mesid]');
+    const compatGallery = settings().draw?.compatGallery === true;
+    const passive = settings().general?.hideStoryWaves === true;
+    for (const element of elements) {
+      const id = Number(element.getAttribute('mesid')), message = context().chat[id];
+      const mesText = element.querySelector('.mes_text');
+      const hasGallery = !!element.querySelector('[data-myphone-owned="pic-gallery"]');
+      if (!message || !currentMessage(id)) {
+        if (hasGallery) element.querySelectorAll('[data-myphone-owned="pic-gallery"]').forEach(n => n.remove());
+        continue;
+      }
+      const drawEnabled = settings().draw?.enabled === true;
+      const allTags = messagePics(message);
+      const inlineRoot = mesText || element;
+      const inlinePlaceholders = [...inlineRoot.querySelectorAll('[data-myphone-pic]')].filter(el => !el.closest?.('[data-myphone-owned="pic-gallery"]'));
+      const mountedHashes = !drawEnabled && inlinePlaceholders.length
+        ? new Set(inlinePlaceholders.filter(el => el.dataset.myphoneToken === marker && el.dataset.myphoneHash).map(el => el.dataset.myphoneHash))
+        : null;
+      const tags = drawEnabled
+        ? allTags
+        : allTags.filter(t => t.tagName === 'i-img' || !!shown(message, t.hash) || mountedHashes?.has(t.hash));
+      if (!tags.length) {
+        if (hasGallery) element.querySelectorAll('[data-myphone-owned="pic-gallery"]').forEach(n => n.remove());
+        continue;
+      }
+      const allowExt = compatGallery || Boolean(allowExternal?.(id, element));
+      const canScrub = !isEditing?.(element) && !isLive?.(id, element);
+      const scrubbed = canScrub && mesText ? scrubLeakedPictureDom(mesText, tags, {externalOnly: allowExt, passive, rawMessage: message.mes, strictMatch: !drawEnabled}) : false;
+      if (!compatGallery && !passive) {
+        for (const el of inlinePlaceholders) {
+          if (el.dataset.myphoneToken !== marker) continue;
+          const tag = tags.find(t => t.hash === el.dataset.myphoneHash);
+          if (tag) fill(el, id, message, tag, {pinScroll: true});
+        }
+      }
+      // Avoid creating a duplicate external gallery while an inline stale placeholder is awaiting verified adoption,
+      // or while the reply is streaming / open in the editor. Otherwise any picture omitted by a third-party
+      // preset/script falls back cleanly to the floor's external gallery without touching .mes_text.
+      const awaitingAdopt = !compatGallery && inlinePlaceholders.some(el => el.dataset.myphoneToken !== marker);
+      syncExternalGallery(element, id, message, tags, {
+        passive,
+        forceAll: compatGallery,
+        allowMissing: !awaitingAdopt && canScrub && (allowExt || scrubbed || Boolean(mesText)),
+      });
     }
   }
 
@@ -410,10 +1124,46 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
       return;
     }
     if (first && !first.done) { clearTimeout(first.timer); toggle(first); }
-    const t = first = {key, id, message, tag, was: folds.get(key) ?? settings().draw.fold, at: Date.now(), rect: source.getBoundingClientRect?.(), done: false};
+    const t = first = {key, id, message, tag, source, was: folds.get(key) ?? settings().draw.fold, at: Date.now(), rect: source.getBoundingClientRect?.(), done: false};
     t.timer = setTimeout(() => toggle(t), DOUBLE_TAP);
   }
-  function toggle(t) { t.done = true; act(t.was ? 'unfold' : 'fold', t.id, t.message, t.tag); }
+  function toggle(t) { t.done = true; act(t.was ? 'unfold' : 'fold', t.id, t.message, t.tag, t.source); }
+  function findPicBox(id, hash, source = null) {
+    const direct = source?.closest?.('[data-myphone-pic]');
+    if (direct && direct.isConnected && direct.dataset.myphoneToken === marker && direct.dataset.myphoneHash === hash) return direct;
+    const mes = document.querySelector?.(`#chat .mes[mesid="${id}"]`);
+    if (!mes) return null;
+    for (const node of mes.querySelectorAll('[data-myphone-pic]')) {
+      if (node.dataset.myphoneToken === marker && node.dataset.myphoneHash === hash) return node;
+    }
+    return null;
+  }
+  function toggleFoldPinned(action, id, message, tag, source = null) {
+    const box = findPicBox(id, tag.hash, source);
+    const scroller = box?.closest?.('#chat') || document.querySelector?.('#chat');
+    const canPin = !!(box && scroller && typeof box.getBoundingClientRect === 'function' && typeof scroller.getBoundingClientRect === 'function');
+    const beforeTop = canPin ? box.getBoundingClientRect().top - scroller.getBoundingClientRect().top : null;
+    folds.set(id + ':' + tag.hash, action === 'fold');
+    if (!box) { scheduleRender([id]); return; }
+    fill(box, id, message, tag, {eager: action === 'unfold'});
+    if (!canPin) return;
+    // Keep the tapped picture anchored in the viewport: on fold from partway down a tall image, pull the collapsed
+    // pill cleanly to the top edge instead of letting it fly off-screen while the next floor slams into view.
+    const targetTop = action === 'fold' && beforeTop < 0 ? 12 : beforeTop;
+    const pin = () => {
+      if (!box.isConnected || !scroller.isConnected) return;
+      const delta = (box.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - targetTop;
+      if (Math.abs(delta) > 1) scroller.scrollTop = Math.max(0, scroller.scrollTop + delta);
+    };
+    pin();
+    const pinnedAt = scroller.scrollTop;
+    const img = action === 'unfold' ? box.querySelector('img') : null;
+    if (img && (!img.complete || !(Number(img.getAttribute('width')) > 0 && Number(img.getAttribute('height')) > 0))) {
+      img.addEventListener('load', () => {
+        if (Math.abs(scroller.scrollTop - pinnedAt) < 4) pin();
+      }, {once: true});
+    }
+  }
   /** A second tap that came after the picture already folded or unfolded, on the spot where it was tapped first. */
   function lateSecondTap(event) {
     const t = first, r = t?.rect, x = event.clientX, y = event.clientY;
@@ -421,35 +1171,104 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
     first = null;
     event.preventDefault();
     folds.set(t.key, t.was);
-    scheduleRender();
+    scheduleRender([t.id]);
     act('zoom', t.id, t.message, t.tag);
     return true;
   }
   function act(action, id, message, tag, source = null) {
     const pic = shown(message, tag.hash);
-    if (action === 'draw' || action === 'redo') generate(id, tag, {interactive: true});
+    if (action === 'draw' || action === 'redo') {
+      const approval = paidButtons.get(source), paidSource = approval?.source;
+      if (settings().draw.mode !== 'manual' && paidSource && paidSource === storyDrawSource(settings().draw) &&
+          approval.plan === storyReferences(message, tag, inputsFor(settings(), tag, message.mes, message))) {
+        const swipe = message.swipe_id;
+        const valid = () => {
+          const cur = context().chat[id];
+          return sameStoryMsg(cur, message) && cur.swipe_id === swipe && backend.drawReady() &&
+            settings().draw.mode !== 'manual' && storyDrawSource(settings().draw) === paidSource && parsePictures(cur.mes).some(t => t.hash === tag.hash);
+        };
+        generate(id, tag, {permission: 'paid', valid});
+      } else generate(id, tag, {interactive: true});
+    }
     if (action === 'cancel') backend.drawQueue?.cancel?.(jobKey(id, tag));
-    if (action === 'open') openDraw({...pictureInputs(settings(), tag, message.mes), tag: tag.prompt, seed: pic?.seed});
-    if (action === 'fold' || action === 'unfold') { folds.set(id + ':' + tag.hash, action === 'fold'); scheduleRender(); }
+    if (action === 'open') Promise.resolve(wardrobeReady?.()).catch(() => null).then(() => openDraw({...inputsFor(settings(), tag, message.mes, message), tag: tag.prompt, seed: pic?.seed}));
+    if (action === 'fold' || action === 'unfold') { toggleFoldPinned(action, id, message, tag, source); }
     if ((action === 'prev' || action === 'next') && pic) {
       keep(message, tag.hash, versionsOf(stored(message, tag.hash)), pic.index + (action === 'next' ? 1 : -1));
       saveSoon();
-      scheduleRender();
+      scheduleRender([id]);
     }
     if (action === 'zoom' && pic) {
+      let viewer; const swipe=message.swipe_id;
       const list = versionsOf(stored(message, tag.hash));
       // Paging in the viewer also changes which version the chat shows.
-      const pick = i => { if (i !== shown(message, tag.hash)?.index) { keep(message, tag.hash, list, i); saveSoon(); scheduleRender(); } };
-      Promise.all([viewerCode(), Promise.resolve(backend.favoritePhotoIds?.()).catch(() => null)]).then(([{openImageViewer}, ids]) => (hearts = new Set(ids || []), openImageViewer({doc: document, from: source?.querySelector?.('img') || source,
+      const pick = i => { if (i !== shown(message, tag.hash)?.index) { keep(message, tag.hash, list, i); saveSoon(); scheduleRender([id]); } };
+      const canSwitchStyle = () => (settings()?.draw?.styles?.length || 0) >= 2 && typeof backend.saveDraw === 'function';
+      const openStylePanel = async vctx => {
+        const {buildStylePicker} = await import('./host-style-picker.js');
+        const picker = buildStylePicker({
+          doc: document,
+          theme: 'viewer',
+          getDraw: () => settings()?.draw,
+          onPick: style => {
+            backend.saveDraw({activeStyle: style.id, randomStyle: false});
+            vctx.paintActions();
+            notice(`已切换画风：${style.name}`);
+            return true;
+          },
+          onRoll: style => {
+            backend.saveDraw({activeStyle: style.id, randomStyle: false});
+            vctx.paintActions();
+            notice(`随机抽到画风：${style.name}`);
+            return true;
+          },
+          onToggleRandom: on => {
+            backend.saveDraw({randomStyle: on});
+            vctx.paintActions();
+            notice(on ? '已开启：每次正文生图随机换画风' : '已关闭每次随机换画风');
+            return true;
+          },
+          onBack: () => vctx.back(),
+          onRedraw: () => { vctx.close(); act('redo', id, message, tag); },
+        });
+        vctx.showPanel(picker.el, picker.focus);
+      };
+      Promise.all([viewerCode(), Promise.resolve(backend.favoritePhotoIds?.()).catch(() => null)]).then(([{openImageViewer}, ids]) => (hearts = new Set(ids || []), viewer=openImageViewer({doc: document, from: source?.querySelector?.('img') || source,
         gallery: {items: list.map(v => ({src: v.url, alt: tag.prompt, info: pictureInfo(v, tag)})), index: pic.index, onIndex: pick},
         actions: [
           {label: i => list[i].photoId && hearts.has(list[i].photoId) ? '♥ 已收藏' : '♡ 收藏', run: i => toggleHeart(message, tag, list, i).then(() => false, error => { notice(error.message); return false; })},
           downloadAction(document, i => ({source: list[i].url, name: [(list[i].characters || []).join('、') || context()?.name2 || 'ST-iPhonie', list[i].seed].filter(v => v !== undefined && v !== '').join('_')}), notice),
-          {label: '重画', run: () => act('redo', id, message, tag)},
-          {label: '改提示词再画', run: () => rewrite(id, tag).then(ok => ok ? undefined : false, error => { notice(error.message); return false; })},
-          {label: '在绘图中打开', run: () => act('open', id, message, tag)},
-          {label: '收起', run: () => act('fold', id, message, tag)},
-          {label: '删除这版', danger: true, run: i => { pick(i); return remove(id, tag).then(done => done ? undefined : false); }}
+          {label: '重画', run: () => act('redo', id, message, tag)}
+        ],
+        moreActions: [
+          {group: '画面与画风', items: [
+            ...(canSwitchStyle() ? [{label: '切换画风', sub: () => settings()?.draw?.randomStyle ? '每次随机' : (activeStyle(settings().draw)?.name || ''), wide: true, run: (i, vctx) => openStylePanel(vctx).then(() => false, error => { notice(error.message); return false; })}] : []),
+            {label: '改提示词再画', run: () => rewrite(id, tag).then(ok => ok ? undefined : false, error => { notice(error.message); return false; })},
+            {label: '在绘图中打开', run: () => act('open', id, message, tag)}
+          ]},
+          {group: '管理', items: [
+            {label: '替换图片', run: () => replacePicture(storyPickerContext(document, notice), backend.api(), () => viewer.close(), async photoId => {
+              const photo = await backend.library.getPhoto(photoId);
+              if (!photo?.blob) throw Error('图片已不存在');
+              const url = await upload(photo.blob, 'myphone-app-' + Date.now());
+              if (context().chat[id] !== message || message.swipe_id !== swipe || !parsePictures(message.mes).some(t => t.hash === tag.hash)) {
+                await removeFile(url).catch(() => {});
+                throw Error('正文已变化，请重新打开插图');
+              }
+              const versions = [...versionsOf(stored(message, tag.hash)), {url, photoId, at: Date.now(), prompt: tag.prompt}];
+              const previous = stored(message, tag.hash);
+              keep(message, tag.hash, versions, versions.length - 1);
+              const changed = stored(message, tag.hash);
+              try { await context().saveChat(); }
+              catch (error) {
+                if (stored(message, tag.hash) === changed) message.extra.myphone_pics[tag.hash] = previous;
+                throw error;
+              }
+              scheduleRender([id]);
+            }).run()},
+            {label: '收起', run: () => act('fold', id, message, tag)},
+            {label: '删除这版', wide: true, center: true, danger: true, run: i => { pick(i); return remove(id, tag).then(done => done ? undefined : false, error => { notice(error.message); return false; }); }}
+          ]}
         ]}))).catch(error => notice(error.message));
     }
     if (action === 'delete') remove(id, tag).catch(error => notice(error.message));
@@ -458,7 +1277,9 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
   function pictureInfo(v, tag) {
     return [
       ['模型', NAI_MODEL_NAMES?.[v.model] || v.model],
+      ...(v.styleName ? [['画风', v.styleName]] : []),
       ['尺寸', v.width && v.height ? `${v.width} × ${v.height}` : ''],
+      ...(v.referenceRole ? [['参考角色', v.referenceRole]] : []),
       ['步数', v.steps],
       ['种子', v.seed],
       ['角色', v.characters ? (v.characters.length ? v.characters.join('、') : '没有补角色外貌') : ''],
@@ -493,16 +1314,18 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
       const segment = message.mes.slice(tag.start, tag.end), at = segment.indexOf(before);
       if (!before || at < 0) throw Error('没在正文里找到这张图的提示词');
       // In prompt="…" a double quote would end it; tags never need angle brackets.
-      const safe = tag.spec ? value.replace(/<\/?img\b/gi, '') : value.replace(/[<>]/g, '').replace(/"/g, /=\s*'/.test(segment.slice(0, at).slice(-12)) ? '"' : "'");
-      message.mes = message.mes.slice(0, tag.start) + segment.slice(0, at) + safe + segment.slice(at + before.length) + message.mes.slice(tag.end);
-      if (Array.isArray(message.swipes) && Number.isInteger(message.swipe_id) && message.swipes[message.swipe_id] != null) message.swipes[message.swipe_id] = message.mes;
-      fresh = parsePictures(message.mes).find(t => t.index === tag.index);
+      const delimiter = /\bprompt\s*=\s*(["'“])/i.exec(segment.slice(0, at))?.[1];
+      const safe = tag.spec ? value.replace(/<\/?(?:i-img|img)(?=[\s/>])/gi, '') : value.replace(/[<>]/g, '').replace(delimiter === "'" ? /'/g : delimiter === '“' ? /”/g : /"/g, delimiter === "'" ? '’' : "'");
+      const proposed = message.mes.slice(0, tag.start) + segment.slice(0, at) + safe + segment.slice(at + before.length) + message.mes.slice(tag.end);
+      fresh = parsePictures(proposed).find(t => t.index === tag.index);
       if (!fresh) throw Error('改完认不出这张图了，检查一下格式');
+      message.mes = proposed;
+      if (Array.isArray(message.swipes) && Number.isInteger(message.swipe_id) && message.swipes[message.swipe_id] != null) message.swipes[message.swipe_id] = proposed;
       const record = stored(message, tag.hash);
       if (record && fresh.hash !== tag.hash) { message.extra.myphone_pics[fresh.hash] = record; delete message.extra.myphone_pics[tag.hash]; }
       await context().saveChat();
       redrawMessage(id, message);
-      scheduleRender();
+      scheduleRender([id]);
     }
     generate(id, fresh, {interactive: true});
     return true;
@@ -510,12 +1333,13 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
   async function remove(id, tag) {
     const message = context().chat[id], pic = shown(message, tag.hash);
     const others = pic ? pic.count - 1 : 0;
-    if (!pic || !globalThis.confirm(`删除这张图？图片文件也会从酒馆删除。${others ? `这个标签还有 ${others} 个别的版本。` : '之后可以点“重新生成”再画。'}`)) return false;
+    if (!pic || !await storyPickerContext(document, notice).confirm('删除这张图？', `图片文件也会从酒馆删除。${others ? `这个标签还有 ${others} 个别的版本。` : '之后可以点“重新生成”再画。'}`)) return false;
+    if (context().chat[id] !== message || shown(message, tag.hash)?.url !== pic.url) return false;
     await removeFile(pic.url);
     const list = versionsOf(stored(message, tag.hash)).filter((_, i) => i !== pic.index);
     keep(message, tag.hash, list, pic.index - 1);
     await context().saveChat();
-    scheduleRender();
+    scheduleRender([id]);
     return true;
   }
   /** Pictures stored in the open chat, counting every version. */
@@ -567,6 +1391,55 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
     await ctx.saveChat();
     return {id, url};
   }
+  /** One selected scene, inserted only after its original paragraph and only in its original reply version. */
+  async function drawSelection({snap, text, end, context: nearby = ''}) {
+    const ctx=context(), message=ctx.chat[snap.id], chat=ctx.getCurrentChatId?.()??ctx.chatId;
+    const guard=backend.spaceGuard?.() || (()=>true);
+    const valid=()=>guard() && chat===snap.chat && (context().getCurrentChatId?.()??context().chatId)===chat && context().chat[snap.id]===message && message===snap.message && message?.mes===snap.raw && message?.swipe_id===snap.swipe;
+    if(!valid() || !text?.trim() || !Number.isInteger(end) || end<0 || end>snap.raw.length)throw Error('正文已经变化，请重新选择文字');
+    if(selectionJobs.has(message))throw Error('正在为这条回复的选段生图');
+    const old=parsePictures(snap.raw);
+    if(afterReplies.get(message)?.running || planning.has(snap.id) || old.some(t=>jobs.get(jobKey(snap.id,t))?.state==='generating'))throw Error('这条回复正在处理，请稍后再试');
+    selectionJobs.add(message);
+    try {
+      const source = storyDrawSource(settings().draw);
+      const withStoryRef = settings().draw.engine === 'nai' && settings().draw.storyNaiRef;
+      let permission = withStoryRef ? null : await allowed(true);
+      if (!withStoryRef && !permission) return;
+      if(!valid())throw Error('正文已经变化，请重新选择文字');
+      notice('正在为选中文字构思画面……');
+      const state=settings(), prompt=selectionRequest(state,{text,nearby,only:castNow()});
+      const reply=await backend.generateText(ctx,{use:'picture',prompt,plainText:true,trimNames:false,responseLength:promptLength(state)});
+      if(!valid())throw Error('正文已经变化，旧的选段任务已停止');
+      const block=selectionBlock(state,reply);
+      const addition='\n\n'+block+'\n', raw=snap.raw.slice(0,end)+addition+snap.raw.slice(end), tags=parsePictures(raw), tag=tags.find(t=>t.start===end+2);
+      if(!tag)throw Error('这次提示词无法作为正文图片保存');
+      const selSettings = settings(), chosen = chooseStyle(selSettings.draw);
+      const inputs = inputsFor(selSettings, tag, raw, message, chosen.override);
+      const plan = storyReferences(message, tag, inputs);
+      await plan.ready;
+      const current=()=>valid() && storyDrawSource(settings().draw)===source && (!plan.key || settings().draw.storyNaiRef);
+      if (!current()) return;
+      permission ??= await allowed(true, inputs.params, '', plan.refs);
+      if (!permission || !current()) return;
+      const result=await backend.generateImage({...inputs,refs:plan.refs,...(chosen.style?.name ? {styleName: chosen.style.name} : {}),valid:current,allowPaid:permission==='paid',name:'chat',key:'selection:'+snap.id+':'+end,label:'选段生图 · '+text.slice(0,24)});
+      if(!valid()){notice('正文已变化，生成的图片已保留在相册，没有插入旧位置');return;}
+      const url=await upload(result.blob,'myphone-app-'+Date.now());
+      if(!valid()){notice('正文已变化，生成的图片已保留在相册，没有插入旧位置');return;}
+      const previous=structuredClone(message.extra?.myphone_pics||{}),pics={...previous};
+      for(const t of old)delete pics[t.hash];
+      for(const t of old){const next=tags.find(n=>n.start===t.start+(t.start>=end?addition.length:0));if(next && previous[t.hash])pics[next.hash]=previous[t.hash];}
+      pics[tag.hash]={versions:[{url,photoId:result.photoId,seed:result.seed,width:result.params.width,height:result.params.height,model:result.params.model,prompt:tag.prompt,characters:inputs.names,referenceRole:plan.name,...(chosen.style?.name ? {styleName: chosen.style.name} : {}),at:Date.now()}],index:0};
+      message.mes=raw;message.extra??={};message.extra.myphone_pics=pics;
+      if(Array.isArray(message.swipes))message.swipes[message.swipe_id??0]=raw;
+      try{await context().saveChat();}catch(error){
+        if(context().chat[snap.id]===message && message.mes===raw){message.mes=snap.raw;message.extra.myphone_pics=previous;if(Array.isArray(message.swipes))message.swipes[snap.swipe??0]=snap.raw;}
+        throw Error('图片已保留在相册，但正文保存失败：'+error.message);
+      }
+      if(context().chat[snap.id]===message)redrawMessage(snap.id,message);
+      scheduleRender([snap.id]);
+    } finally {selectionJobs.delete(message);}
+  }
   async function suggestPrompt() {
     // The same text model as everything else in the phone (引擎 → 文字模型): the tavern's model without its story
     // preset, or the custom API. The tavern's quiet generation would carry the whole story preset, and with it a
@@ -608,9 +1481,9 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
     return {...result, tokens: used, budget: left};
   }
   /** 帮我写: a prompt line for what the user describes (a few words, Chinese is fine). */
-  async function writePrompt(idea, cast = []) {
+  async function writePrompt(idea, cast = [], {explicitCast = false, describedLook = ''} = {}) {
     if (!String(idea || '').trim()) throw Error('先说说想画什么');
-    const names = (Array.isArray(cast) ? cast : []).map(String).slice(0, 8), prompt = writeRequest(settings(), {idea, cast: names, only: castNow()});
+    const names = (Array.isArray(cast) ? cast : []).map(String).slice(0, 8), prompt = writeRequest(settings(), {idea, cast: names, only: explicitCast ? [] : castNow(), explicitCast, describedLook: String(describedLook || '').trim().slice(0, 1500)});
     const reply = await backend.generateText(context(), {use: 'picture', prompt, plainText: true, trimNames: false, responseLength: promptLength(settings())});
     const result = readSuggestion(settings(), reply);
     if (!result.prompt) throw Error('模型没有写出提示词，再试一次');
@@ -624,24 +1497,42 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
     const chat = context().chat;
     for (let id = chat.length - 1; id >= 0; id--) {
       const m = chat[id];
-      if (!m || m.is_user || m.is_system) continue;
+      if (!storyReply(m)) continue;
+      if (settings().draw.mode === 'manual') return drawMessage(id);
       const done = await planPictures(id, {force: true});
       if (done) { registerAppearances(context().chat[id]); if (settings().draw.auto) await autoPictures(id); }
       return done;
     }
     throw Error('聊天里还没有角色的回复');
   }
-  /** The newest reply from a character: voice its lines again (回复后单独配音), replacing the ones there. */
+  /** A reply from a character (给这层楼配音): voice its lines again with 回复后单独配音's request, replacing the ones there. */
+  async function voiceMessage(id) {
+    const current = context().chat[id], task = current && afterReplies.get(current);
+    if (task?.running) {
+      const selected = replyRevision(context, id, settings().narration, () => backend.closed ? null : backend.space);
+      const done = await task.promise.catch(() => null);
+      const now = selected?.current();
+      if (!now || (!selected.target() && !(done?.written && task.revision.current() === now && task.raw === now.mes))) throw Error('楼层内容已变化，请重新选择');
+      if (done?.voiced) return done.voiced;
+    }
+    const m = context().chat[id];
+    if (!storyReply(m)) throw Error('这层楼不是角色的回复');
+    if (!voice) throw Error('配音没有开');
+    const bundle = settings().general?.manualVoiceBundleAudio === true;
+    const wantSounds = !!audio?.soundsAvailable?.() && (bundle || !!audio?.soundsWanted?.()) && !parseSounds(m.mes).length;
+    const wantBgm = !!audio?.bgmAvailable?.() && (bundle || !!audio?.bgmWanted?.()) && !parseBgm(m.mes).length;
+    // Strip only the working text; the live reply stays intact until a valid answer is committed.
+    const {voiced, skipped} = await planReply(id, {voiced: true, pictured: false, sounded: wantSounds, bgmed: wantBgm, revoice: !!voice.has(m.mes)});
+    if (skipped) throw Error('楼层内容已变化，请重新选择');
+    return voiced;
+  }
+  /** The newest reply from a character: voice its lines again (设置 → 正文 → 正文语音 → 给最新回复配音). */
   async function voiceLatest() {
     const chat = context().chat;
     for (let id = chat.length - 1; id >= 0; id--) {
       const m = chat[id];
-      if (!m || m.is_user || m.is_system) continue;
-      if (!voice) throw Error('配音没有开');
-      const was = m.mes;
-      if (voice.has(m.mes)) m.mes = voice.strip(m.mes);
-      // The lines go back as they were when nothing new could be put in.
-      try { const {voiced} = await planReply(id, {voiced: true, pictured: false}); return voiced; } catch (error) { if (context().chat[id] === m) m.mes = was; throw error; }
+      if (!storyReply(m)) continue;
+      return voiceMessage(id);
     }
     throw Error('聊天里还没有角色的回复');
   }
@@ -650,12 +1541,36 @@ export function createPictureHost({context, redrawMessage = (id, message) => con
     const message = context().chat[id];
     if (!storyReply(message)) throw Error('找不到这层楼的回复');
     if (!backend.drawReady()) throw Error('请先在小手机的绘图 App 配好绘图接口');
-    if (!parsePictures(message.mes).length && !await planPictures(id)) return;
-    if (context().chat[id] !== message) return;
-    const tags = parsePictures(message.mes).filter(tag => !shown(message, tag.hash));
-    if (!tags.length) { notice('这层楼的图片已经生成'); return; }
-    const permission = await allowed(true); if (!permission) return;
-    for (const tag of tags) { if (context().chat[id] !== message) break; await generate(id, tag, {permission}); }
+    const swipe = message.swipe_id;
+    if (!parsePictures(message.mes).length && !await planPictures(id)) return false;
+    if (context().chat[id] !== message || message.swipe_id !== swipe) return false;
+    if (settings().draw.mode === 'manual') registerAppearances(message);
+    const raw = message.mes, draw = settings().draw, source = storyDrawSource(draw), useRef = !!draw.storyNaiRef;
+    const valid = () => context().chat[id] === message && message.swipe_id === swipe && message.mes === raw &&
+      storyDrawSource(settings().draw) === source && !!settings().draw.storyNaiRef === useRef;
+    const tags = parsePictures(raw).filter(tag => !shown(message, tag.hash));
+    if (!tags.length) { notice('这层楼的图片已经生成'); return false; }
+    await wardrobeReady?.().catch(() => null);
+    if (!valid()) return false;
+    const shots = [];
+    for (const tag of tags) {
+      const liveSettings = settings(), chosen = chooseStyle(liveSettings.draw);
+      const inputs = inputsFor(liveSettings, tag, raw, message, chosen.override), plan = storyReferences(message, tag, inputs);
+      await plan.ready;
+      if (!valid()) return false;
+      shots.push({tag, inputs, plan, style: chosen.style});
+    }
+    if (draw.engine === 'nai') try { await backend.naiSubscription(); } catch { /* unknown cost also needs consent */ }
+    if (!valid()) return false;
+    const quotes = shots.map(({inputs, plan}) => backend.drawQuote(inputs.params, {refs:plan.refs}));
+    const paid = quotes.filter(q => q.free !== true || q.paid).length;
+    const refCost = quotes.reduce((total, q) => total + (q.referenceAnlas || 0), 0);
+    if (paid && !globalThis.confirm(`共生成 ${shots.length} 张，其中 ${paid} 张可能扣费。${refCost ? '参考图合计额外 +' + refCost + ' Anlas。' : ''}确定生成吗？`)) return false;
+    for (const [i, {tag}] of shots.entries()) {
+      if (!valid()) break;
+      await generate(id, tag, {permission:quotes[i].free === true && !quotes[i].paid ? 'free' : 'paid', valid, prepared:shots[i]});
+    }
+    return true;
   }
-  return {drawFor, tagText, drawMessage, decorate, click, autoPictures, planPictures, planLatest, voiceLatest, registerAppearances, recentMessages, insertImage, suggestPrompt, writePrompt, subscriptionLabel, pictureStats, clearPictures};
+  return {drawFor, tagText, drawSelection, drawMessage, prepareReply, decorate, click, autoPictures, planPictures, planLatest, voiceLatest, voiceMessage, registerAppearances, recentMessages, insertImage, suggestPrompt, writePrompt, subscriptionLabel, pictureStats, clearPictures};
 }

@@ -3,6 +3,7 @@
 // opacity on the side with undo and redo, the picture in the middle (ui/paint/stage.js does the touching).
 // Works are kept as they change (ui/paint/store.js); 存到相册 puts a flat copy in the album.
 import {createView, esc, btn, help, menu, empty} from './common.js';
+import {icon} from './icons.js';
 import {saveFile} from '../download.js';
 import {allBrushes, userBrushes, saveUserBrushes, cleanBrush, BRUSHES, FIELDS, tipMask, coloredTip} from './paint/brushes.js';
 import {importBrushFile} from './paint/brush-import.js';
@@ -12,6 +13,7 @@ import {layersPanel} from './paint/layers-panel.js';
 import {createStage} from './paint/stage.js';
 import {paintStore} from './paint/store.js';
 import {hsvToRgb, rgbToHsv, rgbToHex, hexToRgb, colorWheel} from './paint/color.js';
+import {loadImage} from './draw-images.js';
 
 const SIZES = [['portrait', '竖向', 1200, 1600], ['square', '方形', 1500, 1500], ['landscape', '横向', 1600, 1200], ['phone', '手机壁纸', 1080, 1920]];
 const TOOLS_KEY = 'myphone-app-paint-tools';
@@ -33,25 +35,27 @@ const stamp = at => new Date(at).toLocaleString('zh-CN', {hour12: false, month: 
 const toSlider = px => Math.round(Math.sqrt((px - 1) / 399) * 1000);
 const fromSlider = v => Math.max(1, Math.round(1 + 399 * (v / 1000) ** 2));
 // A phone in the tavern is the whole screen already; 全屏 is for the floating phone on a computer or a tablet.
-const PHONE_SCREEN = '(pointer: coarse) and (max-width: 540px), (max-width: 360px)';
+const PHONE_SCREEN = '(pointer: coarse) and (max-width: 540px), (max-width: 360px), (pointer: coarse) and (max-height: 540px) and (orientation: landscape), (max-height: 440px) and (orientation: landscape)';
 
 /** 对称辅助's choices: [kind, name, note]. */
 const SYMMETRY = [['', '关闭', '只画一处'], ['v', '左右对称', '沿竖直的中线对称'], ['h', '上下对称', '沿水平的中线对称'], ['quad', '四向对称', '左右和上下一起'], ['radial', '径向对称', '绕中心转六份，像万花筒']];
 
 export function paintApp(ctx) {
   const v = createView(ctx, 'paint'), store = paintStore(ctx.win), keys = new ctx.win.AbortController();
-  let mode = 'gallery', pic = null, work = null, stage = null, saving = null, saveTimer = 0, savedAt = 0, full = false, thumbs = [];
+  let mode = 'gallery', pic = null, work = null, stage = null, saving = null, saveTimer = 0, savedAt = 0, full = false, thumbs = [], adjustment = null;
+  let sendBase = null, sendingBase = false, clonePoint = null;
   const dropThumbs = () => { for (const url of thumbs) ctx.win.URL.revokeObjectURL(url); thumbs = []; };
   // The tools: which brush each of 画画 and 橡皮 uses, at what size and opacity; the colour and the ones used before.
   const tools = (() => { try { return JSON.parse(ctx.win.localStorage.getItem(TOOLS_KEY) || 'null') || {}; } catch { return {}; } })();
   tools.kind ||= 'brush'; tools.color ||= '#2b2b3a'; tools.recent ||= [];
   tools.brush ||= {id: 'ink', size: 10, opacity: 1}; tools.eraser ||= {id: 'round', size: 40, opacity: 1}; tools.smudge ||= {id: 'soft', size: 40, opacity: .6};
+  tools.clone ||= {id: 'soft', size: 32, opacity: 1};
   tools.shape ||= 'rect'; tools.fill ||= {threshold: .12, sample: 'layer'};
   let hsv = rgbToHsv(hexToRgb(tools.color) || [0, 0, 0]);
   const keepTools = () => { try { ctx.win.localStorage.setItem(TOOLS_KEY, JSON.stringify(tools)); } catch { /* this visit only */ } };
   const brushOf = id => allBrushes(ctx.win).find(b => b.id === id) || BRUSHES[1];
   // The size and opacity on the side: the brush's, the smudge's or the eraser's (the others use the brush's).
-  const current = () => tools[['eraser', 'smudge'].includes(tools.kind) ? tools.kind : 'brush'];
+  const current = () => tools[['eraser', 'smudge', 'clone'].includes(tools.kind) ? tools.kind : 'brush'];
   const kindOf = k => ['eraser', 'smudge'].includes(k) ? k : 'brush';
 
   // ---------- 作品 ----------
@@ -60,10 +64,9 @@ export function paintApp(ctx) {
     let works = [];
     try { works = await store.list(); } catch (error) { ctx.notify(error.message, {error: true}); }
     if (mode !== 'gallery' || v.disposed) return;
-    v.draw(`<header class="page-heading"><div><span class="eyebrow">Paint</span><h1><span>画画</span></h1></div><div class="heading-actions">${btn('paint-new', '＋ 新画布', 'chip-button')}</div></header>`
+    v.draw(`<header class="page-heading"><div><span class="eyebrow">Paint</span><h1><span>画画</span></h1></div><div class="heading-actions">${help('作品存在这个浏览器里，备份和「保存到酒馆」都会带上。两指捏合缩放、旋转，两指点一下撤销、三指点一下重做；按住不动取色。')}${btn('paint-new', '＋ 新画布', 'chip-button')}</div></header>`
       + (works.length ? `<div class="paint-works">${works.map(w => `<div class="paint-work"><button type="button" class="paint-thumb" data-work="${esc(w.id)}" aria-label="打开 ${esc(w.name)}"><img data-thumb="${esc(w.id)}" alt=""></button><span class="paint-work-name"><strong>${esc(w.name)}</strong><small>${w.width}×${w.height} · ${esc(stamp(w.updatedAt))}</small></span>${btn('work-more', I.more, 'icon-button', `data-id="${esc(w.id)}" aria-label="${esc(w.name)} 的选项"`)}</div>`).join('')}</div>`
-        : empty('还没有作品', '点右上角「新画布」开始画。手机上用手指画，电脑上可以接数位板，笔的压力会让线条有粗细。', 'draw'))
-      + '<p class="hint">作品存在这个浏览器里，备份和「保存到酒馆」都会带上。两指捏合缩放、旋转，两指点一下撤销、三指点一下重做；按住不动取色。</p>');
+        : empty('还没有作品', '点右上角「新画布」开始画。手机上用手指画，电脑上可以接数位板，笔的压力会让线条有粗细。', 'paint')));
     dropThumbs();
     for (const img of v.root.querySelectorAll('[data-thumb]')) { const w = works.find(x => x.id === img.dataset.thumb); if (w?.thumb) { img.src = ctx.win.URL.createObjectURL(w.thumb); thumbs.push(img.src); } }
   }
@@ -80,12 +83,26 @@ export function paintApp(ctx) {
       save();
     });
   }
+  async function loadLayers(w) {
+    if (!w) throw Error('这幅作品已经不在了');
+    const layers = [];
+    try {
+      for (const layer of w.layers || []) layers.push({...layer, image: layer.blob ? await ctx.win.createImageBitmap(layer.blob) : null});
+      return layers;
+    } catch {
+      for (const layer of layers) layer.image?.close?.();
+      throw Error('有图层没能打开，原作品已保留。请稍后重试。');
+    }
+  }
   async function openWork(id) {
     const w = await store.get(id);
     if (!w) { ctx.notify('这幅作品已经不在了'); return renderGallery(); }
-    const layers = await Promise.all((w.layers || []).map(async l => ({...l, image: l.blob ? await ctx.win.createImageBitmap(l.blob).catch(() => null) : null})));
+    let layers;
+    try { layers = await loadLayers(w); }
+    catch (error) { ctx.notify(error.message, {error: true}); return; }
     work = {id: w.id, name: w.name, createdAt: w.createdAt || w.updatedAt};
-    openEditor(createPicture(ctx.doc, {width: w.width, height: w.height, background: w.background, showBackground: w.showBackground !== false, layers: layers.length ? layers : null, active: w.active, groups: w.groups || []}));
+    try { openEditor(createPicture(ctx.doc, {width: w.width, height: w.height, background: w.background, showBackground: w.showBackground !== false, layers: layers.length ? layers : null, active: w.active, groups: w.groups || []})); }
+    finally { for (const l of layers) l.image?.close?.(); }
     savedAt = pic.changed;
   }
   async function workMenu(id) {
@@ -94,28 +111,47 @@ export function paintApp(ctx) {
     const pickd = await menu(ctx, w.name, [{key: 'rename', icon: 'edit', label: '重命名'}, {key: 'album', icon: 'image', label: '存到相册'}, {key: 'delete', icon: 'trash', label: '删除', danger: true}]);
     if (pickd === 'rename') {
       const d = ctx.dialog('作品名字', `<div class="field"><input data-field="work-name" maxlength="40" value="${esc(w.name)}"></div><div class="actions">${btn('work-name-save', '保存', 'primary')}</div>`);
-      d.body.addEventListener('click', async e => { if (!e.target.closest('[data-action=work-name-save]')) return; const name = d.body.querySelector('[data-field=work-name]').value.trim() || w.name; d.close(); await store.rename(id, name); renderGallery(); });
+      d.body.addEventListener('click', async e => { if (!e.target.closest('[data-action=work-name-save]')) return; const name = d.body.querySelector('[data-field=work-name]').value.trim() || w.name; d.close(); await store.rename(id, name); ctx.api.paintChanged?.(); renderGallery(); });
     }
-    if (pickd === 'album') { const full = await store.get(id); const layers = await Promise.all(full.layers.map(async l => ({...l, image: l.blob ? await ctx.win.createImageBitmap(l.blob) : null}))); await toAlbum(createPicture(ctx.doc, {...full, layers}), full.name); }
+    if (pickd === 'album') {
+      const full = await store.get(id); let layers;
+      try {
+        layers = await loadLayers(full);
+        await toAlbum(createPicture(ctx.doc, {...full, layers: layers.length ? layers : null}), full.name);
+      } catch (error) { ctx.notify(error.message, {error: true}); }
+      finally { for (const layer of layers || []) layer.image?.close?.(); }
+    }
     if (pickd === 'delete' && await ctx.confirm('删除这幅作品？', '删掉就找不回来了（存到相册的那份还在）。')) { await store.remove(id); ctx.api.paintChanged?.([id]); renderGallery(); }
   }
 
   // ---------- 保存 ----------
-  const blobOf = canvas => new Promise(resolve => canvas.toBlob ? canvas.toBlob(b => resolve(b), 'image/png') : resolve(null));
+  const blobOf = canvas => new Promise((resolve, reject) => {
+    if (!canvas.toBlob) { reject(Error('这个浏览器做不出图片')); return; }
+    canvas.toBlob(b => b ? resolve(b) : reject(Error('图片编码失败，原作品已保留')), 'image/png');
+  });
   /** Keeps the work as it is (layers and a small picture for the list); once at a time, only when it changed. */
   function save() {
     if (!pic || !work || savedAt === pic.changed || pic.float) return saving || Promise.resolve();
-    const p = pic, at = p.changed, w = work;
-    saving = (saving || Promise.resolve()).then(async () => {
-      const groups = (p.groups || []).map(g=>({...g}));
-      const layers = await Promise.all(p.layers.map(async l => ({...layerInfo(l), blob: await blobOf(l.canvas)})));
-      const flat = flatten(p), s = Math.min(1, 360 / Math.max(p.width, p.height)), t = ctx.doc.createElement('canvas');
+    const p = pic, w = work;
+    const task = (saving || Promise.resolve()).then(async () => {
+      const at = p.changed;
+      if (pic === p && savedAt === at) return;
+      // Freeze all layer pixels before the first encoder yields. Adjustment previews are not committed pixels.
+      const snapshot = {...p, layers: p.layers.map(l => {
+        const canvas = ctx.doc.createElement('canvas'); canvas.width = p.width; canvas.height = p.height;
+        const source = adjustment?.pic === p && adjustment.a.layer === l ? adjustment.a.copy : l.canvas;
+        canvas.getContext('2d')?.drawImage(source, 0, 0);
+        return {...l, canvas};
+      }), groups: (p.groups || []).map(g=>({...g}))};
+      const flat = flatten(snapshot), s = Math.min(1, 360 / Math.max(p.width, p.height)), t = ctx.doc.createElement('canvas');
       t.width = Math.round(p.width * s); t.height = Math.round(p.height * s);
       t.getContext('2d')?.drawImage(flat, 0, 0, t.width, t.height);
-      await store.put({id: w.id, name: w.name, width: p.width, height: p.height, background: p.background, showBackground: p.showBackground, active: p.active, createdAt: w.createdAt, updatedAt: Date.now(), thumb: await blobOf(t), layers, groups});
+      const layers = await Promise.all(snapshot.layers.map(async l => ({...layerInfo(l), blob: await blobOf(l.canvas)})));
+      await store.put({id: w.id, name: w.name, width: p.width, height: p.height, background: snapshot.background, showBackground: snapshot.showBackground, active: snapshot.active, createdAt: w.createdAt, updatedAt: Date.now(), thumb: await blobOf(t), layers, groups: snapshot.groups});
       ctx.api.paintChanged?.();
       if (pic === p) savedAt = at;
-    }).catch(error => ctx.notify('作品没存上：' + error.message, {error: true})).finally(() => { saving = null; });
+    }).catch(error => ctx.notify('作品没存上：' + error.message, {error: true})).finally(() => { if (saving === task) saving = null; });
+    saving = task;
     return saving;
   }
   const saveSoon = () => { ctx.win.clearTimeout(saveTimer); saveTimer = ctx.win.setTimeout(save, 1500); };
@@ -127,12 +163,40 @@ export function paintApp(ctx) {
   }
 
   // ---------- 画布 ----------
+  v.paintBase = async ({base, pose, width, height}, done) => {
+    const layers = [];
+    for (const [blob, name] of [[base, '绘图底图'], [pose, '3D 姿势']]) {
+      if (blob) layers.push({image: await loadImage(ctx.win, blob), name, locked: name === '绘图底图'});
+    }
+    await save();
+    if (v.disposed || !ctx.visible('paint')) return;
+    work = null;
+    sendBase = done;
+    openEditor(createPicture(ctx.doc, {width, height, showBackground: !layers.length, layers: [...layers, {name: '手绘'}]}));
+  };
+  async function endBase(use) {
+    if (!sendBase || sendingBase) return;
+    sendingBase = true;
+    try {
+      if (use && pic.float) commitTransform(pic);
+      const blob = use ? await blobOf(flatten(pic)) : null, done = sendBase;
+      sendBase = null;
+      setFull(false);
+      closeEditor();
+      pic = null;
+      renderGallery();
+      await done(blob);
+    } catch (error) { ctx.notify(error.message, {error: true}); }
+    finally { sendingBase = false; }
+  }
   function openEditor(p) {
     closeEditor();
+    clonePoint = null;
+    if (tools.kind === 'transform' && !p.float) { tools.kind = 'brush'; keepTools(); }
     pic = p; mode = 'edit'; v.root.dataset.mode = 'edit';
     v.draw(`<div class="paint-edit">
       <div class="paint-top">
-        ${btn('paint-gallery', '作品', 'paint-text')}${btn('paint-actions', I.more, 'paint-tool', 'aria-label="更多：选区、变形、全屏……"')}
+        ${sendBase ? btn('paint-gallery', icon('back'), 'paint-tool', 'aria-label="返回绘图"') : btn('paint-gallery', '作品', 'paint-text')}${btn('paint-actions', I.more, 'paint-tool', 'aria-label="更多：选区、变形、全屏……"')}
         <span class="grow"></span>
         ${btn('tool-brush', I.brush, 'paint-tool', 'aria-label="画笔（再点一下选笔刷）"')}${btn('tool-smudge', I.smudge, 'paint-tool', 'aria-label="涂抹（再点一下选笔刷）"')}${btn('tool-eraser', I.eraser, 'paint-tool', 'aria-label="橡皮（再点一下选笔刷）"')}${btn('paint-layers', I.layers, 'paint-tool', 'aria-label="图层"')}
         <button type="button" class="paint-swatch" data-action="paint-color" aria-label="颜色（拖到画上就是油漆桶）"></button>
@@ -147,10 +211,12 @@ export function paintApp(ctx) {
         </div>
       </div>
       <div class="paint-bar" data-paint-bar hidden></div>
+      ${sendBase ? `<div class="paint-base-footer">${btn('paint-send-base', icon('check') + '用作绘图底图', 'primary')}</div>` : ''}
     </div>`);
     stage = createStage({doc: ctx.doc, win: ctx.win, host: v.root.querySelector('[data-paint-stage]'), pic,
-      tool: () => ({kind: tools.kind, brush: brushOf(current().id), size: current().size, opacity: current().opacity, color: tools.color, shape: tools.shape}),
+      tool: () => ({kind: tools.kind, brush: brushOf(current().id), size: current().size, opacity: current().opacity, color: tools.color, shape: tools.shape, clone: clonePoint}),
       picked: color => setColor(color, {keep: false}),
+      clonePicked: point => { if (point.x >= 0 && point.y >= 0 && point.x < pic.width && point.y < pic.height) { clonePoint = point; syncBar(); } },
       stroked: ({quiet = false} = {}) => { if (!quiet) saveSoon(); syncSide(); },
       filled: at => fillAt(at),
       selected: points => { if (!setSelection(pic, points)) ctx.notify('框小了一点，没选上'); stage.render(); syncBar(); },
@@ -167,7 +233,7 @@ export function paintApp(ctx) {
   function syncTools() {
     for (const k of ['brush', 'smudge', 'eraser', 'pick']) v.root.querySelector(`[data-action=tool-${k}]`)?.setAttribute('aria-pressed', String(tools.kind === k));
     // 选区 and 变形 live in ⋯: it shows when one of them is in use.
-    v.root.querySelector('[data-action=paint-actions]')?.setAttribute('aria-pressed', String(['select', 'transform'].includes(tools.kind)));
+    v.root.querySelector('[data-action=paint-actions]')?.setAttribute('aria-pressed', String(['select', 'transform', 'clone'].includes(tools.kind)));
     const pickBtn = v.root.querySelector('.paint-pick');
     if (pickBtn) pickBtn.style.background = tools.color;
     syncBar();
@@ -176,7 +242,7 @@ export function paintApp(ctx) {
     syncSide();
   }
   function syncSide() {
-    const t = current(), off = !['brush', 'eraser', 'smudge'].includes(tools.kind), lasso = !off && tools.kind !== 'smudge' && !!brushOf(t.id).lasso;
+    const t = current(), off = !['brush', 'eraser', 'smudge', 'clone'].includes(tools.kind), lasso = !off && tools.kind !== 'smudge' && !!brushOf(t.id).lasso;
     for (const el of v.root.querySelectorAll('.paint-vslider')) {
       const size = el.dataset.paint === 'size';
       el.style.setProperty('--v', String(size ? toSlider(t.size) / 1000 : t.opacity));
@@ -200,7 +266,7 @@ export function paintApp(ctx) {
     if (undo(pic)) { stage.render(); syncSide(); saveSoon(); }
   }
   function doRedo() { if (pic && !stage?.busy && !pic.float && redo(pic)) { stage.render(); syncSide(); saveSoon(); } }
-  async function leaveEditor() { if (pic?.float) commitTransform(pic); setFull(false); closeEditor(); await save(); pic = null; work = null; renderGallery(); }
+  async function leaveEditor() { if (pic?.float) commitTransform(pic); if (tools.kind === 'transform') { tools.kind = 'brush'; keepTools(); } setFull(false); closeEditor(); await save(); pic = null; work = null; renderGallery(); }
   // ---------- 全屏 ----------
   function canFull() { let float = false; try { float = !!ctx.api.panelFloating?.(); } catch { /* outside the tavern */ } return float || !ctx.win.matchMedia?.(PHONE_SCREEN).matches; }
   /** The picture fills the whole window (the tavern's too), without the phone around it; again to go back. */
@@ -240,6 +306,12 @@ export function paintApp(ctx) {
     }
     if (tools.kind === 'transform' && pic?.float) {
       bar.innerHTML = btn('tf-flip-x', '水平翻转', 'chip-button') + btn('tf-flip-y', '垂直翻转', 'chip-button') + btn('tf-reset', '复原', 'chip-button') + btn('tf-cancel', '取消', 'chip-button') + btn('tf-done', '完成', 'primary');
+      bar.hidden = false; return;
+    }
+    if (tools.kind === 'clone') {
+      bar.innerHTML = clonePoint ? btn('clone-pick', '重选取样点', 'chip-button') : '<small>先点一下要复制的位置</small>';
+      bar.innerHTML += btn('sel-done', '完成', 'chip-button');
+      if (sel) bar.innerHTML += btn('sel-none', '取消选择', 'chip-button');
       bar.hidden = false; return;
     }
     // A selection made earlier still holds the strokes in it: the way out stays in sight with any tool.
@@ -321,6 +393,11 @@ export function paintApp(ctx) {
     const mask = tipMask(ctx.doc, brush);
     if (mask.ready) draw(); else mask.onready = draw;
   }
+  function keepBrushes(list) {
+    if (saveUserBrushes(ctx.win, list)) return true;
+    ctx.notify('这个浏览器存不下笔刷了，请先释放存储空间再试；本次调整还没有保存', {error: true});
+    return false;
+  }
   function brushSheet(kind) {
     const d = ctx.dialog(kind === 'eraser' ? '橡皮用的笔刷' : kind === 'smudge' ? '涂抹用的笔刷' : '笔刷库', '');
     // Groups down the left, the chosen group's brushes on the right, as on Procreate. 柳叶笔 fills, so it cannot smudge.
@@ -346,7 +423,7 @@ export function paintApp(ctx) {
       if (group) ctx.win.Promise.resolve(ctx.confirm(`删除「${group}」这组笔刷？`, '画好的画不受影响。')).then(ok => {
         if (!ok) return brushSheet(kind);
         const gone = new Set(userBrushes(ctx.win).filter(b => b.group === group).map(b => b.id));
-        saveUserBrushes(ctx.win, userBrushes(ctx.win).filter(b => !gone.has(b.id)));
+        if (!keepBrushes(userBrushes(ctx.win).filter(b => !gone.has(b.id)))) return brushSheet(kind);
         for (const t of [tools.brush, tools.eraser, tools.smudge]) if (gone.has(t.id)) t.id = 'round';
         keepTools(); brushSheet(kind);
       });
@@ -365,9 +442,9 @@ export function paintApp(ctx) {
     });
   }
   /** 笔刷工作室: every setting of a brush, with a stroke to try it on; built-in ones can go back to how they were. */
-  function studio(id, kind) {
+  function studio(id, kind, draft = null) {
     const base = brushOf(id), built = BRUSHES.find(b => b.id === id);
-    let b = {taper: 0, ...base};
+    let b = {taper: 0, ...base, ...draft};
     const d = ctx.dialog(`调整「${base.name}」`, `<canvas class="paint-studio-preview" width="300" height="70" data-studio-preview></canvas>
       <div class="field"><span>名字</span><input data-studio="name" maxlength="30" value="${esc(b.name)}"></div>
       ${FIELDS.filter(([k]) => !base.lasso || k === 'opacity').map(([k, label, min, max, step]) => `<div class="field"><div class="meter-label"><span>${label}</span><output data-out="${k}">${k === 'size' ? Math.round(b[k]) : Math.round(b[k] * 100) + '%'}</output></div><input class="slider" type="range" data-studio="${k}" min="${min}" max="${max}" step="${step}" value="${b[k]}"></div>`).join('')}
@@ -386,9 +463,15 @@ export function paintApp(ctx) {
     d.body.addEventListener('click', async e => {
       const a = e.target.closest('[data-action]')?.dataset.action;
       const others = userBrushes(ctx.win).filter(x => x.id !== id);
-      if (a === 'studio-save') { saveUserBrushes(ctx.win, [...others, cleanBrush(b)]); d.close(); ctx.notify('笔刷已保存'); brushSheet(kind); }
-      if (a === 'studio-reset') { saveUserBrushes(ctx.win, others); d.close(); ctx.notify('已恢复默认'); brushSheet(kind); }
-      if (a === 'studio-delete' && await ctx.confirm('删除这个笔刷？', '画好的画不受影响。')) { saveUserBrushes(ctx.win, others); for (const t of [tools.brush, tools.eraser, tools.smudge]) if (t.id === id) t.id = 'round'; keepTools(); brushSheet(kind); }
+      if (a === 'studio-save') { if (!keepBrushes([...others, cleanBrush(b)])) return; d.close(); ctx.notify('笔刷已保存'); brushSheet(kind); }
+      if (a === 'studio-reset') {
+        if (!await ctx.confirm('恢复默认笔刷？', '这个笔刷的自定义设置会被清除。', {over: true}) || !d.live || !keepBrushes(others)) return;
+        d.close(); ctx.notify('已恢复默认'); brushSheet(kind);
+      }
+      if (a === 'studio-delete') {
+        if (!await ctx.confirm('删除这个笔刷？', '画好的画不受影响。') || !keepBrushes(others)) { studio(id, kind, b); return; }
+        d.close(); for (const t of [tools.brush, tools.eraser, tools.smudge]) if (t.id === id) t.id = 'round'; keepTools(); brushSheet(kind);
+      }
     });
   }
 
@@ -403,6 +486,7 @@ export function paintApp(ctx) {
   function adjustSheet() {
     const a = beginAdjust(pic);
     if (!a) { ctx.notify(pic.float ? '先放下正在变形的东西' : '这个图层锁定了'); return; }
+    adjustment = {pic, a};
     const values = {hue: 0, saturation: 100, brightness: 100, blur: 0};
     const rows = [['hue', '色相', -180, 180, '°'], ['saturation', '饱和度', 0, 200, '%'], ['brightness', '亮度', 0, 200, '%'], ['blur', '模糊', 0, 40, 'px']];
     // Small, so the picture above it shows what the sliders do.
@@ -425,7 +509,7 @@ export function paintApp(ctx) {
       }
       if (e.target.closest('[data-action=adjust-apply]')) { if (frame) { ctx.win.cancelAnimationFrame(frame); show(); } kept = endAdjust(pic, a, true); d.close(); stage.render(); syncSide(); saveSoon(); ctx.notify('调整好了，可以撤销'); }
     });
-    d.onClose(() => { if (frame) ctx.win.cancelAnimationFrame(frame); if (!kept) { endAdjust(pic, a, false); stage.render(); } });
+    d.onClose(() => { const owner = adjustment?.pic; adjustment = null; if (frame) ctx.win.cancelAnimationFrame(frame); if (!kept && owner) { endAdjust(owner, a, false); stage?.render(); } });
   }
   // ---------- 对称辅助 ----------
   async function symmetryMenu() {
@@ -444,21 +528,23 @@ export function paintApp(ctx) {
       {key: 'transform', icon: 'swap', label: tools.kind === 'transform' ? '放下（完成变形）' : '变形', note: '移动、缩放、旋转、翻转选区里的东西或整个图层'},
       canFull() && {key: 'full', icon: 'float', label: full ? '退出全屏' : '全屏', note: full ? '回到小手机里' : '画布铺满整个窗口'},
       {key: 'adjust', icon: 'sliders', label: '调整', note: '当前图层的色相、饱和度、亮度和模糊'},
+      {key: 'clone', icon: 'copy', label: '仿制图章', note: '先点取样位置，再把那一块画到别处'},
       {key: 'symmetry', icon: 'swap', label: '对称辅助', note: SYMMETRY.find(([k]) => k === (pic.symmetry?.kind || ''))[1] + '：画一笔，对称的地方也画上'},
       {key: 'album', icon: 'image', label: '存到相册', note: '把所有图层合成一张放进相册'},
       {key: 'download', icon: 'download', label: '下载 PNG'},
       {key: 'fit', icon: 'next', label: '适应屏幕', note: '回到整张画都看得见的样子'},
       {key: 'flip', icon: 'swap', label: stage.flipped ? '翻转回来' : '左右翻转画面', note: '只是换个方向看，检查画歪了没有；画本身不变'},
-      {key: 'rename', icon: 'edit', label: '重命名'}]);
+      work && {key: 'rename', icon: 'edit', label: '重命名'}]);
     popover(v.root.querySelector('[data-action=paint-actions]'));
     const a = await asked;
     try {
       if (a === 'select') useTool(tools.kind === 'select' ? 'brush' : 'select');
       if (a === 'transform') { if (tools.kind === 'transform') { commitTransform(pic); saveSoon(); useTool('brush'); } else useTool('transform'); }
       if (a === 'full') setFull(!full);
-      if (a === 'album') await toAlbum(pic, work.name);
-      if (a === 'download') { const blob = await blobOf(flatten(pic)); if (blob) ctx.notify('已下载 ' + await saveFile(ctx.doc, blob, work.name)); }
+      if (a === 'album') await toAlbum(pic, work?.name || '绘图底图');
+      if (a === 'download') { const blob = await blobOf(flatten(pic)); if (blob) ctx.notify('已下载 ' + await saveFile(ctx.doc, blob, work?.name || '绘图底图')); }
       if (a === 'adjust') adjustSheet();
+      if (a === 'clone') useTool('clone');
       if (a === 'symmetry') await symmetryMenu();
       if (a === 'fit') stage.fit();
       if (a === 'flip') { stage.flip(); ctx.notify(stage.flipped ? '画面左右翻转了（画本身没变）' : '翻转回来了'); }
@@ -474,7 +560,9 @@ export function paintApp(ctx) {
     switch (el.dataset.action) {
       case 'paint-new': newSheet(); break;
       case 'work-more': await workMenu(el.dataset.id); break;
-      case 'paint-gallery': await leaveEditor(); break;
+      case 'paint-gallery': if (sendBase) await endBase(false); else await leaveEditor(); break;
+      case 'paint-send-base': await endBase(true); break;
+      case 'clone-pick': clonePoint = null; syncBar(); break;
       case 'paint-actions': await actions(); break;
       case 'tool-brush': case 'tool-smudge': case 'tool-eraser': {
         const kind = el.dataset.action.slice(5);
@@ -557,7 +645,7 @@ export function paintApp(ctx) {
   });
   // Keys while drawing on a computer: undo and redo, the tools, the size, space to move the picture.
   ctx.doc.addEventListener('keydown', e => {
-    if (mode !== 'edit' || !stage || ctx.visible?.('paint') === false || e.target.closest?.('input, textarea, select, [contenteditable], .sheet')) return;
+    if (mode !== 'edit' || !stage || ctx.visible?.('paint') === false || ctx.doc.querySelector('.overlay:not(.overlay-out) .sheet') || e.target.closest?.('input, textarea, select, [contenteditable], .sheet')) return;
     const k = e.key.toLowerCase(), mod = e.ctrlKey || e.metaKey;
     if (mod && k === 'z') { e.preventDefault(); if (e.shiftKey) doRedo(); else doUndo(); return; }
     if (mod && k === 'y') { e.preventDefault(); doRedo(); return; }
@@ -577,6 +665,7 @@ export function paintApp(ctx) {
     if (full) setFull(false);
     else if (pic?.float) { cancelTransform(pic); useTool('brush'); }
     else if (pic?.selection) { setSelection(pic, null); stage.render(); syncBar(); }
+    else if (sendBase) endBase(false);
     else leaveEditor();
     return true;
   };

@@ -23,14 +23,6 @@ export function comfyPlans(ctx, render) {
     </div>`;
   }
   function choose(id) { if (id !== comfy().activeWorkflow) api.selectComfyWorkflow(id); render(); }
-  /** Two taps for what cannot be undone: the first one asks on the button itself. */
-  const armed = new Set();
-  function twice(b, text) {
-    if (armed.has(b.dataset.action)) { armed.delete(b.dataset.action); return true; }
-    armed.add(b.dataset.action); b.dataset.label = b.textContent; b.textContent = text;
-    setTimeout(() => { armed.delete(b.dataset.action); if (b.isConnected) b.textContent = b.dataset.label; }, 3000);
-    return false;
-  }
   function manage() {
     panel?.close();
     const row = current(), builtIn = row.id === 'default';
@@ -87,14 +79,18 @@ export function comfyPlans(ctx, render) {
             const saved = api.saveComfyWorkflow({name, workflow, sourceWorkflow: row.sourceWorkflow || workflow, disabledLoras: row.disabledLoras, disabledNodes: row.disabledNodes, output: row.output, params: row});
             done('另存为「' + saved.name + '」并换成它'); break;
           }
-          case 'plan-delete': if (twice(b, '再点一下删除')) { api.deleteComfyWorkflow(row.id); done('已删除，换回默认工作流'); } break;
+          case 'plan-delete':
+            if (await ctx.confirm(`删除「${row.name}」方案？`, '这套方案的工作流和参数会被删除，并换回默认工作流。', {over: true}) && d.live) {
+              api.deleteComfyWorkflow(row.id); done('已删除，换回默认工作流');
+            }
+            break;
           case 'plan-comfy': {
             const [saved, recent] = await Promise.allSettled([api.comfySavedWorkflows(), api.comfyRecentRuns()]);
             if (!d.live) return;
             runs = recent.status === 'fulfilled' ? recent.value : [];
             const names = saved.status === 'fulfilled' ? saved.value : [], list = d.body.querySelector('[data-tavern-list]');
             const row = (attr, value, title) => `<button type="button" class="list-row" ${attr}="${esc(value)}"><span><strong>${esc(title)}</strong></span>${icon('next')}</button>`;
-            if (saved.status === 'rejected' && recent.status === 'rejected') { list.innerHTML = `<p class="hint error-copy">${esc(saved.reason?.message || '读不到 ComfyUI')}</p>`; break; }
+            if (saved.status === 'rejected' && recent.status === 'rejected') { list.innerHTML = `<p class="hint error-copy" style="white-space:pre-line">${esc(saved.reason?.message || recent.reason?.message || '读不到 ComfyUI')}</p>`; break; }
             list.innerHTML = (names.length ? groupTitle('存着的工作流') + `<div class="group">${names.map(n => row('data-saved', n, n.replace(/\.json$/i, ''))).join('')}</div>` : '')
               + (runs.length ? groupTitle('最近画过的') + `<div class="group">${runs.map((run, i) => row('data-run', i, run.label)).join('')}</div>` : '')
               || '<p class="hint">ComfyUI 里还没有存过工作流，也没有画过图。</p>';

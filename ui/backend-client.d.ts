@@ -1,15 +1,17 @@
 /** Public API returned by the installed ST-iPhonie panel bridge (backend API 1.0.0 plus drawing). */
+type ReadingSources = {userPersona?: boolean; persona: boolean; lore: boolean; story: boolean; history: boolean};
+
 export type Engine = 'fish' | 'mini' | 'eleven' | 'mimo' | 'doubao' | 'custom';
 /** Keys cover the voice engines and NovelAI. */
 /** llm: the key of the phone's own text model (an OpenAI-compatible API). */
-export type KeyEngine = Engine | 'nai' | 'llm' | 'embed' | 'gpt';
+export type KeyEngine = Engine | 'nai' | 'llm' | 'embed' | 'gpt' | 'stepfun' | 'lyria' | 'replicate' | 'brave';
 /** What the drawing App and every picture use: NovelAI, a GPT image model, or the user's ComfyUI. */
 export type DrawEngine = 'nai' | 'gpt' | 'comfy';
 export type Theme = 'system' | 'light' | 'dark';
 export type InjectionPosition = 'in_chat' | 'in_prompt' | 'before_prompt';
 export type MessageRole = 'system' | 'user' | 'assistant';
 
-export interface VoiceBinding { voice: string; model: string; }
+export interface VoiceBinding { voice: string; model: string; /** Absolute synthesis speed. Omitted to follow the engine. */ speed?: number; }
 /** 视觉小说 (core/vn.js). speed: index of VN_SPEEDS (4 = at once); wait: index of VN_WAITS; cast: each character's 立绘 (a tavern image path). */
 export interface VnSettings {
     speed: number;
@@ -19,6 +21,8 @@ export interface VnSettings {
     narrate: boolean;
     font: 's' | 'm' | 'l';
     box: 'night' | 'day' | 'sakura' | 'ink' | 'tavern' | 'phone';
+    /** 对白版式: classic (经典底框), comic (漫画气泡), vertical (竖排对白). */
+    layout: 'classic' | 'comic' | 'vertical';
     /** 跟随小手机: the phone's colours, copied by the 视觉小说 App. */
     palette: { box: string; box2: string; ink: string; soft: string; plate: string; plateInk: string; line: string } | null;
     opacity: number;
@@ -29,9 +33,10 @@ export interface VnSettings {
     /** 不演的标签: tag names whose content the stage leaves out. */
     skip: string[];
     cast: Record<string, VnCastEntry>;
+    globalActions?: VnAction[];
     moves: VnMoveFile[];
 }
-export interface VnAction { id: string; label: string; tags: string; words: string[]; }
+export interface VnAction { kind?: 'expression'; id: string; label: string; tags: string; words: string[]; }
 /** One picture in use and the others of its group (mix: they take turns at random). */
 export interface VnGroup { sprite: string; at: number; alts: Array<{ sprite: string; at: number; seed?: number }>; mix: boolean; }
 /** A set of 立绘: the usual one (with its seed) and the 表情 / 动作 pictures by id. */
@@ -47,10 +52,11 @@ export type BookPicture = { url: string } | { id: string } | null;
 /** A piece of a spread's words (what is printed is what is read); bubble: shown in a speech bubble, at: the side its speaker is on. */
 export interface BookWord extends BookLine { bubble: boolean; at: 'left' | 'right' }
 /** A spread (two pages seen together): its layout; side: the page its picture (or 立绘) is on, or for one across both pages the page its words are on; space / tone: where a picture across both pages leaves room for the words and whether that room is light or dark; heading; pictures; words; cast: who stands on it as their 立绘 (人物出场); fx: the weather drawn over it; sound: its ambience and sound (音效 library names). */
-export interface BookSpread { layout: 'quiet' | 'page' | 'window' | 'spread' | 'fade' | 'ground' | 'pair' | 'stage' | 'text'; side: 'left' | 'right'; space: 'top' | 'bottom'; tone: 'light' | 'dark'; heading: string; pictures: Array<{ prompt: string; picture: BookPicture; people: boolean }>; words: BookWord[]; cast: Array<{ name: string; emotion: string }>; fx: string[]; sound: { ambience: string; sfx: string } }
-export interface Book { id: string; version: 3; title: string; subtitle: string; author: string; theme: string; art: 'book' | 'app'; mode: 'story' | 'retell'; source: { chat: string; name: string; from: number; to: number }; cover: { prompt: string; picture: BookPicture }; spreads: BookSpread[]; ending: string; at: number; made: number }
+/** who (0.9.40): the book's people in the picture (their looks go with it). A 'cast' spread (出场人物, the page after the cover) keeps its people in cast, each with a line and a picture of their own. */
+export interface BookSpread { layout: 'quiet' | 'page' | 'window' | 'spread' | 'fade' | 'ground' | 'pair' | 'stage' | 'text' | 'cast'; side: 'left' | 'right'; space: 'top' | 'bottom'; tone: 'light' | 'dark'; heading: string; pictures: Array<{ prompt: string; picture: BookPicture; people: boolean; who: string[] }>; words: BookWord[]; cast: Array<{ name: string; emotion: string; line?: string; prompt?: string; picture?: BookPicture; people?: boolean; who?: string[] }>; fx: string[]; sound: { ambience: string; sfx: string } }
+export interface Book { id: string; version: 3; title: string; subtitle: string; author: string; theme: string; art: 'book' | 'app'; mode: 'story' | 'retell'; source: { chat: string; name: string; from: number; to: number; kind?: 'theater' | 'paste'; people?: string[]; references?: string }; cover: { prompt: string; picture: BookPicture; who: string[] }; spreads: BookSpread[]; ending: string; at: number; made: number; /** 读后感 (0.9.40): what each person it was sent to said of it, the latest each. */ readers: Array<{ name: string; at: number; text: string }> }
 export interface VnModel { /** Live2D: the model's own motions ('group:index') and their words. */ acts?: Record<string, string[]>; id: string; kind: 'vrm' | 'live2d'; version: string; path: string; file: string; size: number; title: string; frame: 'half' | 'full' | 'face'; zoom: number; lift: number; map: Record<string, { expression: string; motion: string }>; /** Live2D 表情 kept on (its look); absent: guessed. */ keep?: string[]; at: number; }
-export interface VnCastEntry extends VnSet { actions: VnAction[]; outfits: VnOutfit[]; /** Up to 8, to switch between. */ models?: VnModel[]; /** The one in use ('' = the 立绘). */ useModel?: string; }
+export interface VnCastEntry extends VnSet { hiddenActions?: string[]; actions: VnAction[]; outfits: VnOutfit[]; /** Up to 8, to switch between. */ models?: VnModel[]; /** The one in use ('' = the 立绘). */ useModel?: string; }
 /** 整篇朗读 (core/narration.js). voice: 'system' = the browser's speech; 'role' = the 旁白 role in the 角色 App. */
 export interface NarrationSettings {
     enabled: boolean;
@@ -64,6 +70,9 @@ export interface NarrationSettings {
     body: string[];
 }
 export interface Route {
+    customModel?: string;
+    customModelSet?: string;
+    voiceChoice?: {key: string; name: string};
     id?: string;
     name: string;
     engine: Engine;
@@ -75,8 +84,11 @@ export interface Route {
     bindings: Partial<Record<Engine, VoiceBinding>>;
     /** Fixed appearance tags added when this character appears in a picture. */
     appearance?: string;
-    appearances?: Array<{id: string; name: string; appearance: string; negative?: string}>;
+    /** Multiple saved appearance tag presets that the user can switch between. */
+    appearances?: Array<{ id: string; name: string; appearance: string; negative?: string }>;
+    /** Currently active preset id inside `appearances`. */
     activeAppearance?: string;
+    storyAppearance?: boolean;
     /** 固定负面: tags kept away from this character in every picture. */
     negative?: string;
     /** 参考图: what GPT draws this character from, two tavern files; changed only by setRoleRef / clearRoleRef. */
@@ -89,6 +101,8 @@ export interface Route {
     autoVoice?: boolean; autoName?: string; autoReason?: string;
     /** 别名: other names the story calls this role by; their lines use this voice. */
     aliases?: string[];
+    /** Per-role pronunciation dictionary group overrides ('on' forces enable, 'off' forces disable; omitted follows group global state). */
+    pronunciationGroups?: Record<string, 'on' | 'off'>;
     /** The cards this role is of. None: it is everyone's. */
     cards?: string[];
     /** What its 立绘, avatar and 备注 are kept under when it was made where its name was taken (another card has someone of that name). */
@@ -111,6 +125,7 @@ export interface Connection {
 }
 export type ConnectionPatch = Partial<Connection>;
 export interface GeneralSettings {
+    shortTags?: boolean;
     defaultLanguage: string;
     /** Voice lines in the story and voice messages in the phone chat. Off: no voice rules are sent, tagged lines show only their translation. */
     voiceEnabled: boolean;
@@ -132,7 +147,7 @@ export interface GeneralSettings {
     autoVoice?: boolean;
     /** 台词小窗: the latest reply's lines in a pill on the tavern page, to hear one by one (off by default). */
     voiceIsland?: boolean;
-    voiceMode?: 'inline' | 'separate';
+    voiceMode?: 'inline' | 'separate' | 'manual';
 }
 export interface Injection {
     position: InjectionPosition;
@@ -155,6 +170,64 @@ export interface Preset {
     entries: PresetEntry[];
 }
 export type PresetInput = Omit<Preset, 'id'> & { id?: string };
+export interface CompanionSettings {
+    url: string;
+    biliDanmaku: boolean;
+    biliAutoNext: boolean;
+    biliAudioOnly: boolean;
+    biliChatTogether: boolean;
+}
+export interface CompanionHealth {
+    connected: boolean;
+    base: string;
+    checkedAt: number;
+    version: string;
+    protocolVersion: number;
+    node: string;
+    capabilities: string[];
+    modules: Array<{ id: string; name: string; version: string; capabilities: string[] }>;
+    update: { version?: string; installMode?: string; gitBranch?: string; bundledAvailable?: boolean; bundledVersion?: string; bundledNewer?: boolean; canAutoUpdate?: boolean; repoUrl?: string } | null;
+    error: string;
+}
+export interface BiliHostPlayerState {
+    open: boolean;
+    docked: boolean;
+    minimized: boolean;
+    pipOnly?: boolean;
+    audioOnly: boolean;
+    danmaku: boolean;
+    autoNext: boolean;
+    chatTogether: boolean;
+    playing: boolean;
+    currentTime: number;
+    duration: number;
+    pageIndex: number;
+    queueLength?: number;
+    queueIndex?: number;
+    video: { bvid?: string; aid?: number; cid?: number; title?: string; author?: string; cover?: string; desc?: string; pages?: Array<{ page: number; cid: number; part: string; duration: number }>; related?: Array<Record<string, unknown>> } | null;
+}
+export interface PronunciationEntry {
+    id: string;
+    find: string;
+    replace: string;
+    enabled: boolean;
+    caseSensitive: boolean;
+    wholeWord: boolean;
+    group?: string;
+    note?: string;
+}
+export interface PronunciationGroup {
+    id: string;
+    name: string;
+    open: boolean;
+    enabled: boolean;
+    roles: string[];
+    languages: string[];
+}
+export interface PronunciationState {
+    groups: PronunciationGroup[];
+    entries: PronunciationEntry[];
+}
 export interface Settings {
     /** 系统提示词 the user changed: per block, parts by key; legacy = sentence-level changes from before 0.8.23 (not used). */
     promptRules: Record<string, {enabled?: boolean; parts?: Record<string, string>}> & {legacy?: {id: string; text: string; enabled: boolean}[]};
@@ -165,6 +238,9 @@ export interface Settings {
     general: GeneralSettings;
     /** 候选音色池 for 自动挑音色. */
     voicePool?: VoicePoolEntry[];
+    voicePoolGroups?: DrawStyleGroup[];
+    /** Cross-engine unified pronunciation dictionary (Procreate-style groups with master switch and optional role/language scope). */
+    pronunciation?: PronunciationState;
     selected: string;
     roleGroups: RoleGroup[];
     /** The roles from before there were groups have been sorted by card. */
@@ -177,6 +253,8 @@ export interface Settings {
     draw: DrawSettings;
     chat: ChatSettings;
     moments: MomentsSettings;
+    forum: {auto: boolean; every: number; dailyMax: number; images: boolean};
+    keyNotes?: Record<string, Record<string, string>>;
     calls: CallsSettings;
     assistant: AssistantSettings;
     sounds: SoundSettings;
@@ -187,6 +265,7 @@ export interface Settings {
     /** 向量模型 for 记忆 (key kept as KeyEngine 'embed'). */
     embed: EmbedSettings;
     sync: SyncSettings;
+    companion: CompanionSettings;
 }
 export interface DrawParams {
     model: string; width: number; height: number; steps: number; scale: number;
@@ -222,7 +301,8 @@ export interface AssistantMessage extends AssistantVariant { id: string; role: '
 export interface AssistantThread { id: string; kind: 'assistant'; title: string; titleEdited?: boolean; revision?: number; memoryRevision?: number; restoredAt?: number; createdAt: number; updatedAt: number; at: number; messages: AssistantMessage[]; }
 export interface AssistantThreadSummary extends Omit<AssistantThread, 'messages'> { messageCount: number; preview: string; /** With a search: the words around where it was found. */ match?: string; }
 /** 画风预设: artist and fixed tags sent to NovelAI. */
-export interface DrawStyle { id: string; name: string; artist: string; positive: string; negative: string; /** The 画风 group it is in. */ group?: string; }
+export type DrawStyleParams = Pick<DrawParams, 'model' | 'steps' | 'scale' | 'sampler' | 'schedule' | 'cfgRescale' | 'variety' | 'effort' | 'mode' | 'quality' | 'ucPreset' | 'smea' | 'decrisper'>;
+export interface DrawStyle { id: string; name: string; artist: string; positive: string; negative: string; params?: DrawStyleParams; cover?: {thumb: string; full: string}; /** The 画风 group it is in. */ group?: string; }
 /** A group in the 角色 App; card: the tavern card whose new roles go in it. */
 export interface RoleGroup { id: string; name: string; open: boolean; card?: string; }
 /** A 画风 group in the drawing app: shown open (its styles under it) or closed. */
@@ -239,6 +319,12 @@ export interface DrawPositionGrid { type: 'none' | 'thirds' | 'golden' | 'grid';
 /** How 局部重绘's paint looks while painting. */
 export interface DrawMaskLook { color: string; opacity: number; border: boolean; pattern: 'solid' | 'stripes' | 'dots' | 'crosshatch' | 'grid' | 'checker' | 'hearts'; }
 export interface DrawSettings {
+    selectionDraw?: boolean;
+    /** Whether each story illustration picks a random 画风 automatically (avoiding immediate repeats). */
+    randomStyle?: boolean;
+    compatGallery?: boolean;
+    storyNaiRef?: boolean;
+    storyPaidSource?: string;
     /** 提示词片段, and their 分类 (groups as 画风 has them). */
     chunks: PromptChunk[]; chunkGroups: DrawStyleGroup[];
     /** 边画边看 in the drawing app. */
@@ -258,7 +344,7 @@ export interface DrawSettings {
     /** Pictures in the chat start folded. */
     fold: boolean;
     /** 'separate': plan pictures in a request of their own after the reply; 'inline': the reply writes them. */
-    mode: 'separate' | 'inline';
+    mode: 'separate' | 'inline' | 'manual';
     /** Leave picture blocks out of the messages sent to the model. */
     strip: boolean;
     queue: DrawQueueSettings;
@@ -280,11 +366,11 @@ export interface ImageConnectionInfo extends ImageConnection { current: boolean;
 /** url: '' for OpenAI, else a relay ending at /v1. ask: confirm every (paid) picture; off also lets new replies draw. style: its own 画风 ('' = NovelAI's). */
 export interface GptImageSettings { url: string; model: string; quality: 'auto' | 'low' | 'medium' | 'high'; orientation: 'portrait' | 'landscape' | 'square'; ask: boolean; style: string; }
 /** Reached through the tavern's ComfyUI proxy. workflow: API-format JSON with "%prompt%" and the other placeholders ('' = the default one). */
-export interface ComfyWorkflow { id: string; name: string; workflow: string; sourceWorkflow?: string; disabledLoras: string[]; model: string; vae: string; sampler: string; scheduler: string; steps: number; scale: number; width: number; height: number; clipSkip: number; }
+export interface ComfyWorkflow { id: string; name: string; workflow: string; sourceWorkflow?: string; disabledLoras: string[]; loader: 'checkpoint' | 'unet' | 'gguf'; clip: string; clipType: string; denoise: number; disabledNodes?: string[]; output?: string; model: string; vae: string; sampler: string; scheduler: string; steps: number; scale: number; width: number; height: number; clipSkip: number; }
 /** The ComfyUI scheme in use as the drawing app shows it. auto: where a new LoRA goes ('' when the user chooses among sources);
  *  controls: the parameters its workflow takes; missing: what stops a picture; restorable: its imported workflow can be put back. */
-export interface ComfyLoraInfo { error?: string; nodes: Array<{id: string; name: string; strength_model: number; strength_clip?: number; modelOnly: boolean; reason?: string}>; sources: Array<{id: string; name: string; modelOnly: boolean}>;
-    disabled: string[]; auto: string; builtIn: boolean; restorable: boolean; controls: string[]; missing: string; }
+export interface ComfyLoraInfo { error?: string; nodes: Array<{id: string; name: string; strength_model: number; strength_clip?: number; modelOnly: boolean; manager?: boolean; active?: boolean; reason?: string}>; sources: Array<{id: string; name: string; modelOnly: boolean}>;
+    disabled: string[]; auto: string; builtIn: boolean; restorable: boolean; controls: string[]; fills: string[]; modelKind: '' | 'checkpoint' | 'unet' | 'gguf'; missing: string; }
 export interface ComfyNodeField { key: string; label: string; kind: 'text' | 'number' | 'bool' | 'combo' | 'link' | 'other'; value?: unknown; role?: string; follow?: string; absent?: boolean; options?: unknown[]; upload?: boolean; long?: boolean; min?: number; max?: number; step?: number | string; from?: {id: string; title: string}; }
 export interface ComfyNode { id: string; type: string; title: string; fills: string[]; off: boolean; canOff: boolean; isOutput: boolean; output: boolean; unknown: boolean; fields: ComfyNodeField[]; }
 export interface ComfySettings extends Omit<ComfyWorkflow, 'id' | 'name'> { url: string; loraTransport: 'tavern' | 'direct'; style: string; activeWorkflow: string; workflows: ComfyWorkflow[]; }
@@ -294,7 +380,7 @@ export interface VibeSettings { enabled: boolean; use: { kind: '' | 'group' | 'v
 export interface VibeSummary { id: string; name: string; thumb: string; strength: number; ie: number; image: boolean; keys: string[]; ready?: string[]; ies?: Record<string, number[]>; }
 /** The vibes a picture would use: encode = how many need encoding first (2 Anlas each), over = left out by the free-tier guard. */
 export interface VibePlan { on: boolean; model: boolean; used: Array<{ id: string; name: string; strength: number; encode: boolean }>; skipped: Array<{ name: string; why: 'missing' | 'model' | 'no-encoding' }>; over: number; encode: number; extra: number; }
-export interface DrawSettingsPatch { chunks?: PromptChunk[]; stream?: boolean; autoDownload?: boolean; locks?: string[]; grid?: DrawGrid; positionGrid?: Partial<DrawPositionGrid>; maskLook?: Partial<DrawMaskLook>; enabled?: boolean; auto?: boolean; guard?: boolean; fold?: boolean; queue?: Partial<DrawQueueSettings>; params?: Partial<DrawParams>; activeStyle?: string; activePreset?: string; relay?: Partial<{ url: string; assumeOpus: boolean }>; vibe?: Partial<VibeSettings>; engine?: DrawEngine; gpt?: Partial<GptImageSettings>; comfy?: Partial<ComfySettings>; }
+export interface DrawSettingsPatch { storyNaiRef?: boolean; selectionDraw?: boolean; randomStyle?: boolean; compatGallery?: boolean; storyPaidSource?: string; mode?: 'separate' | 'inline' | 'manual'; strip?: boolean; chunks?: PromptChunk[]; stream?: boolean; autoDownload?: boolean; locks?: string[]; grid?: DrawGrid; positionGrid?: Partial<DrawPositionGrid>; maskLook?: Partial<DrawMaskLook>; enabled?: boolean; auto?: boolean; guard?: boolean; fold?: boolean; queue?: Partial<DrawQueueSettings>; params?: Partial<DrawParams>; activeStyle?: string; activePreset?: string; relay?: Partial<{ url: string; assumeOpus: boolean }>; vibe?: Partial<VibeSettings>; engine?: DrawEngine; gpt?: Partial<GptImageSettings>; comfy?: Partial<ComfySettings>; }
 /** gap: seconds between two NovelAI requests (0-60). retries: how often an "account busy" (429) is retried (0-10). */
 export interface DrawQueueSettings { gap: number; retries: number; cloud: CloudQueueSettings; }
 /** Shared queue service (cloud-queue/worker.js) that everyone using one NovelAI account joins with the same room code. */
@@ -306,29 +392,33 @@ export interface DrawJob { key: string; label: string; state: 'waiting' | 'spaci
     /** While waiting in the cloud queue: people ahead, who is drawing, and the shared cooldown in ms. */
     cloud: { position: number; holder: string; cooldown: number } | null; }
 /** unlimited: an active Opus subscription (free small images). usage: the V5 allowance, when NovelAI reports it. */
-export interface NovelAISubscription { tier: number; active: boolean; unlimited: boolean; usage: { percent: number; negative: boolean; /** Bought on top, in percent. */ purchased?: number; /** Over 100%: it does not come back meanwhile. */ over?: boolean; /** Seconds until one percent more. */ nextPercentIn?: number } | null; anlas: number; checkedAt: number; }
+export interface NovelAISubscription { tier: number; active: boolean; /** Subscription end as Unix milliseconds. */ expiresAt?: number; unlimited: boolean; usage: { percent: number; negative: boolean; /** Bought on top, in percent. */ purchased?: number; /** Over 100%: it does not come back meanwhile. */ over?: boolean; /** Seconds until one percent more. */ nextPercentIn?: number } | null; anlas: number; checkedAt: number; }
 export interface DrawQuote { params: DrawParams; clamped: boolean; /** null when the subscription is unknown. */ free: boolean | null; guard: boolean; v5: boolean; usage: NovelAISubscription['usage'];
     /** The vibes this picture would use; vibeAnlas: what encoding them and vibes past four add (2 each). */
     vibes: VibePlan; vibeAnlas: number; /** 角色参考: Anlas they add; base: a base picture is used. */ referenceAnlas?: number; base?: boolean;
     /** GPT / ComfyUI only: which engine; paid: GPT (every picture costs money). */
     engine?: DrawEngine; paid?: boolean; }
 export interface DrawCharacter { prompt: string; negative?: string; /** 0-24 on a 5x5 grid, -1 lets the model decide. */ position: number; /** V5: anywhere in the picture, 0-1 (other models take the nearest grid cell). */ center?: { x: number; y: number }; /** false: left out of this picture. */ enabled?: boolean; }
-export interface DrawInput { prompt: string; negative?: string; characters?: DrawCharacter[]; params?: Partial<DrawParams>; allowPaid?: boolean; name?: string; /** Queue key; the same key joins the waiting job. */ key?: string; label?: string;
+export interface DrawInput { prompt: string; negative?: string; characters?: DrawCharacter[]; params?: Partial<DrawParams>; allowPaid?: boolean; name?: string; /** Queue key; the same key joins the waiting job. */ key?: string; label?: string; /** Optional style preset name recorded in album photo metadata. */ styleName?: string;
     /** GPT: the 角色参考图 of the people in it (pictureInputs), by the characters' order; null for one with none. */
     roleRefs?: Array<{ name: string; path: string } | null>;
     /** NovelAI: 图生图 (no mask) or 局部重绘 (mask: white where it is drawn again); the picture is drawn at the base's size. */
     base?: { image: string; width: number; height: number; strength: number; noise?: number; mask?: string; /** 局部重绘: put the untouched parts back as they were. */ overlay?: boolean; /** 增强. */ enhance?: boolean; /** 增强 at 最大 (V5): the picture as it is, doubled by NovelAI. */ upscaled?: boolean } | null;
     /** 边画边看 when it is switched on: the steps and the picture on its way come as 'draw' events. */
     preview?: boolean;
-    /** NovelAI V4.5: 角色参考 (fitted pictures). */
-    refs?: Array<{ image: string; kind: 'character' | 'style' | 'both'; strength: number; fidelity: number }>; }
+    /** Preview before keeping: returns the blob and an empty photoId, without writing to the album. */
+    temporary?: boolean;
+    /** NovelAI 角色参考 / 精准参考 (fitted pictures). */
+    refs?: Array<{ image: string; kind: 'character' | 'style' | 'both' | 'outfit'; strength: number; fidelity?: number; sameOutfit?: boolean }>; }
 /** seed is -1 for GPT (it takes none); params are what the engine used (GPT has no steps). */
-export interface DrawResult { photoId: string; seed: number; params: DrawParams; prompt: string; engine: DrawEngine; }
+export interface DrawResult { blob: Blob; info: Array<[string, string | number]>; photoId: string; seed: number; params: DrawParams; prompt: string; engine: DrawEngine; styleName?: string; actual?: Pick<DrawInput, 'prompt' | 'negative' | 'characters'>; }
 export interface SettingsSnapshot { state: Settings; revision: number; }
 
 /** 聊天预设: how phone contacts reply, how much they see, and how a chat is brought into the story. */
 export interface ChatPreset {
     id: string; name: string;
+    storyMode?: 'tavern' | 'exact' | 'recent' | 'off';
+    storyEntries?: Record<string, Record<string, boolean>>;
     /** Recent story messages the reply prompt includes (0-100). */ context: number;
     /** Recent chat messages the reply prompt includes (2-500). */ history: number;
     /** Characters of one story message, of all of them, of 世界书 a phone request takes (0: no limit of the phone's own). */
@@ -348,13 +438,17 @@ export interface VoiceTextOptions { mode: 'translation' | 'original' | 'both'; a
 /** 朋友圈 options; its rules are the chat preset's rules used in 朋友圈. */
 /** 来电: characters call by themselves every `every` story replies, at most `dailyMax` a day; `ring` seconds before a missed call. */
 /** 文字模型: who writes the phone's text. 'tavern' = the tavern's connected model; 'custom' = an OpenAI-compatible API (key kept as KeyEngine 'llm'). */
-export interface SyncSettings { enabled: boolean; }
-export interface SyncStatus { enabled: boolean; available: boolean; parts: Record<string, string>; busy: boolean; pending: boolean; error: string; lastAt: number; memoryAt: number;
-    remote: { savedAt: number; deviceName: string; device: string } | null; lastResult?: { pulled: string[]; pushed: string[]; merged: string[] }; }
-export interface TextPreset { id: string; name: string; url: string; model: string; temperature: number; maxTokens: number; /** 关掉思考 sends enable_thinking: false and thinking: disabled */ thinking?: 'auto' | 'off'; }
-export interface TextSettings { source: 'tavern' | 'custom'; active: string; chatPreset: string; presets: TextPreset[]; }
+export interface SyncSettings { enabled: boolean; bookshelfFiles?: boolean; phoneAppearance?: boolean; keyVault?: boolean; hintDismissed?: boolean; }
+export interface KeyVaultRemoteMeta { updatedAt: number; device: string; deviceName: string; engines: KeyEngine[]; count: number; salt: string; rounds: number; }
+export interface KeyVaultStatus { busy: boolean; unlocked: boolean; hasRemote: boolean; needsUnlock: boolean; passwordChanged: boolean; pendingPush: boolean; error: string; syncedAt: number; remote: KeyVaultRemoteMeta | null; cryptoAvailable: boolean; }
+export interface SyncStatus { enabled: boolean; bookshelfFiles: boolean; phoneAppearance: boolean; keyVault: boolean; hintDismissed: boolean; available: boolean; parts: Record<string, string>; busy: boolean; pending: boolean; error: string; lastAt: number; memoryAt: number;
+    remote: { savedAt: number; deviceName: string; device: string } | null; lastResult?: { pulled: string[]; pushed: string[]; merged: string[] }; vault: KeyVaultStatus; }
+export interface TextPreset { id: string; name: string; url: string; model: string; temperature: number; maxTokens: number; /** 关掉思考 sends enable_thinking: false and thinking: disabled */ thinking?: 'auto' | 'off'; stream?: boolean; /** Route direct OpenAI-compatible requests through SillyTavern's /proxy/ endpoint. */ proxy?: boolean; /** Route requests through a saved SillyTavern Connection Manager profile id. */ profile?: string; }
+export interface TextSettings { source: 'tavern' | 'custom'; active: string; presets: TextPreset[]; }
 /** 向量模型: an OpenAI-compatible Embeddings API; off = 记忆 searches locally. */
-export interface EmbedSettings { enabled: boolean; url: string; model: string; }
+export interface EmbedLimits { maxTokens?: number; maxBatch?: number; totalTokens?: number; dimensions?: number; inputFormat?: 'string' | 'array'; protocol?: 'ollama'; }
+export interface EmbedPreset { id: string; name: string; url: string; model: string; limits?: EmbedLimits; }
+export interface EmbedSettings { enabled: boolean; active: string; presets: EmbedPreset[]; url: string; model: string; limits?: EmbedLimits; }
 /** 记忆: batch = messages per 聊天摘要, stage = 摘要 per 阶段总结, epic = nodes per higher merge, recall = old pieces brought back, story = also into the story. */
 export interface MemoryOptions { enabled: boolean; batch: number; stage: number; epic: number; recall: number; story: boolean; /** extension prompt keys read as 更早的剧情 */ storyKeys: string[]; }
 /** A summary: level 0 聊天摘要, 1 阶段总结, 2+ 长期总览; coveredBy: the higher one it was merged into ('' = sent to the model). */
@@ -368,43 +462,105 @@ export interface SpokenLine { role: string; text: string; emotion?: string; tran
 /** A call as the phone draws it. `since`/`answeredAt` are ms timestamps; `ended` is set once it is over. */
 export interface CallState { id: number; name: string; dir: 'in' | 'out'; state: 'ringing' | 'talking' | 'ended'; since: number; answeredAt: number; lines: CallLine[]; thinking: boolean; speaking: boolean; voiced: boolean; error: string; auto: boolean;
     ended: { state: 'answered' | 'missed' | 'declined' | 'cancelled'; by: string; duration: number } | null; }
-export interface CallsSettings { auto: boolean; every: number; dailyMax: number; ring: number; }
+export interface CallsSettings { effect: boolean; auto: boolean; every: number; dailyMax: number; ring: number; }
 /** 音效: volumes 0..1; vary: each playing a little different; generate: missing sounds made by ElevenLabs, at most `versions` of a name. */
-export interface SoundSettings { enabled: boolean; ambienceVolume: number; sfxVolume: number; vary: boolean; generate: boolean; versions: number; /** 自带音效包 in use */ pack: boolean; /** shipped sounds taken out */ packHidden: string[]; }
+export interface SoundSettings { enabled: boolean; ambienceVolume: number; sfxVolume: number; vary: boolean; generate: boolean; versions: number; /** 自带音效包 in use */ pack: boolean; /** shipped sounds taken out */ packHidden: string[]; /** 「ElevenLabs 做一个声音」 as last used (0.9.37) */ make: { model: 'v3' | 'v2'; loop: boolean; seconds: number; influence: number; rewrite: boolean; count: number; format: 'mp3' | 'mp3hq' | 'wav' }; }
 /** A sound in the library (no audio): an ambience is a 底子 (bed, loops) or a 点缀 (dot, now and then). */
 export interface SoundRow { id: string; name: string; type: 'sfx' | 'ambience'; layer: '' | 'bed' | 'dot'; strength: '' | '轻' | '重'; source: 'mine' | 'eleven' | 'pack'; describe: string; seconds: number; mime: string; size: number; at: number; /** the shipped pack: original title and author */ credit?: string; }
 /** A name the story asked for that the library has none of. */
 export interface MissingSound { type: 'sfx' | 'ambience'; name: string; describe: string; count: number; at: number; }
-export interface MomentsSettings { auto: boolean; every: number; dailyMax: number; images: boolean; replyToMe: boolean; }
+export interface MomentsSettings { auto: boolean; every: number; dailyMax: number; images: boolean; replyToMe: boolean; toStory?: boolean; }
 /** The user in the chat app. name '' shows the tavern's persona name. */
 export interface ChatProfile { name: string; status: 'online' | 'qme' | 'busy' | 'away' | 'hidden'; statusText: string; signature: string; bubble: 'default' | 'candy' | 'mint' | 'night' | 'ink'; frame: 'none' | 'star' | 'cat' | 'flower' | 'halo'; background: 'none' | 'clouds' | 'stars' | 'grid' | 'sakura'; backgroundPhoto: string; }
 /** 论坛: a post by a character, a stranger (any screen name) or the user ('me'); heat is how many have looked. */
 export interface ForumReply { id: string; from: string; to?: string; text: string; at: number; }
-export interface ForumPost { id: string; kind: 'forum'; author: string; title: string; text: string; at: number; source: 'auto' | 'me'; likes: number; liked: boolean; heat: number; replies: ForumReply[]; }
+export interface ForumPost { id: string; kind: 'forum'; author: string; title: string; text: string; at: number; source: 'auto' | 'me'; autoBatch?: string; likes: number; liked: boolean; heat: number; replies: ForumReply[]; photoId?: string; imageTags?: string; imageVersions?: string[]; imageState?: 'waiting' | 'done' | 'failed'; imageNote?: string; imageRemoved?: boolean; }
 /** 查手机: a character's phone as the model made it up. */
 export interface PeekSnapshot { id: string; kind: 'peek'; name: string; at: number; chats: Array<{ with: string; lines: Array<{ from: string; text: string }> }>; searches: string[]; notes: Array<{ title: string; text: string }>; photos: PeekPicture[]; cart: Array<{ name: string; price: number; note: string }>; calls?: Array<{ with: string; dir: 'in' | 'out' | 'missed'; long: string }>; events?: Array<{ when: string; what: string }>; songs?: Array<{ title: string; artist: string }>; wallpaper?: PeekPicture; }
-export interface PeekPicture { text: string; tags: string; photoId?: string; state?: 'waiting' | 'done' | 'failed'; note?: string; }
+export interface PeekPicture { text: string; tags: string; photoId?: string; imageVersions?: string[]; state?: 'waiting' | 'done' | 'failed'; note?: string; }
 export interface MomentComment { id: string; from: string; to?: string; text: string; at: number; }
+export interface MomentVisibility { mode: 'all' | 'private' | 'only' | 'except'; names?: string[]; }
 /** author and comment names are 'me' for the user. */
-export interface MomentPost { id: string; author: string; text: string; at: number; source: 'manual' | 'auto' | 'me'; photoId?: string; imageTags?: string; imageVersions?: string[]; imageState?: 'waiting' | 'done' | 'failed'; imageNote?: string; likes: string[]; comments: MomentComment[]; }
+export interface MomentPost { id: string; author: string; text: string; at: number; source: 'manual' | 'auto' | 'me' | 'chat'; photoId?: string; imageTags?: string; imageCaption?: string; imageVersions?: string[]; imageState?: 'waiting' | 'done' | 'failed'; imageNote?: string; visibility?: MomentVisibility; likes: string[]; comments: MomentComment[]; }
 /** 表情包: a picture on the web by name (the name is what the model writes). */
 export interface Sticker { name: string; url: string; }
+export interface WebPageShare {
+    url: string; title: string; site: string; author?: string; duration?: string; timepoint?: string;
+    summary?: string; text?: string; selection?: string; captions?: string; note?: string;
+    coverUrl?: string; coverId?: string; screenshotId?: string;
+    mediaKind?: 'video' | 'article' | 'page'; source?: 'user' | 'search';
+}
+export interface WebSearchSettings {
+    mode: 'off' | 'demand' | 'auto';
+    provider: 'auto' | 'tavily' | 'serper' | 'zai' | 'brave';
+    judgeMode?: 'inline' | 'preset';
+    judgePresetId?: string;
+    disabledThreads: string[];
+}
+export interface WebSearchTrace {
+    state: 'done' | 'partial' | 'empty' | 'limited' | 'failed' | 'cancelled';
+    queries: string[];
+    pages: Array<{ url: string; title: string; site: string; status: 'read' | 'listed' | 'failed' }>;
+    readCount: number;
+    error?: string;
+}
+export interface ParsedWebDocument {
+    url: string; title: string; site: string; author: string; summary: string; cover: string; icon: string;
+    media: { kind: 'bilibili' | 'youtube'; videoId: string; embedUrl: string; siteName: string } | null;
+    mediaKind: 'video' | 'article'; captions?: string;
+    blocks: Array<{ type: string; text?: string; src?: string; alt?: string; runs?: Array<{ text: string; href: string }> }>;
+    plainText: string;
+}
+export interface WebSearchResponse {
+    query: string; source: string;
+    results: Array<WebPageShare & { index: number }>;
+}
 export interface ChatSettings { /** 表情包 */ stickers?: Sticker[]; presets: ChatPreset[]; activePreset: string; contacts: Contact[]; voiceText: VoiceTextOptions; profile: ChatProfile; /** 特别关心 */ starred: string[];
-    /** Avatar choices by name ('me' = the user); names not listed use the tavern's avatar, else the first letter. */
+    /** Avatar choices by name ('me' = the user); names not listed use the tavern's avatar, else built-in universal default or first letter. */
     avatars: Record<string, AvatarChoice>;
+    /** Auto-assign sticky non-repeating built-in universal avatars for groups/contacts/strangers without explicit photos (default true). */
+    defaultAvatars?: boolean;
+    /** Whether phone unfriending / blocking / friend-request outcomes are injected into the story prompt (default true). */
+    syncFriends?: boolean;
     /** One wallet for the whole phone. */
     wallet: Wallet;
     /** 逐条显示回复: an open chat shows a reply's messages one by one, after a typing bubble as long as each message. */
-    pace: boolean; }
+    pace: boolean;
+    /** 跨 App 共同生活记忆联动（默认开启，严格按知情范围与分区隔离）。 */
+    withLifeMemory?: boolean;
+    /** 角色联网搜索设置 */
+    webSearch?: WebSearchSettings; }
 /** 零钱 and its 明细 (newest first), decorations bought ('bubble:aurora'), the user's own shop gifts, gifts taken from characters. */
 export interface Wallet { balance: number; ledger: Array<{ id: string; at: number; amount: number; kind: string; note: string; who: string }>; owned: string[]; gifts: ShopGift[]; received: Array<{ id: string; at: number; from: string; name: string; emoji: string; note: string }>; }
 export interface ShopGift { id: string; name: string; emoji: string; price: number; note: string; /** true for a gift the user added */ own?: boolean; }
-export type AvatarChoice = { kind: 'photo'; photoId: string } | { kind: 'text' };
+export type AvatarChoice = { kind: 'photo'; photoId: string } | { kind: 'builtin'; avatarId: string } | { kind: 'text' };
 export interface ChatContact { name: string; source: 'role' | 'manual'; id?: string; voice: boolean; engine: Engine | 'none'; language: string; persona: string; }
-export type ChatKind = 'text' | 'voice' | 'photo' | 'system' | 'redpacket' | 'transfer' | 'location' | 'pat' | 'dice' | 'notice' | 'recall' | 'call' | 'gift';
-export interface CallLine { from: 'me' | string; text: string; translation: string; emotion: string; }
+export type ChatKind = 'text' | 'voice' | 'photo' | 'sticker' | 'system' | 'redpacket' | 'transfer' | 'location' | 'pat' | 'dice' | 'notice' | 'recall' | 'call' | 'gift' | 'song' | 'file' | 'forward' | 'game' | 'post' | 'outfit' | 'web' | 'book' | 'letter';
+/** 自定义气泡 (0.9.33): two CSS texts written against .bubble; worn as profile.bubble 'custom:<id>'. */
+export interface BubbleSet { id: string; name: string; me: string; them: string; at: number; }
+/** 合并转发: one line of a forwarded record. */
+export interface ForwardItem { from: string; text: string; }
+export interface CallLine { heard?: 'pending' | 'generating' | 'playing' | 'played'; from: 'me' | string; text: string; translation: string; emotion: string; }
 /** notice: `text` says what `from` did, with {对方} standing for `target`. recall: a withdrawn message (no content). */
-export interface ChatMessage { id: string; from: 'me' | string; kind: ChatKind; text: string; translation?: string; emotion?: string; photoId?: string; amount?: string; /** kind 'gift': what it is (price 0 when a character sends it) */ gift?: { name: string; emoji: string; price: number }; state?: 'sent' | 'opened' | 'accepted' | 'returned' | 'answered' | 'missed' | 'declined' | 'cancelled'; openedBy?: string; detail?: string; target?: string; quote?: { from: string; text: string }; at: number;
+export type ChatGame =
+    | {type: 'vote'; question: string; options: string[]; votes: Array<{from: string; option: number; why: string}>; open: boolean}
+    | {type: 'truth'; pool: string[]; target: string; choice: '' | '真心话' | '大冒险'}
+    | {type: 'chain'; mode: 'idiom' | 'story'; entries: Array<{from: string; text: string}>; open: boolean; loser: string}
+    | {type: 'ttt' | 'gomoku'; them: string; first: string; moves: Array<{by: string; at: number}>; resigned: string; turn: string; winner: string; line: number[]; open: boolean};
+export interface ChatMessage {
+    recording?: {id: string; duration: number};
+    voiceDuration?: number;
+    updatedAt?: number; url?: string; name?: string; size?: number; fileText?: string; suffix?: string; said?: string;
+    song?: {title: string; artist: string; draft?: string};
+    game?: ChatGame;
+    post?: {id: string; title: string; author: string; text: string; note?: string};
+    outfit?: {name: string; text: string; owner: string; photoId?: string; note?: string};
+    page?: WebPageShare;
+    searchTrace?: WebSearchTrace;
+    book?: {id: string; title: string; subtitle: string; theme: string; spreads: number; coverId: string; text: string};
+    letter?: {text: string; arriveAt: number; opened: boolean; answered: boolean};
+    reactions?: Array<{from: string; emoji: string}>; readingPage?: string; story?: string; storyVer?: string;
+ id: string; from: 'me' | string; kind: ChatKind; text: string; /** kind 'forward' (合并转发) */ title?: string; items?: ForwardItem[]; translation?: string; emotion?: string; photoId?: string; amount?: string; /** kind 'gift': what it is (price 0 when a character sends it) */ gift?: { name: string; emoji: string; price: number }; state?: 'sent' | 'opened' | 'accepted' | 'returned' | 'answered' | 'missed' | 'declined' | 'cancelled'; openedBy?: string; detail?: string; target?: string; quote?: { from: string; text: string }; at: number;
     imageTags?: string; imageVersions?: string[]; imageState?: 'waiting' | 'done' | 'failed'; imageNote?: string;
     /** call: who called (from), how it ended, how long it lasted, what was said and a missed call's voice message. */
     dir?: 'in' | 'out'; duration?: number; lines?: CallLine[]; voicemail?: Omit<CallLine, 'from'>[]; }
@@ -430,17 +586,30 @@ export interface MusicPlaylist { id: string; kind: 'playlist'; at: number; name:
 /** What plays now (the tavern page's player). */
 export interface MusicStatus { phase: 'idle' | 'loading' | 'playing' | 'paused' | 'error'; message: string; track: { title: string; artist: string; from: string; origin: string; id: string; source: string; songId: string } | null; position: number; duration: number; volume: number; queue: number; index: number; mode: 'order' | 'shuffle' | 'one'; from: string; lyric: string; lyricIndex: number; lyrics: { at: number; text: string }[]; }
 export type MusicTrack = Partial<MusicSong> & { title: string; artist?: string; from?: string };
-export interface WardrobeItem { id: string; kind: 'wardrobe-item'; owner: string; name: string; category: string; description: string; photoId?: string; recognized: boolean; at: number; updatedAt: number; }
-export interface WardrobeSet { id: string; kind: 'wardrobe-set'; owner: string; name: string; description: string; items: string[]; at: number; updatedAt: number; }
-export interface WardrobeWear { id: string; kind: 'wardrobe-wear'; owner: string; text: string; from: 'phone' | 'story'; pending: boolean; at: number; }
+export interface WardrobeItem { shared?: boolean; collections?: string[]; cut?: string; age?: string; id: string; kind: 'wardrobe-item'; owner: string; name: string; category: string; description: string; photoId?: string; photoIds?: string[]; naiTags?: string; recognized: boolean; at: number; updatedAt: number; }
+export interface WardrobeSet { id: string; kind: 'wardrobe-set'; photoId?: string; photoIds?: string[]; tags?: string; recordedAt?: number; owner: string; name: string; description: string; items: string[]; at: number; updatedAt: number; }
+export interface WardrobePiece { name: string; category: string; description: string; tags?: string; itemId?: string; }
+export interface WardrobePackPreview { added: number; duplicate: number; conflicts: number; names: string[]; revision: string; }
+export interface WardrobeWear { id: string; kind: 'wardrobe-wear'; owner: string; text: string; from: 'phone' | 'story'; pending: boolean; at: number; items?: string[]; setId?: string; tags?: string; pieces?: WardrobePiece[]; layering?: string; }
 /** 小剧场 (core/generator.js): a script's line (旁白 lines are narration) or a card's HTML. */
 export interface TheaterLine { role: string; text: string; translation: string; emotion: string; narration?: boolean; }
-export interface Theater { id: string; kind: 'theater'; form: 'script' | 'card'; title: string; lines?: TheaterLine[]; html?: string; source: 'story' | 'card'; wish: string; at: number; space?: string; save?: string; }
+export interface Theater { id: string; kind: 'theater'; form: 'script' | 'card' | 'custom'; title: string; lines?: TheaterLine[]; html?: string; body?: string; source: 'story' | 'card'; wish: string; at: number; space?: string; save?: string; }
 export interface GeneratorDirection { title: string; text: string; }
-export interface ChatFriendState { by: 'me' | 'them'; at: number; requests: { text: string; at: number }[]; /** when the user last turned down a 好友申请 */ refused?: number; }
-export interface ChatThread { id: string; type: 'dm' | 'group'; name: string; members: string[]; unread: number; pinned: boolean; muted: boolean; createdAt: number; updatedAt: number; messages: ChatMessage[]; friend?: ChatFriendState; /** 黑名单: what they sent meanwhile (held, never in the chat) and their 好友申请; refused: when the user last turned one down. The list carries count instead of held. */ blocked?: {at: number; held?: {kind: string; text: string; at: number}[]; count?: number; requests: {text: string; at: number}[]; refused?: number}; /** 重新回复的版本 of the last round: what the user's message it answers is, each version's messages, which one shows. */ alts?: {after: string; versions: ChatMessage[][]; shown: number}; }
+export interface ChatFriendState { by: 'me' | 'them'; at: number; requests: { text: string; at: number }[]; /** when the user last turned down a 好友申请 */ refused?: number; reason?: string; }
+export interface ChatThread {
+    space?: string; save?: string; story?: boolean; openedAt?: number; label?: string; windowOf?: string; watch?: boolean; left?: boolean; crowd?: boolean; scene?: string;
+    notice?: {text: string; by: string; at: number}; nicks?: Record<string, string>;
+    post?: Array<{id: string; from: string; text: string; sentAt: number; arriveAt: number}>;
+ id: string; type: 'dm' | 'group'; name: string; members: string[]; silenced?: Record<string, number>; unread: number; pinned: boolean; muted: boolean; createdAt: number; updatedAt: number; messages: ChatMessage[]; friend?: ChatFriendState; /** 黑名单: what they sent meanwhile (held, never in the chat) and their 好友申请; refused: when the user last turned one down. The list carries count instead of held. */ blocked?: {at: number; held?: {kind: string; text: string; at: number}[]; count?: number; requests: {text: string; at: number}[]; refused?: number; reason?: string}; /** 重新回复的版本 of the last round: what the user's message it answers is, each version's messages, which one shows. */ alts?: {after: string; versions: ChatMessage[][]; shown: number}; }
 /** streak: 聊天火花, days in a row both sides wrote. */
-export interface ChatThreadSummary extends Omit<ChatThread, 'messages'> { count: number; last: ChatMessage | null; streak: number; }
+export interface ChatThreadSummary extends Omit<ChatThread, 'messages' | 'alts'> { count: number; last: ChatMessage | null; streak: number; }
+export interface ChatThreadWindowOptions { limit?: number; beforeId?: string; afterId?: string; aroundId?: string; fromId?: string; startId?: string; fallbackStart?: number; }
+export interface ChatThreadWindow extends ChatThread {
+    totalMessages: number; windowStart: number; windowEnd: number;
+    hasOlder: boolean; olderCount: number; hasNewer: boolean; newerCount: number;
+    lastMessageId: string | null; lastContactAt?: number; unreadAnchorId?: string | null;
+    lastRoundAfter?: string; openBoards?: ChatMessage[]; partial: boolean;
+}
 export type ChatMessageInput = Omit<ChatMessage, 'id' | 'at'>;
 export interface PromptPlanEntry {
     key: string;
@@ -525,27 +694,39 @@ export interface EngineSchema {
     /** Fish S1 tone and sound tags (empty for other models). */
     sounds: string[];
 }
-/** What is left on a voice account. ElevenLabs: credits of the current period. Fish: API balance in US dollars. */
+/** What is left on a custom TTS account when the preset declares a balance endpoint. */
+export type CustomBalance =
+    | { engine: 'custom'; setId?: string; kind: 'balance'; value: number; prefix: string; unit: string; decimals: number; pending: boolean | null; free: boolean | null; tier: string; status: string }
+    | { engine: 'custom'; setId?: string; kind: 'quota'; used: number; limit: number; left: number; prefix: string; unit: string; decimals: number; resetAt: number | null; tier: string; status: string }
+    | { engine: 'custom'; setId?: string; kind: 'usage'; used: number; prefix: string; unit: string; decimals: number; period: string; tier: string; status: string }
+    | { engine: 'custom'; setId?: string; kind: 'unsupported'; note: string };
+/** What is left on a voice account. ElevenLabs: credits of the current period. Fish: API balance in US dollars. Custom: declarative balance. */
 export type VoiceBalance =
     | { engine: 'eleven'; kind: 'characters'; used: number; limit: number; left: number; resetAt: number | null; tier: string; status: string }
-    | { engine: 'fish'; kind: 'credit'; credit: number; free: boolean };
-export interface VoiceQuery { search?: string; page?: number; token?: string; }
+    | { engine: 'fish'; kind: 'credit'; credit: number; free: boolean }
+    | CustomBalance;
+export interface VoiceQuery { kind?: 'voice' | 'model'; search?: string; page?: number; token?: string; }
 export interface VoiceList {
-    voices: Array<{ id: string; name: string }>;
+    error?: string;
+    voices: Array<{ id: string; name: string; info?: string }>;
     more: boolean;
     token: string;
     note: string;
 }
 
-export type PhoneApp = 'roles' | 'engines' | 'presets' | 'library' | 'gallery' | 'notes' | 'listen' | 'settings' | 'draw' | 'chat';
-export type BuiltinWallpaper = 'sky' | 'silver' | 'midnight' | 'rose' | 'sand' | 'aero';
+export type PhoneApp = 'roles' | 'engines' | 'presets' | 'library' | 'gallery' | 'notes' | 'listen' | 'settings' | 'draw' | 'chat' | 'forum' | 'peek' | 'sounds' | 'assistant' | 'music' | 'picbook' | 'games' | 'paint' | 'vn' | 'logs' | 'indie' | 'ledger' | 'wardrobe' | 'generator' | 'bookshelf' | 'browser' | 'story' | 'journal';
+export type BuiltinWallpaper = 'sky' | 'silver' | 'midnight' | 'rose' | 'sand' | 'aero' | 'fresh' | 'custom';
 /** Look of the whole phone: colours, cards, buttons and icons. Each skin also has a matching wallpaper of the same key. */
-export type PhoneSkin = 'sky' | 'aero';
+export type PhoneSkin = 'sky' | 'aero' | 'fresh' | 'custom';
 export type PhoneGlyph = 'default' | PhoneApp | 'wave' | 'book' | 'music' | 'camera' | 'sliders' | 'note' | 'person' | 'microphone' | 'star' | 'headphones';
-export type Wallpaper = { kind: 'builtin'; key: BuiltinWallpaper } | { kind: 'photo'; photoId: string };
-export type AppIcon = { kind: 'glyph'; key: PhoneGlyph } | { kind: 'photo'; photoId: string };
+export type Wallpaper = { kind: 'builtin'; key: BuiltinWallpaper } | { kind: 'photo'; photoId: string } | { kind: 'look'; id: string };
+export type AppIcon = { kind: 'glyph'; key: PhoneGlyph } | { kind: 'photo'; photoId: string } | { kind: 'look'; id: string };
+export type PhoneWidgetKind = 'calendar' | 'clock' | 'playing' | 'chat' | 'cast' | 'photo' | 'notes' | 'battery' | 'wallet' | 'journal';
+export interface PhoneWidget { id: string; kind: PhoneWidgetKind; size: 's' | 'm' | 'l'; }
 export interface PhonePreferences {
+    widgets: PhoneWidget[];
     wallpaper: Wallpaper;
+    wallpaperNight?: Wallpaper | null;
     icons: Partial<Record<PhoneApp, AppIcon>>;
     iconStyle: 'color' | 'glass' | 'mono';
     /** The colour of 单色 icons; none: grey. */
@@ -570,8 +751,9 @@ export interface PhoneCatalog {
     readonly skins: readonly PhoneSkin[];
 }
 export interface LocalTimestamps { createdAt: number; updatedAt: number; }
-export interface Note extends LocalTimestamps { id: string; title: string; text: string; }
-export interface NoteInput { id?: string; title?: string; text?: string; }
+export interface NoteSource { chatId: string; chat: string; characterId: string; character: string; messageId: number; sentAt?: string | number; }
+export interface Note extends LocalTimestamps { id: string; title: string; text: string; source?: NoteSource; }
+export interface NoteInput { id?: string; title?: string; text?: string; source?: NoteSource; }
 export interface MediaMetadata extends LocalTimestamps {
     id: string;
     name: string;
@@ -605,24 +787,58 @@ export interface AudioMetadata {
 }
 export interface CachedAudio { key: string; at: number; bytes: number; metadata: AudioMetadata; }
 export interface CacheStats { count: number; bytes: number; /** The most it keeps before the oldest go. */ limit: number; available: boolean; }
-export interface VoicePoolEntry { engine: 'fish' | 'mini' | 'eleven' | 'mimo' | 'doubao' | 'custom'; voice: string; model: string; name: string; gender: 'female' | 'male' | ''; age: 'child' | 'young' | 'adult' | 'old' | ''; style: string; }
+export interface VoicePoolEntry { engine: 'fish' | 'mini' | 'eleven' | 'mimo' | 'doubao' | 'custom'; voice: string; model: string; name: string; gender: 'female' | 'male' | ''; age: 'child' | 'young' | 'adult' | 'old' | ''; style: string; group?: string; }
 export interface LibraryStats { bytes: number; limit: number; notes: number; photos: number; favorites: number; references: number; vibes: number; /** Bytes by kind: notes, photos, favorites, references, vibes, phone. */ sizes: Record<string, number>; }
-export type LibraryCollection = 'favorites' | 'cache' | 'photos' | 'notes';
+export type GeneratedPhotoSource = 'draw' | 'chat' | 'peek' | 'moments' | 'chatapp' | 'assistant' | 'book' | 'wardrobe' | 'plugin';
+export type LibraryCollection = 'favorites' | 'cache' | 'photos' | 'notes' | 'books';
 
 export type BackendEvent =
     | ({ type: 'playback'; revision: number } & PlaybackSnapshot)
     | ({ type: 'audio-ready'; revision: number } & ReadyAudio)
     | { type: 'settings'; revision: number; state: Settings }
-    | { type: 'assistant'; revision: number; threadId?: string; settings?: boolean; deleted?: boolean; busy?: boolean; error?: string }
-    | { type: 'keys'; revision: number; engine: Engine; configured: boolean }
+    | { type: 'assistant'; revision: number; threadId?: string; settings?: boolean; deleted?: boolean; busy?: boolean; error?: string; progress?: boolean; restored?: boolean; persisted?: boolean; memoryReset?: boolean }
+    | { type: 'keys'; revision: number; engine: KeyEngine; configured: boolean }
     | { type: 'library'; revision: number; collection: LibraryCollection }
     | { type: 'phone'; revision: number; preferences: PhonePreferences }
     | { type: 'draw'; revision: number; phase?: 'generating' | 'done' | 'error' | 'cancelled'; message?: string; subscription?: NovelAISubscription; queue?: DrawJob[]; /** Why the cloud queue could not be used, when it could not. */ cloud?: string }
     /** A chat changed; typing is set while a reply is being generated. threadId is null when a chat was created. */
-    | { type: 'chat'; revision: number; threadId: string | null; typing?: boolean; bring?: boolean };
+    | { type: 'chat'; revision: number; threadId: string | null; reason?: 'read'; typing?: boolean; searchStatus?: string; bring?: boolean; friend?: boolean; request?: boolean; held?: boolean; incoming?: {from: string; text: string; kind: string; count: number} }
+    | { type: 'albums' | 'looks' | 'logs' | 'paint' | 'ledger' | 'wardrobe' | 'theater' | 'partition' | 'references' | 'journal' | 'life-memory'; revision: number }
+    | { type: 'forum' | 'peek'; revision: number; busy?: boolean }
+    | { type: 'sounds'; revision: number; busy?: boolean; missing?: boolean }
+    | { type: 'moments'; revision: number; busy?: boolean; drawn?: boolean; kind?: string }
+    | { type: 'music'; revision: number; library?: boolean; heard?: boolean; logins?: boolean; settings?: boolean; status?: boolean; draft?: string; step?: [number, number] }
+    | { type: 'wallet'; revision: number; balance?: number }
+    | { type: 'call'; revision: number; call: CallState | null }
+    | ({ type: 'sync'; revision: number } & SyncStatus)
+    | { type: 'balance'; revision: number; engine: KeyEngine; balance?: VoiceBalance; stale?: boolean; switched?: boolean }
+    | { type: 'memory'; revision: number; threadId: string; persisted?: boolean; reset?: boolean }
+    | { type: 'assistant-memory'; revision: number; threadId: string }
+    | { type: 'peeked'; revision: number; name: string }
+    | { type: 'space'; revision: number; space: ReturnType<BackendAPI['phoneSpace']> }
+    | { type: 'games'; revision: number; game: string }
+    | { type: 'generator'; revision: number; busy?: string; steer?: GeneratorDirection | null }
+    | { type: 'story'; revision: number; scope?: string; status?: string; busy?: boolean; activated?: boolean }
+    | ({ type: 'bedtime'; revision: number } & Partial<ReturnType<BackendAPI['bedtimeStatus']>>);
 
 /** Framework-independent facade. Methods may throw validation/lifecycle errors. */
+export interface KeyStoreStatus {
+    mode: string;
+    fallback: boolean;
+    canRetry: boolean;
+    reason: string;
+    failedEngines: string[];
+    count: number;
+}
 export interface BackendFacade {
+    listReadingBooks(): Promise<any[]>;
+    getReadingBook(id: string): Promise<any>;
+    readingBookFile(id: string): Promise<any>;
+    addReadingBook(data: any, blob: Blob, cover?: Blob): Promise<any>;
+    updateReadingBook(id: string, patch: any): Promise<any>;
+    deleteReadingBook(id: string): Promise<void>;
+    updateReadingBooks(ids: string[], patch: any): Promise<any[]>;
+    deleteReadingBooks(ids: string[]): Promise<number>;
     getRequestLogs(): Array<{id: string; at: number; source: string; level: 'info' | 'warn' | 'error'; state: string; duration?: number; request: unknown; response?: unknown}>;
     clearRequestLogs(): void;
     reportDiagnostic(source: string, detail: Record<string, unknown>, level?: 'info' | 'warn' | 'error'): void;
@@ -656,18 +872,30 @@ export interface BackendFacade {
     vnCast(): Array<{ name: string; appearance: string; sprite: string; seed: number; alts: VnGroup['alts']; mix: boolean; looks: Record<string, VnGroup>; actions: VnAction[]; outfits: VnOutfit[]; models: VnModel[]; useModel: string; /** The one in use. */ model: VnModel | null }>;
     /** The drawing request for a character's 立绘; appearance / rule: changed for this one picture. */
     vnSpriteRequest(name: string, options?: { appearance?: string; rule?: string; extra?: string; seed?: number }): { prompt: string; negative: string; characters: Array<{ prompt: string; negative: string; position: number }>; params: Record<string, unknown> };
-    saveRoute(route: RouteInput): Route;
+    saveRoute(route: RouteInput, options?: {mergeIds?: string[]}): Route;
     /** 候选音色池: the voices 自动挑音色 picks from first. */
-    saveVoicePool(list: VoicePoolEntry[]): VoicePoolEntry[];
+    saveVoicePool(list: VoicePoolEntry[], groups?: DrawStyleGroup[] | null): VoicePoolEntry[];
     /** 自动挑音色 for one character again (in the tavern): resolves to the saved route, marked autoVoice. */
     autoPickVoice?(name: string): Promise<Route>;
+    /** Lists available character card, user persona and world-info sources for one-click role extraction. */
+    roleExtractSources?(): Promise<{ cardName: string; hasCharCard: boolean; cardChars: number; userName: string; hasUserPersona: boolean; userChars: number; books: Array<{ name: string; from: string[]; entryCount: number; chars: number; defaultChecked: boolean }> }>;
+    /** Extracts candidate roles (and optional recommended groups) from selected character card, user persona and world-info sources. */
+    roleExtractRun?(options?: { includeChar?: boolean; includeUser?: boolean; books?: string[]; includeAppearance?: boolean; includeGroups?: boolean; signal?: AbortSignal }): Promise<{ roles: Array<{ name: string; aliases: string[]; gender: string; relation: string; persona: string; appearance?: string; exists: boolean; existingName: string }>; groups?: Array<{ name: string; watch: boolean; crowd: boolean; members: string[]; missingMembers: string[]; scene: string; reason: string; exists: boolean }>; stats: { truncated: boolean; totalChars: number; loreCount: number } }>;
+    /** Matches existing contacts, character card, user persona and world-info sources to a natural-language group idea. */
+    groupSuggestRun?(options?: { wish?: string; includeChar?: boolean; includeUser?: boolean; books?: string[]; signal?: AbortSignal }): Promise<{ groups: Array<{ name: string; watch: boolean; crowd: boolean; members: string[]; missingMembers: string[]; scene: string; reason: string; exists: boolean }>; newRoles: Array<{ name: string; aliases: string[]; gender: string; relation: string; persona: string; exists: boolean; existingName: string }>; stats: { truncated: boolean; totalChars: number; loreCount: number } }>;
     deleteRoute(id: string): Settings;
+    /** Unbinds a role from the open card (and its saves) without deleting the role itself. */
+    untagRoleCard(id: string): Route | null;
     /** Several at once: one save. */
     deleteRoutes(ids: string[]): Settings;
     /** Roles that are one person: the first with a voice stays, the others' names become its 别名. Returns the one kept. */
     mergeRoutes(ids: string[]): Route;
     /** The role list in a new order with its groups (a role's id under `style`). */
     arrangeRoles(tree: Array<{style: string} | {group: Partial<RoleGroup>; styles: string[]}>): Route[];
+    /** Saves the unified cross-engine pronunciation dictionary. */
+    savePronunciation(value: PronunciationState): PronunciationState;
+    /** Reorders and groups the unified pronunciation dictionary while preserving group master switches and scopes. */
+    arrangePronunciation(tree: Array<{style: string} | {group: Partial<PronunciationGroup>; styles: string[]}>): PronunciationState;
     /** Once: roles met before there were groups go in a group of the card they were first met in. Whether anything was done. */
     sortRolesByCard(cards?: Array<{key: string; name: string}>): boolean;
     /** The tavern's cards and group chats, by the key roles remember them by (in the tavern). */
@@ -686,15 +914,35 @@ export interface BackendFacade {
     previewPrompt(preset?: Preset): string;
     promptPlan(): PromptPlanEntry[];
     parse(text: string): ParsedDialogue;
-    /** ElevenLabs or Fish balance; null without a key. Cached for a minute unless `refresh`. */
-    voiceBalance(engine: 'eleven' | 'fish', refresh?: boolean): Promise<VoiceBalance | null>;
+    /** ElevenLabs, Fish, or declarative Custom balance; null without a key. Cached for a minute unless `refresh`. */
+    voiceBalance(engine: 'eleven' | 'fish' | 'custom', refresh?: boolean): Promise<VoiceBalance | null>;
     keyStatus(engine: KeyEngine): boolean;
+    fishSubscriptionStatus(): {connected: boolean; transport?: 'tt-mcp'};
+    fishSubscriptionConnect(): Promise<{connected: boolean}>;
+    fishSubscriptionResume(): Promise<{connected: boolean}>;
+    fishSubscriptionCompleteManual(text: string): Promise<{connected: boolean}>;
+    fishSubscriptionTrace(): {at: number, ev: string, msg: string}[];
+    fishSubscriptionDisconnect(): Promise<void>;
+    fishSubscriptionBalance(): Promise<string>;
+    /** Subscription credits, not developer API dollars; null means the service returned no recognizable balance. */
+    fishSubscriptionCredits(refresh?: boolean): Promise<{remaining: number | null; detail: string; checkedAt: number; account?: {package: number | null; extra: number | null; team: string; plan: string; cycleEndsAt: string; textLimit: number | null}}>;
+    /** The models Fish's own subscription tool declares, as last read. `known` is false when Fish publishes no list:
+     *  then nothing is claimed about which models credits cover, and the API's directory is not passed off as it. */
+    fishSpeechModels(): {known: boolean; models: string[]; declared: string; key: string};
+    /** Reads the tool list once if it has not been read yet. */
+    fishSpeechModelsLoad(): Promise<{known: boolean; models: string[]; declared: string; key: string}>;
+    /** Asks Fish again (the kept list is dropped first, and another account's list is never reused). */
+    fishSpeechModelsRefresh(): Promise<{known: boolean; models: string[]; declared: string; key: string}>;
     /** The last 4 characters of the saved key ('' when none is saved), to tell which key is in use. */
     keyHint(engine: KeyEngine): string;
     /** Several keys (Fish): how many, which one is in use (1-based) and how many were refused while this page is open. */
     keyPool(engine: Engine): { count: number; current: number; refused: number } | null;
-    /** The saved keys of a voice engine: last 4 characters, whether in use, whether refused while this page is open. */
-    keyList(engine: Engine): Array<{ tail: string; current: boolean; refused: boolean }>;
+    /** The saved keys of a voice engine: last 4 characters, optional note, whether in use, whether refused while this page is open. */
+    keyList(engine: Engine): Array<{ tail: string; current: boolean; refused: boolean; note?: string }>;
+    /** Optional user note for one saved key (engine + optional index or text preset id). */
+    keyNote(engine: KeyEngine, selector?: number | string): string;
+    /** Sets or clears a user note for one saved key (stored by non-reversible fingerprint, never raw key). */
+    setKeyNote(engine: KeyEngine, note: string, selector?: number | string): string;
     /** Adds keys (several, one per line) after those saved; returns how many were new. */
     addKeys(engine: Engine, value: string): number;
     /** Deletes the saved key at this place in keyList (0-based). */
@@ -703,6 +951,12 @@ export interface BackendFacade {
     useKey(engine: Engine, index: number): void;
     setKey(engine: KeyEngine, key: string): void;
     clearKey(engine: KeyEngine): void;
+    /** Current health and persistence status of the local browser key store. */
+    keyStoreStatus(): KeyStoreStatus;
+    /** Waits for pending key store writes to commit to IndexedDB (rejecting if persistence fails). */
+    flushKeys(engines?: string[] | null): Promise<KeyStoreStatus>;
+    /** Re-opens IndexedDB after a transient cold-start/background failure and re-hydrates/flushes keys. */
+    recoverKeyStore(): Promise<KeyStoreStatus & { recovered: boolean }>;
     saveDraw(patch: DrawSettingsPatch): DrawSettings;
     imageConnectionList(engine: 'nai' | 'gpt'): ImageConnectionInfo[];
     saveImageConnection(engine: 'nai' | 'gpt', patch?: Partial<ImageConnection> & {key?: string}): ImageConnectionInfo;
@@ -745,7 +999,8 @@ export interface BackendFacade {
     /** Puts a picture into ComfyUI's input folder; answers the name to put in the node. */
     comfyUploadPicture(file: File): Promise<string>;
     /** after: a new style (a copy) goes right below this one, in its group. */
-    saveStyle(style: Omit<DrawStyle, 'id'> & { id?: string; after?: string }): DrawStyle;
+    importStylePack(data: unknown): number;
+    saveStyle(style: Omit<DrawStyle, 'id' | 'params'> & { id?: string; after?: string; params?: Partial<DrawStyleParams> }): DrawStyle;
     deleteStyle(id: string): DrawSettings;
     /** Several at once; at least one has to stay. */
     deleteStyles(ids: string[]): DrawSettings;
@@ -832,6 +1087,16 @@ export interface BackendFacade {
     selectCustomSet(id: string): void;
     /** Its key goes too; roles that used it follow the set in use. At least one set stays. */
     deleteCustomSet(id: string): void;
+    /** Binds the active (or specified) custom set's saved API key to its current upstream origin. */
+    authorizeCustomKeyOrigin(setId?: string): { id: string; keyOrigin: string };
+    /** Whitelist-rebuilt, credential-scrubbed declarative preset JSON export (never includes keys or personal overrides). */
+    exportCustomPreset(setId?: string): { envelope: { kind: string; schemaVersion: number; preset: Record<string, unknown> }; json: string; warnings: string[] };
+    /** Pure validation preview of a community custom preset JSON (zero writes, zero network calls). */
+    inspectCustomPresetImport(source: string | Record<string, unknown>): { name: string; note: string; origin: string; templateId: string; templateVersion: string; params: Record<string, unknown>; controlsCount: number; hasBalance: boolean; warnings: string[]; matchingSet: { id: string; name: string; version: string } | null; activeSet: { id: string; name: string; hasKey: boolean; origin: string } | null; originChanged: boolean; prevOrigin: string };
+    /** Imports a declarative custom preset JSON without issuing any network requests, preserving User Overrides on update. */
+    importCustomPreset(source: string | Record<string, unknown>, options?: { mode?: 'auto' | 'update' | 'new'; targetSetId?: string }): { mode: 'updated' | 'created'; set: { id: string; name: string; current: boolean; url: string; service: string; voices: number; configured: boolean; tail: string } | undefined; originChanged: boolean; prevOrigin: string; nextOrigin: string; warnings: string[] };
+    /** Declarative custom balance/quota/usage query for the active or specified set. */
+    customBalance(refresh?: boolean, setId?: string): Promise<CustomBalance | null>;
     lineState(line: DialogueLine): Promise<LineState>;
     /** Persists the volume; valid values are 0 through 1. */
     setVolume(value: number): Promise<PhonePreferences>;
@@ -845,7 +1110,7 @@ export interface BackendFacade {
     /** The parts a backup can hold, key -> label. */
     backupParts(): Record<'settings' | 'vnFiles' | 'chats' | 'memories' | 'assistant' | 'moments' | 'forum' | 'peek' | 'notes' | 'photos' | 'favorites' | 'vibes' | 'books' | 'music' | 'sounds' | 'paint' | 'ledger' | 'keys', string>;
     /** What the backup page shows of the parts that are not simply counted. */
-    backupCounts(): Promise<{forum: number; peek: number; ledger: number; playlists: number; songs: number; musicBytes: number; sounds: number; soundBytes: number; works: number; workBytes: number}>;
+    backupCounts(): Promise<{wardrobe: number; theater: number; games: Array<{game: string; day: number}>; looks: number; lookBytes: number; forum: number; peek: number; ledger: number; playlists: number; songs: number; musicBytes: number; sounds: number; soundBytes: number; works: number; workBytes: number}>;
     /** 账本: one row a day between two days ('YYYY-MM-DD'), the oldest first. */
     ledgerDays(from?: string, to?: string): Promise<{day: string; text?: Record<string, {calls: number; input: number; output: number}>; voice?: Record<string, {lines: number; chars: number}>; image?: Record<string, number>; anlas?: number; embed?: {calls: number; chars: number}; sfx?: number}[]>;
     clearLedger(): Promise<void>;
@@ -853,11 +1118,11 @@ export interface BackendFacade {
     paintChanged(gone?: string[]): void;
     /** A backup file of the chosen parts, named for saving. Never contains keys. */
     /** parts may include 'keys', which needs `password` (at least 6 characters): the keys are sealed with it. */
-    exportBackup(parts: string[], version?: string, options?: { password?: string }): Promise<{ blob: Blob; name: string }>;
+    exportBackup(parts: string[], version?: string, options?: { password?: string; skipMissing?: boolean }): Promise<{ blob: Blob; name: string; skipped?: { path: string; owner: string }[] }>;
     /** What a backup file holds; rejects when it is not an ST-iPhonie backup. */
     inspectBackup(file: Blob): Promise<{ version: string; createdAt: number; summary: { settings: { roles: number; presets: number } | null; chats: number | null; memories: number | null; assistant: number | null; moments: number | null; notes: number | null; photos: number | null; favorites: number | null; vibes: { vibes: number; groups: number } | null; keys: number | null } }>;
     /** Restores the chosen parts; replace empties those kinds of data first. Returns how many of each came back. */
-    importBackup(file: Blob, options: { parts: string[]; replace?: boolean; password?: string }): Promise<{ settings?: boolean; chats?: number; memories?: number; assistant?: number; moments?: number; notes?: number; photos?: number; favorites?: number; vibes?: number; vibeGroups?: number; references?: number; phone?: number; keys?: number }>;
+    importBackup(file: Blob, options: { parts: string[]; replace?: boolean; password?: string }): Promise<{ settings?: boolean; vnFiles?: number; books?: number; bookshelf?: number; forum?: number; peek?: number; music?: number; sounds?: number; paint?: number; games?: number; ledger?: number; looks?: number; albums?: number; wardrobe?: number; theater?: number; chats?: number; memories?: number; assistant?: number; moments?: number; notes?: number; photos?: number; favorites?: number; vibes?: number; vibeGroups?: number; references?: number; phone?: number; keys?: number }>;
     /** The audio of a favorite, a cached line, or a line with its speaker's current voice, named for saving.
      *  Rejects when that line has not been generated yet. */
     audioFile(ref: { favorite: string } | { key: string } | { line: { role: string; text: string; emotion?: string; translation?: string } }): Promise<{ blob: Blob; name: string }>;
@@ -879,6 +1144,8 @@ export interface BackendFacade {
     /** 压缩旧图: the album's PNGs not made smaller yet, saved more than `days` days ago (0: all), without the wallpaper, icons,
      *  avatars and chat background. */
     packablePhotos(days?: number): Promise<{photos: {id: string; name: string; size: number}[]; count: number; bytes: number}>;
+    unkeptPhotos(): Promise<{photos: {id: string; name: string; size: number}[]; count: number; bytes: number; kept: number}>;
+    deleteUnkeptPhotos(ids: string[]): Promise<{count: number; bytes: number; kept: number}>;
     /** Keeps these photos as WebP (JPEG) at full size; the originals are gone. Bytes are of the ones made smaller. */
     packPhotos(ids: string[]): Promise<{count: number; skipped: number; before: number; after: number}>;
     deletePhoto(id: string): Promise<boolean>;
@@ -890,7 +1157,7 @@ export interface BackendFacade {
     /** 绘本 (core/book.js): the shelf, newest first; one book; keep one (made or changed); throw one away (its drawn pictures stay in 相册). */
     listBooks(): Promise<Book[]>;
     getBook(id: string): Promise<Book | null>;
-    saveBook(book: Book): Promise<Book>;
+    saveBook(book: Book, options?: {fields?: ('title' | 'subtitle')[]; preserveReaders?: boolean}): Promise<Book>;
     deleteBook(id: string): Promise<boolean>;
     getPhone(): Promise<PhonePreferences>;
     savePhone(patch: PhonePatch): Promise<PhonePreferences>;
@@ -909,16 +1176,16 @@ export interface BackendFacade {
     saveLook(look: Record<string, any>): Promise<boolean>;
     renameLook(id: string, patch: {name: string; author?: string}): Promise<boolean>;
     deleteLook(id: string): Promise<boolean>;
-    lookFiles(id: string): Promise<{wallpaper: Blob | null; icons: Record<string, {blob: Blob; clear: boolean}>} | null>;
+    lookFiles(id: string): Promise<{wallpaper: Blob | null; wallpaperNight?: Blob | null; icons: Record<string, {blob: Blob; clear: boolean}>} | null>;
     libraryStats(): Promise<LibraryStats>;
     /** What this browser gives the site (quota, 0 when it does not say), the share for 本地资料 and for the voice cache, and whether it keeps them when space runs short. */
     storageBudget(): Promise<{ quota: number; library: number; voice: number; persisted: boolean }>;
     /** Album photos made by drawing (the workbench and in-text pictures). */
     /** The photos the phone drew, by where: 绘图 App (draw), 正文图片 (chat), 查手机 (peek), 朋友圈 (moments). */
-    generatedPhotos(): Promise<{ count: number; bytes: number; sources: Record<'draw' | 'chat' | 'peek' | 'moments' | 'chatapp' | 'assistant', { label: string; count: number; bytes: number }> }>;
+    generatedPhotos(): Promise<{ count: number; bytes: number; sources: Record<GeneratedPhotoSource, { label: string; count: number; bytes: number }> }>;
     /** Deletes those photos from the album; returns how many were deleted. Imported photos stay. */
     /** Deletes the drawn photos of those sources (all when none); what showed them goes back to «not drawn». */
-    deleteGeneratedPhotos(sources?: Array<'draw' | 'chat' | 'peek' | 'moments' | 'chatapp' | 'assistant'>): Promise<number>;
+    deleteGeneratedPhotos(sources?: GeneratedPhotoSource[]): Promise<number>;
     saveChatPreset(preset: Partial<ChatPreset> & { name: string }): ChatPreset;
     /** Independent assistant settings; no conversation or model context is saved here. */
     saveAssistant(patch: Partial<AssistantSettings>): AssistantSettings;
@@ -943,9 +1210,9 @@ export interface BackendFacade {
     saveSounds(patch: Partial<SoundSettings>): SoundSettings;
     saveMusic(patch: Partial<MusicSettings>): MusicSettings;
     /** Searches the enabled music sources (or one): songs (kind 'song', the default), or albums / artists (groups); page 0, 1, … (more: a full page came). */
-    searchMusic(query: string, sourceId?: string | Partial<MusicSource>, options?: { kind?: 'song' | 'album' | 'artist' | 'playlist'; page?: number }): Promise<{ songs?: MusicFound[]; groups?: MusicGroup[]; errors: { source: string; message: string }[]; more: boolean }>;
+    searchMusic(query: string, sourceId?: string | Partial<MusicSource>, options?: { kind?: 'song' | 'album' | 'artist' | 'playlist'; page?: number; seen?: string[] }): Promise<{ songs?: MusicFound[]; groups?: MusicGroup[]; errors: { source: string; message: string }[]; more: boolean; unpaged?: string[] }>;
     /** The songs of an album, artist or playlist a search found: a page of `limit` (at most 200), from `offset`. */
-    groupSongs(sourceId: string, kind: 'album' | 'artist' | 'playlist', id: string, page?: number, options?: { limit?: number; offset?: number }): Promise<{ songs: MusicFound[]; more: boolean }>;
+    groupSongs(sourceId: string, kind: 'album' | 'artist' | 'playlist', id: string, page?: number, options?: { limit?: number; offset?: number; seen?: string[] }): Promise<{ songs: MusicFound[]; more: boolean; unpaged?: boolean }>;
     /** 正文点的歌, newest first. */
     listHeard(): Promise<MusicHeard[]>;
     forgetHeard(ids: string[]): Promise<boolean>;
@@ -953,6 +1220,7 @@ export interface BackendFacade {
     musicLink(sourceId: string | Partial<MusicSource>, songId: string, hint?: { title?: string; artist?: string }): Promise<string>;
     musicLyric(sourceId: string, songId: string, hint?: { title?: string; artist?: string }): Promise<string>;
     /** Go Music (the user's go-music-api): which platforms it holds a login for — never the Cookies themselves. */
+    goMusicQrSources(sourceId: string | Partial<MusicSource>): Promise<string[]>;
     goMusicLogins(sourceId: string | Partial<MusicSource>): Promise<Record<string, boolean>>;
     /** A pasted Cookie sent on to the backend ('' logs that platform out there); the phone keeps nothing. */
     goMusicSetCookie(sourceId: string | Partial<MusicSource>, platform: string, cookie: string): Promise<Record<string, boolean>>;
@@ -1010,18 +1278,23 @@ export interface BackendFacade {
     dismissMissing(type: 'sfx' | 'ambience', name: string): Promise<void>;
     /** ElevenLabs makes the sound from an English description and it is kept. */
     generateSound(input: { name: string; type: 'sfx' | 'ambience'; describe: string }): Promise<SoundRow>;
+    /** 「ElevenLabs 做一个声音」 (0.9.37): one take, not kept. model 'v3' | 'v2'; seconds 0: automatic; format 'mp3' | 'mp3hq' | 'wav'. */
+    makeSoundTake(input: { text: string; model?: 'v3' | 'v2'; loop?: boolean; seconds?: number; influence?: number; format?: 'mp3' | 'mp3hq' | 'wav' }): Promise<{ blob: Blob; cost: number | null; text: string }>;
+    /** A take kept: into the library as an ElevenLabs sound. */
+    keepSoundTake(input: { name: string; type?: 'sfx' | 'ambience'; layer?: 'bed' | 'dot'; describe?: string; blob: Blob }): Promise<SoundRow>;
     /** 音效包 (JSON) of these sounds, all when none. */
     exportSounds(ids?: string[] | null, name?: string): Promise<Blob>;
     importSounds(file: Blob | string, options?: { source?: 'pack' | 'mine' | 'eleven' }): Promise<{ added: number; skipped: number; name: string }>;
     saveText(patch: TextPatch): TextSettings;
-    saveTextPreset(draft: TextPreset, key?: string): TextPreset;
-    renameTextPreset(id: string, name: string): TextSettings;
-    deleteTextPreset(id: string): TextSettings;
     saveEmbed(patch: Partial<EmbedSettings>): EmbedSettings;
     embedReady(): boolean;
     embedModels(draft?: Partial<EmbedSettings>): Promise<string[]>;
     /** Turns a test sentence into a vector; resolves with its size. */
-    embedTest(draft?: Partial<EmbedSettings>): Promise<number>;
+    embedTest(draft?: Partial<EmbedSettings> & { advanced?: boolean }): Promise<number>;
+    /** The key of one embedding model preset (each preset keeps its own). */
+    setEmbedKey(id: string, key: string): void;
+    clearEmbedKey(id: string): void;
+    embedKeyHint(id: string): string;
     /** The key of one text model preset (each preset keeps its own). */
     setTextKey(id: string, key: string): void;
     clearTextKey(id: string): void;
@@ -1033,23 +1306,56 @@ export interface BackendFacade {
     syncNow(): Promise<SyncStatus>;
     /** Deletes the phone's copy in the tavern; resolves to how many files went (0: there was none). */
     clearSyncFiles(): Promise<number>;
+    /** Inspects whether an encrypted key vault exists in the tavern without changing local keys. */
+    inspectKeyVault(): Promise<KeyVaultStatus>;
+    /** Enables encrypted key vault sync to the tavern using a master password (>= 6 chars). */
+    enableKeyVault(password: string): Promise<{ count: number; restored: number; status: SyncStatus }>;
+    /** Unlocks and restores keys from the tavern's encrypted key vault using the master password. */
+    unlockKeyVault(password: string, options?: { mode?: 'merge' | 'replace' }): Promise<{ restored: number; engines: KeyEngine[]; status: SyncStatus }>;
+    /** Re-encrypts local keys under a new master password and uploads to the tavern. */
+    changeKeyVaultPassword(password: string): Promise<{ count: number; status: SyncStatus }>;
+    /** Turns off encrypted key vault sync (optionally deleting the remote encrypted file; local keys stay untouched). */
+    disableKeyVault(options?: { removeRemote?: boolean }): Promise<SyncStatus>;
+    /** Deletes only the encrypted key vault file from the tavern; local keys stay untouched. */
+    clearKeyVault(): Promise<SyncStatus>;
+    /** Runs one encrypted key vault sync cycle with the tavern. */
+    syncKeyVaultNow(): Promise<KeyVaultStatus>;
     /** Model ids the custom text API lists (a free connection check); `draft` are options not saved yet. */
-    textModels(draft?: TextPatch, key?: string): Promise<string[]>;
+    textModels(draft?: TextPatch): Promise<string[]>;
     /** Checks NovelAI or the relay: the drawing route (an empty request, nothing drawn, no Anlas) and the subscription. */
     /** Checks the Fish relay (or Fish itself): the speech path and the voice list; status 0 = no answer (address, CORS, HTTPS). */
     fishCatalog(): Promise<boolean>;
+    voiceModels(engine: Exclude<Engine, 'custom'>, connection?: ConnectionPatch, refresh?: boolean): Promise<{
+        models: Array<{ id: string; name: string; supported: boolean; reason: string }>;
+        source: 'official' | 'cache' | 'preset'; note: string; at?: number;
+    }>;
     fishProbe(): Promise<{ relay: boolean; base: string; openaiUrl: string; api: 'fish' | 'openai'; detected: '' | 'fish' | 'openai'; speech: { status: number; ok: boolean }; compat: { status: number; ok: boolean }; openai: { status: number; ok: boolean }; voices: { status: number; ok: boolean } }>;
     /** draw.reason: why a relay gave no answer at all; draw.via 'proxy': only the tavern's /proxy/ reaches it, and drawing goes that way. */
     naiProbe(): Promise<{ relay: boolean; draw: { ok: boolean; status: number; reason?: string; via?: 'proxy' }; subscription: { ok: true; tier: number } | { ok: false; status: number; message: string } }>;
     saveMoments(patch: Partial<Pick<MomentsSettings, 'auto' | 'every' | 'dailyMax' | 'images' | 'replyToMe'>>): MomentsSettings;
+    saveForum(patch: Partial<{auto: boolean; every: number; dailyMax: number}>): {auto: boolean; every: number; dailyMax: number};
+    /** Fetches and parses a public webpage into Smart Reader blocks and video embed metadata. */
+    visitWeb(url: string, options?: { signal?: AbortSignal; timeoutMs?: number; withTranscript?: boolean }): Promise<ParsedWebDocument>;
+    /** Searches the web (default keyless browser search or optional configured search provider). */
+    searchWeb(query: string, options?: { provider?: string; signal?: AbortSignal; timeoutMs?: number }): Promise<WebSearchResponse>;
+    /** Fetches a public image/media asset via SillyTavern's SSRF-protected visit endpoint when direct loading fails. */
+    webAsset(url: string, options?: { signal?: AbortSignal; timeoutMs?: number }): Promise<Blob | null>;
+    /** Companion server plugin settings, health probe, generic request, one-tap updater & multi-platform music source toggle. */
+    saveCompanion(patch: Partial<CompanionSettings>): CompanionSettings;
+    companionHealth(options?: { force?: boolean; timeoutMs?: number }): Promise<CompanionHealth>;
+    companionRequest(routePath: string, options?: { method?: string; params?: Record<string, unknown> | null; body?: unknown; timeoutMs?: number; responseType?: 'json' | 'blob' }): Promise<Record<string, unknown> | Blob>;
+    companionUpdate(options?: { action?: 'update' | 'reload'; prefer?: 'auto' | 'git' | 'extension' }): Promise<Record<string, unknown>>;
+    companionEnableMusic(enable?: boolean): MusicSettings;
     /** Newest first. */
     listMoments(): Promise<MomentPost[]>;
     getMoment(id: string): Promise<MomentPost | null>;
     /** A post by the user. */
-    postMoment(post: { text: string; photoId?: string }): Promise<MomentPost>;
+    postMoment(post: { text: string; photoId?: string; imageCaption?: string; visibility?: MomentVisibility | null }): Promise<MomentPost>;
+    /** Updates who can see an existing post (null or 'all' makes it public). */
+    updateMomentVisibility(id: string, visibility: MomentVisibility | null): Promise<MomentPost>;
     likeMoment(id: string, on?: boolean): Promise<MomentPost>;
     /** One of the pictures drawn for a post (its photoId or imageVersions) becomes the one shown. */
-    momentsPickImage(id: string, photoId: string): Promise<unknown>;
+    momentsPickImage(id: string, photoId: string, replace?: boolean): Promise<unknown>;
     commentMoment(id: string, comment: { text: string; to?: string }): Promise<{ post: MomentPost; comment: MomentComment }>;
     deleteMoment(id: string): Promise<boolean>;
     deleteMomentComment(id: string, commentId: string): Promise<MomentPost>;
@@ -1059,19 +1365,22 @@ export interface BackendFacade {
     getForumPost(id: string): Promise<ForumPost | null>;
     /** The latest 热搜 topics. */
     forumHot(): Promise<string[]>;
-    postForum(post: { title?: string; text: string }): Promise<ForumPost>;
+    postForum(post: { title?: string; text?: string; photoId?: string }): Promise<ForumPost>;
+    forumPickImage(id: string, photoId: string, replace?: boolean): Promise<ForumPost>;
     replyForum(id: string, reply: { text: string; to?: string }): Promise<{ post: ForumPost; reply: ForumReply }>;
     likeForum(id: string, on?: boolean): Promise<ForumPost>;
     deleteForumReply(id: string, replyId: string): Promise<ForumPost>;
     deleteForum(id: string): Promise<boolean>;
     clearForum(): Promise<number>;
     /** 分区: the character card open in the tavern ({key, name, members}) and whether 分区 is on. */
-    phoneSpace(): { key: string; name: string; members: string[]; on: boolean };
+    phoneSpace(): { key: string; name: string; members: string[]; save?: string; on: boolean; pending?: boolean };
     /** The roles as the card open now sees them: of those sharing a name, only its own. */
     rolesHere(): Route[];
     /** 查手机 snapshots, newest first; one per character. */
     listPeeks(): Promise<PeekSnapshot[]>;
     getPeek(name: string): Promise<PeekSnapshot | null>;
+    /** 查手机 × 聊天 (0.9.35): the user looked into this one's phone (what: the parts opened); the next private chat is told once. */
+    markPeeked(name: string, what?: string): boolean;
     deletePeek(name: string): Promise<boolean>;
     deleteChatPreset(id: string): ChatSettings;
     selectChatPreset(id: string): ChatSettings;
@@ -1082,6 +1391,7 @@ export interface BackendFacade {
     /** 钱包 and 商城. */
     wallet(): Wallet;
     /** Buys a decoration once (paid from the wallet; too little left: an error with code 'BROKE'). */
+    /** 宠物 (0.9.36): food from the 商城 paid with 零钱 (1–10 at a time); answers the pets as they are after. */
     buyDecoration(kind: 'bubble' | 'frame' | 'background', key: string): Wallet;
     saveGift(gift: Partial<ShopGift>): ShopGift;
     deleteGift(id: string): Wallet;
@@ -1090,7 +1400,21 @@ export interface BackendFacade {
     /** Takes (or returns) what a contact sent: red packet, transfer or gift. Money goes into the wallet, a gift into 收到的礼物. */
     takeSent(threadId: string, messageId: string, accept?: boolean): Promise<ChatThread>;
     shopCatalog(): { premium: Record<'bubble' | 'frame' | 'background', Record<string, [string, number]>>; kinds: Record<string, string>; gifts: ShopGift[]; ledgerKinds: Record<string, string> };
-    saveChatOptions(patch: { pace?: boolean; stickers?: Sticker[]; voiceText?: Partial<VoiceTextOptions>; profile?: Partial<ChatProfile>; starred?: string[]; /** null: back to the tavern's avatar */ avatars?: Record<string, AvatarChoice | null> }): ChatSettings;
+    saveChatOptions(patch: { pace?: boolean; defaultAvatars?: boolean; timeSync?: 'off' | 'story' | 'real'; syncFriends?: boolean; stickers?: Sticker[]; voiceText?: Partial<VoiceTextOptions>; profile?: Partial<ChatProfile>; starred?: string[]; /** null: back to the tavern's avatar */ avatars?: Record<string, AvatarChoice | null>;
+        /** whose 自定义气泡 is whose (a person's own key → set id; null: as the user's) */ bubbleOf?: Record<string, string | null>;
+        /** 角色专属表情包: a role's own key → their stickers (null or []: none) */ roleStickers?: Record<string, { name: string; photoId: string }[] | null>;
+        /** 状态和签名 (0.9.35): a person's own key → what they set (merged; null takes it away) */ statusOf?: Record<string, { status?: string; text?: string; signature?: string } | null>;
+        /** 查手机 × 聊天 (0.9.35): a person's own key → when the user looked into their phone (null: told) */ peeked?: Record<string, { at: number; what?: string } | null>;
+        /** 0.9.36: 自动回复; 拍一拍后缀 by a person's own key (null: none); the pets as a whole */ autoReply?: boolean; patOf?: Record<string, string | null>; pets?: unknown;
+        webSearch?: Partial<WebSearchSettings>;
+        proactive?: { on?: boolean; every?: number; dailyMax?: number; /** 按现实时间主动找你 */ clock?: boolean } }): ChatSettings;
+    /** 自定义气泡: a set new or changed (by id); a set taken away takes back whoever wore it. */
+    saveBubbleSet(set: Partial<BubbleSet> & { me?: string; them?: string }): BubbleSet;
+    deleteBubbleSet(id: string): ChatSettings;
+    /** 让模型改 (tavern side): the two texts rewritten to a wish; the side not asked for comes back as it was. */
+    bubbleRewrite?(options: { me: string; them: string; wish: string; side?: '' | 'me' | 'them' }): Promise<{ me: string; them: string }>;
+    /** 角色专属表情包 (tavern side): one mood drawn for a role and kept as theirs; code 'PAID' until allowPaid. */
+    drawRoleSticker?(options: { name: string; mood: string; wish?: string; allowPaid?: boolean; preview?: boolean }): Promise<{ name: string; photoId: string }>;
     saveContact(contact: Partial<Contact> & { name: string }): Contact;
     deleteContact(id: string): ChatSettings;
     /** Story roles (角色 App) first, then manual contacts. */
@@ -1101,12 +1425,14 @@ export interface BackendFacade {
     /** Messages holding these words, the newest first, with the words around each find. */
     searchChatMessages(query: string, options?: {limit?: number; around?: number; tail?: number}): Promise<{hits: {thread: string; id: string; from: string; at: number; before: string; hit: string; after: string}[]; total: number}>;
     listThreads(): Promise<ChatThreadSummary[]>;
-    getThread(id: string): Promise<ChatThread | null>;
+    getThread(id: string, options?: ChatThreadWindowOptions): Promise<ChatThread | null>;
+    getThreadWindow(id: string, options?: ChatThreadWindowOptions): Promise<ChatThreadWindow | null>;
     /** 重新回复的版本: another version of the chat's last round shows (the one showing is kept among them). */
     chatShowVersion(id: string, index: number): Promise<ChatThread>;
     chatUnread(): Promise<number>;
-    createThread(value: { type: 'dm' | 'group'; members: string[]; name?: string }): Promise<ChatThread>;
-    updateThread(id: string, patch: { name?: string; members?: string[]; pinned?: boolean; muted?: boolean }): Promise<ChatThread>;
+    /** watch (0.9.35): a 旁观群 — a group without the user, only looked on. crowd: a 氛围大群 allowing ambient speakers. */
+    createThread(value: { type: 'dm' | 'group'; members: string[]; name?: string; watch?: boolean; crowd?: boolean; scene?: string; windowOf?: string }): Promise<ChatThread>;
+    updateThread(id: string, patch: { name?: string; members?: string[]; pinned?: boolean; muted?: boolean; watch?: boolean; left?: boolean; crowd?: boolean; scene?: string; notice?: {text: string; by: string; at: number} | null; nicks?: Record<string, string | null>; story?: boolean; open?: boolean; label?: string; manage?: {action: 'invite' | 'remove' | 'silence' | 'leave' | 'rejoin'; names?: string[]; by?: string; duration?: number} }): Promise<ChatThread>;
     deleteThread(id: string): Promise<boolean>;
     /** 记忆 of a chat (an empty book when nothing is written up yet). */
     memoryBook(threadId: string): Promise<MemoryBook>;
@@ -1131,39 +1457,72 @@ export interface BackendFacade {
     /** The contacts blocked here: left out of 朋友圈 both ways. */
     blockedNames(): Promise<string[]>;
     /** 衣柜 here (this card's, with 分区): clothes and outfits, newest first, and what each owner wears ('me' or 'role:名字'). */
-    wardrobe(owner?: string): Promise<{ items: WardrobeItem[]; sets: WardrobeSet[]; wears: WardrobeWear[] }>;
-    saveWardrobeItem(item: Partial<WardrobeItem> & { owner: string }): Promise<WardrobeItem>;
-    saveWardrobeSet(set: Partial<WardrobeSet> & { owner: string; description: string }): Promise<WardrobeSet>;
+    wardrobeCardKey?(): string;
+    wardrobe(owner?: string): Promise<{ items: WardrobeItem[]; sets: WardrobeSet[]; wears: WardrobeWear[]; categories: string[]; candidates: {owner:string; refs:string[]}[] }>;
+    exportWardrobePack(ids?: string[]): Promise<Blob>;
+    previewWardrobePack(file: Blob): Promise<WardrobePackPreview>;
+    importWardrobePack(file: Blob, options?: {overwrite?: boolean; expected?: WardrobePackPreview}): Promise<{added:number; replaced:number}>;
+    editWardrobeCategory(options: {old?:string; name?:string; remove?:boolean; deleteItems?:boolean; expectedCount?:number; order?:string[]}): Promise<string[]>;
+    setWardrobeCandidate(owner: string, id: string, on: boolean): Promise<void>;
+    saveWardrobeItem(item: Partial<WardrobeItem> & { owner: string; keepNaiTags?: boolean }): Promise<WardrobeItem>;
+    saveWardrobeSet(set: Partial<WardrobeSet> & ({id: string} | {owner: string; description: string})): Promise<WardrobeSet>;
     deleteWardrobe(ids: string[]): Promise<boolean>;
     /** 穿上 (from: 'phone', told to the next story reply once) or what the story changed (from: 'story'). */
-    setWardrobeWear(wear: { owner: string; text: string; from?: 'phone' | 'story' }): Promise<WardrobeWear>;
+    setWardrobeWear(wear: { owner: string; text?: string; from?: 'phone' | 'story'; items?: string[]; setId?: string; tags?: string; pieces?: WardrobePiece[]; layering?: string; remove?: string }): Promise<WardrobeWear | null>;
     clearWardrobeWear(owner: string): Promise<boolean>;
     theaters(): Promise<Theater[]>;
     saveTheater(doc: Partial<Theater>): Promise<Theater>;
     deleteTheater(ids: string[]): Promise<boolean>;
     /** A 好友申请 from someone deleted or blocked: accepted (friends again) or turned down. */
-    answerFriendRequest(threadId: string, accept: boolean): Promise<ChatThread>;
+    sendChatRecording(threadId: string, value: {id: string; duration: number; text: string; blob: Blob; quote?: ChatMessage['quote']}): Promise<ChatThread>;
+    getChatRecording(threadId: string, recordingId: string): Promise<Blob | null>;
+    answerFriendRequest(threadId: string, accept: boolean, options?: {reason?: string; expected?: {at: number; text: string; count: number}}): Promise<ChatThread>;
     deleteChatMessages(id: string, ids: string[]): Promise<ChatThread>;
     /** {state, openedBy} for a red packet or transfer, or {recall: true} to withdraw a message. */
     updateChatMessage(id: string, messageId: string, patch: { text?: string; translation?: string; state?: string; openedBy?: string; recall?: boolean; photoId?: string; imageTags?: string; imageVersions?: string[] }): Promise<ChatThread>;
-    markThreadRead(id: string): Promise<ChatThread>;
+    recordLifeEvent(event: { kind?: string; scope?: 'direct' | 'public' | 'private'; actors?: string[]; text: string; dedupKey?: string }): Record<string, any> | null;
+    listLifeEvents(limit?: number): Array<Record<string, any>>;
+    clearLifeEvents(): boolean;
+    journalDrawRequest(options?: { target?: 'hero' | 'character' | 'item'; name?: string; appearance?: string; wear?: string; desc?: string; extra?: string; seed?: number }): Record<string, any>;
+    markThreadRead: { (id: string, options: { upTo?: string | null; receiptOnly: true }): Promise<Pick<ChatThread, 'id' | 'unread'>>; (id: string, options?: { upTo?: string | null; receiptOnly?: false }): Promise<ChatThread>; };
     /** Plays a voice message through the normal player. */
     /** Plays one voice line, or several in a row (a voicemail). */
     speak(line: SpokenLine | SpokenLine[]): Promise<void> | void;
+    /** 重新配音: the line's kept audio is let go and it plays again, made anew. */
+    retakeVoice(line: SpokenLine): Promise<void>;
     /** The voice tag format voice messages use (the active voice preset's format). */
     voiceFormat(): string;
+    /** Synthesizes a single Bookshelf novel read-aloud segment (Companion Edge-TTS or configured role/narration engine). */
+    synthesizeBookSpeech(input: { text: string; role?: string; narration?: boolean; emotion?: string; speed?: number; edgeVoice?: string }): Promise<{ blob: Blob | null; engine: string; free: boolean; fromCache: boolean; useSystemSpeech: boolean; systemVoice?: string; rate?: number }>;
+    /** Reports how many voiced lines already hit AudioCache vs require fresh synthesis (for call replay cost notice). */
+    voiceCacheStats(lines: { role: string; text: string; translation?: string; emotion?: string }[]): Promise<{ total: number; cached: number; uncached: number; paidUncached: number }>;
 }
 
 export interface LatestMessage { id: number; lines: ParsedDialogueLine[]; }
 /** Installed-panel API: facade plus actions that access the current SillyTavern chat. */
-export interface BackendAPI extends BackendFacade {
+export interface BackendAPI extends Omit<BackendFacade, 'exportBackup'> {
+    /** The installed bridge supplies its own version; the raw backend facade takes (parts, version, options). */
+    exportBackup(parts: string[], options?: {password?: string; skipMissing?: boolean}): Promise<{blob: Blob; name: string; skipped?: {path: string; owner: string}[]}>;
+    chatReroll(threadId: string): Promise<ChatThread>;
+    chatCancel(threadId: string): void;
+    callReplay(index: number): Promise<void>;
+    callLevel(): number;
+    theaterRefineCast(prompt: string | Array<{ role: string; content: string }>): Promise<string>;
+    soundState(): {ambience: string; waiting: string; running: boolean; making: string[]};
+    soundListen(id: string): Promise<boolean>;
+    soundTakeListen(key: string, blob: Blob): Promise<boolean>;
+    soundPrompt(input: {text: string; mode?: 'english' | 'apply'; hint?: string}): Promise<string>;
+    soundStopAmbience(): void;
+    takeThread(): string | null;
+    takeApp(): string | null;
+
     /** Closes the settings panel; it does not dispose the backend or stop audio. */
     close(): void;
     /** id is -1 when there is no readable assistant dialogue. */
     latest(): LatestMessage;
     /** Last selected story reply, falling back to the newest voiced reply. Revision changes with its chat/message/swipe.
      * Playback completion and stop keep the selection; editing, deleting or switching chats invalidates it. */
-    currentDialogue(): LatestMessage & { revision: number };
+    currentDialogue(): LatestMessage & { revision: number; resumeAt?: number };
     /** Readable story replies, newest first; tokens validate the chat/message/swipe when selecting. */
     listDialogueReplies(): Array<{id: number; token: string; name: string; count: number; preview: string}>;
     /** Selects without generating audio. A different reply stops the previous playback. */
@@ -1172,16 +1531,18 @@ export interface BackendAPI extends BackendFacade {
     assistantPresets(): Promise<Array<{ id: string; name: string; entries: Array<{ id: string; title: string; text: string; enabled: boolean; role: MessageRole; marker: boolean; position: number; depth: number; order: number }> }>>;
     assistantReasoningFormat(): {prefix: string; suffix: string};
     assistantDisplay(text: string, role: string, depth: number): string;
-    assistantContext(): { available: boolean; count: number; label: string; reason?: string; last?: { included: number; total: number; tokens: number; budget: number; truncated: boolean } };
+    assistantContext(): Promise<{ available: boolean; count: number; label: string; reason?: string; last?: { included: number; total: number; tokens: number; budget: number; truncated: boolean } }>;
     /** Appends a user message then replies. Omit text to retry a pending user message without duplicating it. */
-    assistantReply(threadId: string, text?: string, options?: {allowPaid?: boolean}): Promise<AssistantThread>;
-    assistantReroll(threadId: string, messageId: string, options?: {allowPaid?: boolean}): Promise<AssistantThread>;
+    assistantReply(threadId: string, text?: string, options?: {allowPaid?: boolean; continueFrom?: string}): Promise<AssistantThread>;
+    assistantReroll(threadId: string, messageId: string, options?: {allowPaid?: boolean; continueFrom?: string}): Promise<AssistantThread>;
     /** 重新绘制 a reply's picture from the same 出图块; its words stay (a new version of the reply). */
     assistantRedraw(threadId: string, messageId: string, options?: {allowPaid?: boolean}): Promise<AssistantThread>;
-    assistantReadFiles(files: File[]): Promise<AssistantAttachment[]>;
+    assistantReadFiles(files: File[], options?: {chat?: boolean}): Promise<AssistantAttachment[]>;
     assistantProgress(threadId: string): {id: string; threadId: string; rerollId: string; startedAt: number; phase: 'waiting' | 'thinking' | 'responding' | 'prompting' | 'drawing'; text: string; meta: Partial<AssistantMeta>} | null;
     assistantBusy(threadId: string): boolean;
     assistantCancel(threadId: string): void;
+    /** Saved SillyTavern Connection Manager profiles available for routing custom text presets through the tavern backend. */
+    tavernConnectionProfiles?(): { available: boolean; profiles: Array<{ id: string; name: string; api: string; model: string }> };
     /** 画这张 on an 出图块 card in a reply: draws it as written, into a new reply. */
     assistantDrawBlock(threadId: string, block: string, options?: {allowPaid?: boolean}): Promise<AssistantThread>;
     /** Omit lineIndex to play the whole message. Generation requires an explicit user action. */
@@ -1194,25 +1555,38 @@ export interface BackendAPI extends BackendFacade {
     /** people: registered names the model put in the picture (the drawing app adds them with their looks). */
     suggestPrompt(): Promise<{ prompt: string; people: string[]; /** NovelAI: tokens the line holds, and the room it had */ tokens?: number; budget?: number }>;
     /** 帮我写: a prompt line for a picture the user describes in a few words; cast: names of the people in it. */
-    writePrompt(idea: string, cast?: string[]): Promise<{ prompt: string; people: string[]; /** NovelAI: tokens the line holds, and the room it had */ tokens?: number; budget?: number }>;
+    /** The active tavern user's persona description for a self portrait. */
+    chatDrawPersona(): string;
+    writePrompt(idea: string, cast?: string[], options?: { explicitCast?: boolean; describedLook?: string }): Promise<{ prompt: string; people: string[]; /** NovelAI: tokens the line holds, and the room it had */ tokens?: number; budget?: number }>;
     /** Pictures stored in the open tavern chat. */
     chatPictureStats(): { count: number };
     /** Plans the pictures of the newest character reply again and queues them. */
     planLatestPictures(): Promise<boolean>;
     /** 回复后单独配音: voices the newest reply again; how many lines were voiced. */
     planLatestVoice?(): Promise<number>;
+    /** Restore missing plain text with a delivery receipt from the latest tagged reply in this chat. */
+    restoreLatestPhoneText?(): Promise<number>;
     /** Deletes every picture of the open chat from the tavern; their tags show "点击生成" again. */
     clearChatPictures(): Promise<{ count: number; failed: number }>;
     /** A picture the chat asked to open in the drawing app, if any. */
     takeDraw(): (DrawInput & { tag?: string; seed?: number }) | null;
     /** Generates the contacts' next messages with the tavern's connected model and stores them. */
-    chatReply(threadId: string): Promise<ChatThread>;
+    summarizeReading(prompt:Array<{role:string;content:string}>): Promise<string>;
+    readingReply(options: {sources: ReadingSources; companion:string; reading:string; memoryText?:string; messages:Array<{from:string;text:string;photoId?:string}>; blob?:Blob|null}): Promise<string>;
+    readingNote(options: {sources?: ReadingSources; companion: string; reading: string; blob?: Blob | null}): Promise<string>;
+    chatReply(threadId: string, options?: {reading?: string; sources?: ReadingSources; pageKey?: string}): Promise<ChatThread>;
     /** Draws a contact's photo from its tags (allowPaid: even when it costs Anlas); resolves to the photo id. */
     chatDrawPhoto?(threadId: string, messageId: string, allowPaid?: boolean): Promise<string | null>;
     /** Prepares chat messages to be injected once into the next story reply. */
-    chatBring(threadId: string, messageIds: string[]): Promise<{ threadId: string; name: string; count: number; text: string }>;
+    chatBring(threadId: string, messageIds: string[]): Promise<{ threadId: string; name: string; count: number; text: string; ids: string[]; replaced: number }>;
     chatPendingBring(): { threadId: string; name: string; count: number } | null;
-    chatCancelBring(): void;
+    chatCancelBring(): Promise<void>;
+    /** Current effective story clock info (live floor detection or manual override). */
+    storyClockInfo?(): { time: string; floor: number; manual: boolean; locked?: boolean; snippet?: string; detectedTime: string; detectedFloor: number; detectedSnippet?: string };
+    /** Sets or clears (empty string) a per-chat manual story time override (optionally locked across new floors). */
+    setManualStoryTime?(value: string, options?: { locked?: boolean }): { time: string; floor: number; manual: boolean; locked?: boolean; snippet?: string; detectedTime: string; detectedFloor: number; detectedSnippet?: string };
+    /** Active phone friend/block relations eligible for injection into the current story prompt. */
+    storyFriendsStatus?(): { enabled: boolean; items: Array<{ threadId: string; name: string; by: string; blocked: boolean; refused: number; reason: string; accepted: number }> };
     /** True while a reply for this chat is being generated. */
     chatTyping(threadId: string): boolean;
     /** 发送好友申请 to a contact who deleted the user: the contact decides (one model request). */
@@ -1237,9 +1611,19 @@ export interface BackendAPI extends BackendFacade {
     /** New 朋友圈 posts from the characters (one model request). */
     momentsRefresh(): Promise<MomentPost[]>;
     /** 衣柜 (tavern side): a piece's photo recognized by a model that sees; an outfit put together; a 试穿图 drawn (code 'PAID' with prompt until allowPaid). */
-    wardrobeRecognize(itemId: string): Promise<WardrobeItem>;
-    wardrobeSuggest(options: { owner: string; mode?: 'closet' | 'free'; wish?: string; itemIds?: string[] }): Promise<string>;
-    wardrobeTryOn(options: { owner: string; text: string; allowPaid?: boolean }): Promise<string>;
+    wardrobeInspect?(options: {photoId?: string; photoIds?: string[]; blob?: Blob; blobs?: Blob[]}): Promise<Pick<WardrobeItem, 'name' | 'category' | 'description'>>;
+    wardrobeRecognizeBatch?(ids: string[]): Promise<string[]>;
+    wardrobeRecognize(itemId: string, options?: {onlyEmpty?: boolean}): Promise<WardrobeItem>;
+    wardrobeSuggest(options: { owner: string; mode?: 'closet' | 'free'; wish?: string; itemIds?: string[]; includeItems?: false }): Promise<string>;
+    wardrobeSuggest(options: { owner: string; mode?: 'closet' | 'free'; wish?: string; itemIds?: string[]; includeItems: true }): Promise<{text:string; items:string[]}>;
+    /** 存成一套: designed freely, split into pieces that go into the 衣柜 first; the same words kept again come back with again. */
+    wardrobeSaveOutfit(options: { photoId?: string; owner: string; text: string; mode?: 'closet' | 'free'; itemIds?: string[]; pieces?: WardrobePiece[]; tags?: string; recordedAt?: number }): Promise<{ set: WardrobeSet; added: number; again: boolean }>;
+    wardrobeTryOn(options: { owner: string; text: string; tags?: string; allowPaid?: boolean }): Promise<string>;
+    wardrobeDrawItems?(options: {ids: string[]; allowPaid?: boolean}): Promise<{count: number; error: string}>;
+    wardrobeDrawItem(options: { id: string; allowPaid?: boolean }): Promise<WardrobeItem>;
+    /** Who is in the story just now, as 衣柜 owners ('me', 'role:<name>'): they stay in the row of faces when there are many. */
+    wardrobePresent?(): string[];
+    wardrobeStorySettings?(enabled?: boolean): Promise<{available:boolean; enabled:boolean}>;
     /** 生成器 (host-generator.js): the card open now, what is being written, and each kind's request. */
     generatorCard(): { name: string; group: boolean; messages: number; greetingOnly: boolean };
     generatorBusy(): string;
@@ -1251,7 +1635,7 @@ export interface BackendAPI extends BackendFacade {
     generatorDirections(form: { wish?: string }): Promise<GeneratorDirection[]>;
     generatorSteer(direction: GeneratorDirection | null): GeneratorDirection | null;
     generatorSteering(): GeneratorDirection | null;
-    generatorTheater(form: { kind?: 'script' | 'card'; source?: 'story' | 'card'; length?: string; wish?: string; focus?: string }): Promise<Theater>;
+    generatorTheater(form: { kind?: 'script' | 'card' | 'custom'; source?: 'story' | 'card'; length?: string; wish?: string; focus?: string }): Promise<Theater>;
     generatorPlay(id: string): Promise<unknown>;
     /** Friends react to the user's post. */
     momentsReact(id: string): Promise<MomentPost>;
@@ -1260,6 +1644,12 @@ export interface BackendAPI extends BackendFacade {
     /** Draws a post's picture; allowPaid lets it spend Anlas. */
     /** Draws a post's picture (again); tags: changed tags, kept for next time. The pictures before stay as versions. */
     momentsDrawImage(id: string, allowPaid?: boolean, tags?: string): Promise<string | null>;
+    /** Selects one moment to carry once into the next story reply. */
+    momentsBring(id: string): Promise<{ postId: string; space: string; text: string }>;
+    /** Currently pending moment to be carried into the next story reply, if any. */
+    momentsPendingBring(): { postId: string; space: string; text: string } | null;
+    /** Cancels a pending moment carry-over. */
+    momentsCancelBring(): boolean;
     /** True while a 朋友圈 request is running. */
     momentsBusy(): boolean;
     /** The call going on (or just ended), null when there is none. */
@@ -1284,6 +1674,7 @@ export interface BackendAPI extends BackendFacade {
     forumRefresh(): Promise<ForumPost[]>;
     forumReact(id: string): Promise<ForumPost>;
     forumReply(id: string, replyId: string): Promise<ForumPost>;
+    forumDrawImage(id: string, allowPaid?: boolean, tags?: string): Promise<string | null>;
     forumBusy(): boolean;
     /** 查手机: looks into a character's phone (a new snapshot). */
     /** keep: 接着上次看 — only what is new since last time, put onto the phone as last seen. */
@@ -1299,14 +1690,109 @@ export interface BackendAPI extends BackendFacade {
     assistantMemoryTidy(threadId: string): Promise<number>;
     assistantMemoryStatus(threadId: string): MemoryStatus;
     /** The extension prompts injected now (other plugins'), to pick which hold story memory; name: a known memory plugin. */
-    storySources(): Array<{ key: string; name: string; chars: number; preview: string; picked: boolean }>;
+    storyExactInfo(preset?: object): Promise<{available: boolean; reason: string; presetName?: string; entries: Array<{id: string; title: string; text: string}>}>;
+    storySources(): Array<{ key: string; name: string; chars: number; preview: string; picked: boolean; text?: string; position?: number; depth?: number; role?: number }>;
+    /** 剧情 App (host-story.js): snapshot, activation, summaries, drafts, facts, vector recall, prompt inspection, settings. */
+    storySnapshot?(): Record<string, any>;
+    storyActivate?(mode?: 'global' | 'auto' | 'tagged' | 'manual' | { mode?: 'global' | 'auto' | 'tagged' | 'manual'; autoActivateNewChats?: boolean }): Promise<Record<string, any>>;
+    storyApplyMode?(mode: 'auto' | 'tagged' | 'manual'): Promise<Record<string, any>>;
+    storyDisable?(): Promise<Record<string, any>>;
+    storySaveSettings?(patch: Record<string, any>): Promise<Record<string, any>>;
+    storySavePreset?(options: { id?: string; name?: string; asGlobal?: boolean; styleOnly?: boolean; prompts?: Record<string, string> }): Promise<Record<string, any>>;
+    storyApplyPreset?(options: { id: string; asGlobal?: boolean; styleOnly?: boolean }): Promise<Record<string, any>>;
+    storyDeletePreset?(id: string): Promise<Record<string, any>>;
+    storyScan?(): Promise<Record<string, any>>;
+    storyPreviewGeneration?(options?: { kind?: 'stage' | 'epic'; targetConfig?: Record<string, any> }): Record<string, any>;
+    storyGenerate?(options?: { kind?: 'stage' | 'epic' | 'turn'; targetConfig?: Record<string, any>; mode?: string; batch?: boolean; from?: number; to?: number; count?: number; range?: string; includeCovered?: boolean; validOnly?: boolean; sourceMode?: string }): Promise<Record<string, any>>;
+    storyPreviewTags?(rules: Record<string, string>): Record<string, any>;
+    storySendPlan?(): string;
+    storyTestModel?(kind: string): Promise<boolean>;
+    storyFetchModels?(options?: { kind?: 'llm' | 'queryRewrite' | 'embedding' | 'rerank'; baseUrl?: string; apiKey?: string; viaTavern?: boolean; reuse?: boolean; embeddingProvider?: string }): Promise<{ models: string[]; recommended: string[]; notice: string }>;
+    storyPreviewBackfill?(options?: { chatToken?: string; mode?: 'missing' | 'backfill'; range?: string; batchSize?: number; maxChars?: number }): Record<string, any>;
+    storyBackfill?(options?: { chatToken?: string; planKey?: string; mode?: 'missing' | 'backfill'; range?: string; batchSize?: number; maxChars?: number }): Promise<Record<string, any>>;
+    storyImportExternal?(options: { chatToken?: string; text: string; title?: string; range?: string; splitMode?: 'auto' | 'single'; maxChunkChars?: number; consolidateFacts?: boolean }): Promise<Record<string, any>>;
+    storyReviewDraft?(options: { id?: string; action: 'apply' | 'applyValid' | 'applyAll' | 'discard' | 'discardAll' | 'edit' | 'reparse' | 'regenerate'; content?: string }): Promise<Record<string, any>>;
+    storyQueueAction?(options: { action: 'pause' | 'resume' | 'stop' | 'retry' | 'reparse' | 'remove' | 'clearFinished'; taskId?: string }): Promise<Record<string, any>>;
+    storyEditSummary?(options: { hash: string; title?: string; content?: string }): Promise<Record<string, any>>;
+    storyCarryOverNewChat?(options?: { includeFacts?: boolean; includeSummaries?: boolean; includeJournal?: boolean; keepRecentMessages?: number; uncoveredMode?: 'carry' | 'stage'; summarizePending?: boolean; maxFloor?: number | null }): Promise<Record<string, any>>;
+    storyPackCarryOver?(options?: { includeFacts?: boolean; includeSummaries?: boolean; includeJournal?: boolean; uncoveredMode?: 'carry' | 'stage'; crossStage?: boolean; maxFloor?: number | null }): Promise<Record<string, any>>;
+    storyApplyCarryOver?(options?: { includeSummaries?: boolean; includeFacts?: boolean; includeJournal?: boolean; crossStage?: boolean; mode?: 'auto' | 'merge' | 'replace'; alignCharacterName?: boolean; keepCapsule?: boolean }): Promise<Record<string, any>>;
+    storyClearCarryOver?(): Promise<Record<string, any>>;
+    storyDeleteSummary?(options: { hash?: string; hashes?: string[] }): Promise<Record<string, any>>;
+    storyUndoSummary?(): Promise<Record<string, any>>;
+    storyHideFloors?(options: { action: 'hideCovered' | 'hideBeforeRecent' | 'restoreAll' | 'restoreAuto' | 'rangeHide' | 'rangeRestore'; preserveRecent?: number; range?: string }): Promise<Record<string, any>>;
+    storyConsolidateFacts?(options?: { deep?: boolean; inspect?: boolean }): Promise<Record<string, any>>;
+    storySaveFactCard?(card: Record<string, any>): Promise<Record<string, any>>;
+    storyDeleteFactCard?(id: string): Promise<Record<string, any>>;
+    storyMergeFactCards?(targetId: string, sourceId: string): Promise<Record<string, any>>;
+    storyResolveFactConflict?(id: string, choice: 'accept' | 'keep'): Promise<Record<string, any>>;
+    storyUndoFacts?(): Promise<Record<string, any>>;
+    storyFactCardHistory?(id: string): Array<Record<string, any>>;
+    storyImportLegacyFacts?(): Promise<Record<string, any>>;
+    storyVectorIndex?(options?: { rebuild?: boolean; hierarchyOnly?: boolean }): Promise<Record<string, any>>;
+    storyVectorSearch?(query?: string): Promise<{ query: string; hits: Array<Record<string, any>> }>;
+    storyLocalSearch?(query?: string): { query: string; hits: Array<Record<string, any>>; localDirectSearch: boolean };
+    storyGetCardDossier?(cardId: string): Record<string, any> | null;
+    storyToggleArchiveBookmark?(options?: Record<string, any>): Promise<Record<string, any>>;
+    storySetArchiveMotif?(options?: Record<string, any>): Promise<Record<string, any>>;
+    storyGetSummaryVeins?(summaryHash: string, options?: { maxFloor?: number; perspective?: string | { mode: string; character?: string } }): Record<string, any> | null;
+    storyRejectVeinLink?(linkId: string, options?: { reason?: string }): Promise<Record<string, any>> | Record<string, any>;
+    storyCorrectVeinLink?(linkId: string, patch: { type?: string; status?: 'confirmed' | 'tentative'; evidence?: string; reason?: string }): Promise<Record<string, any>> | Record<string, any>;
+    storyInspectPrompt?(): Record<string, any>;
+    /** Full-prompt Context X-Ray / Token Checkup (works even when Story memory is off). */
+    inspectContextXray?(): Record<string, any>;
+    storyGetFloor?(floor: number): { floor: number; name: string; isUser: boolean; hidden: boolean; text: string } | null;
+    storyScrollFloor?(floor: number): boolean;
+    storyEconomyInspector?(): Record<string, any>;
+    storyEconomyCommit?(input?: Record<string, any>, options?: Record<string, any>): Promise<Record<string, any>>;
+    storyEconomyRetract?(eventId: string, options?: Record<string, any>): Promise<Record<string, any>>;
+    storyEconomySetLock?(fieldKey: string, locked?: boolean, options?: Record<string, any>): Promise<Record<string, any>>;
+    storyEconomyResolvePending?(pendingId: string, options?: Record<string, any>): Promise<Record<string, any>>;
+    storyEconomyExport?(): Record<string, any>;
+    storyEconomyImport?(payload: unknown): Promise<Record<string, any>>;
+    storyExportConfig?(): string;
+    storyImportConfig?(json: string): Promise<Record<string, any>>;
+    /** 手账 App (host-journal.js): RPG HUD snapshot, queued one-shot story actions, manual entries, world calendar, on-demand extract & floor jump. */
+    journalSnapshot?(): Promise<Record<string, any>>;
+    journalSetAction?(options: { kind: 'item' | 'place' | 'quest' | 'calendar' | 'plotline' | 'invite' | 'timeskip'; label: string; note?: string; remove?: boolean }): Array<{ id: string; kind: 'item' | 'place' | 'quest' | 'calendar' | 'plotline' | 'invite' | 'timeskip'; label: string; note?: string; at?: number }>;
+    journalClearActions?(): Array<Record<string, any>>;
+    journalSaveManual?(payload: Record<string, any>): Promise<Record<string, any>>;
+    journalDeleteManual?(kind: string, id: string): Promise<Record<string, any>>;
+    journalSetItemPhoto?(itemName: string, photoId?: string): Promise<Record<string, any>>;
+    journalSetChatSync?(enabled?: boolean): boolean;
+    journalExtractFromStory?(): Promise<Record<string, any>>;
+    journalCalendarSaveConfig?(patch: Record<string, any>): Promise<Record<string, any>>;
+    journalCalendarAdvance?(options?: { periods?: number; days?: number; queueToStory?: boolean }): Promise<Record<string, any>>;
+    journalCalendarSaveSchedule?(item: Record<string, any>): Promise<Record<string, any>>;
+    journalCalendarDeleteSchedule?(id: string): Promise<Record<string, any>>;
+    journalCalendarToggleSchedule?(id: string): Promise<Record<string, any>>;
+    journalCalendarSavePlotline?(item: Record<string, any>): Promise<Record<string, any>>;
+    journalCalendarDeletePlotline?(id: string): Promise<Record<string, any>>;
+    journalCalendarSaveInvite?(item: Record<string, any>): Promise<Record<string, any>>;
+    journalCalendarUpdateInvite?(id: string, patch?: Record<string, any>): Promise<Record<string, any>>;
+    journalCalendarDeleteInvite?(id: string): Promise<Record<string, any>>;
+    journalCalendarSaveDateNote?(dateKey: string, note?: string): Promise<Record<string, any>>;
+    journalCalendarRollEvents?(options?: { useAi?: boolean }): Promise<Array<Record<string, any>>>;
+    journalCalendarAiSetup?(): Promise<Record<string, any>>;
+    journalJumpFloor?(floor: number): boolean;
     peekBusy(): boolean;
     /** Draws one album photo of a character's phone with NovelAI; allowPaid when it would cost Anlas. */
     /** index 'wallpaper' draws the wallpaper. */
-    peekDraw(name: string, index: number | 'wallpaper', allowPaid?: boolean): Promise<string>;
+    peekDraw(name: string, index: number | 'wallpaper', allowPaid?: boolean, options?: { prompt?: string; version?: string; replacement?: string; expected?: { id: string; at: number; text: string; tags: string } }): Promise<string>;
     /** The World Info books turned on now (global, character, chat, persona) with their entries that are on, for picking
      *  what the phone leaves out. Entry ids are "book#uid". */
-    loreBooks(): Promise<Array<{ name: string; from: string[]; entries: Array<{ id: string; title: string; keys: string[]; constant: boolean; preview: string }> }>>;
+    /** extra: books the phone alone reads (listed with from 只给手机 when the tavern has them off). */
+    loreBooks(options?: { full?: boolean; extra?: string[] }): Promise<Array<{ name: string; from: string[]; entries: Array<{ id: string; title: string; keys: string[]; constant: boolean; content?: string; preview: string }> }>>;
+    /** Every book the tavern has (for picking ones the phone alone reads). */
+    loreNames(): Promise<string[]>;
+    /** 试一句: what the phone's scan takes for a chat (as its next reply would scan it) and a line more, or for a line alone;
+     *  preset: the chat preset being edited (what it leaves out). Each entry not taken says why. */
+    loreTry(input?: { threadId?: string; text?: string; preset?: Partial<ChatPreset> }): Promise<{
+        depth: number; scanned: string[]; budget: { tokens: number; size: number; percent: number; cap: number };
+        kept: Array<{ book: string; title: string; why: string; chars: number }>;
+        over: Array<{ book: string; title: string; why: string; chars: number }>;
+        others: Array<{ book: string; title: string; why: string }>;
+    }>;
     /** On a computer the phone is a floating window beside the story (false when it is full screen). */
     panelFloating(): boolean;
     /** Moves the floating phone by its top bar, in screen coordinates; 'reset' puts it back at the right edge. */
@@ -1315,13 +1801,23 @@ export interface BackendAPI extends BackendFacade {
     panelSize(): string;
     panelSizeName(): string;
     /** 画画 全屏: the floating phone fills the whole window (true), or goes back; returns whether it is opened up. */
-    panelFull(on: boolean): boolean;
+    panelFull(on: boolean, source?: 'image'): boolean;
     /** 视觉小说: opens the stage over the tavern page, from the latest reply, the first message or a message id. */
-    vnStart(from: 'latest' | 'first' | number): boolean;
+    vnStart(from: 'latest' | 'first' | number): Promise<boolean>;
     /** 绘本 (host-book.js): the open chat; its story from `from` to `to` as steps (core/vn.js storySteps, whole lines); the text model's answer; a page read aloud (resolves when read; false: nothing on it can be read); a page's sound by line for an export (null: not keepable); whether the 旁白 can be read / kept. */
-    bookInfo?(): { chat: string; title: string; length: number; user: string };
+    bookInfo?(): { chat: string; title: string; length: number; user: string; roles?: string[] };
     bookSource?(from?: number, to?: number): { chat: string; title: string; length: number; user: string; from: number; to: number; messages: Array<{ id: number; user: boolean; name: string; steps: Array<{ kind: 'say' | 'narrate' | 'bg'; text?: string; role?: string; emotion?: string; line?: number; part?: number; url?: string; user?: boolean }> }> };
+    bookMessages?(): Array<{id:number; name:string; preview:string}>;
+    bookReferences?(options: {chat?:string; range?:[number,number] | null; names?:string[]; persona?:boolean; world?:boolean; skipBooks?:string[]; skipEntries?:string[]; extraBooks?:string[]; script?:string}): Promise<string>;
     bookWrite?(system: string, user: string, options?: { length?: number }): Promise<string>;
+    bedtimeCreate(form: {role: string; world?: boolean; plot?: 'story'|'independent'; extraBooks?: string[]; skipBooks?: string[]; skipEntries?: string[]; kind?: string; minutes?: number | string; wish?: string; sourceId?: string; chapter?: number | string; paragraph?: number | string}): Promise<Book>;
+    bedtimeRoles(): Array<{name: string; persona?: string}>;
+    bedtimeSource(id: string, chapter?: number): Promise<{title: string; chapter: number; chapters: string[]; paragraphs: string[]}>;
+    bedtimeStatus(): {playing: boolean; busy: boolean; id: string; index: number; text: string};
+    bedtimeMix(options: {effects?: boolean; song?: string}): Promise<void>;
+    bedtimePlay(id: string, options?: {timer?: number; song?: string; effects?: boolean}): Promise<void>;
+    bedtimeStop(): void;
+    bedtimeAudio(id: string): Promise<Blob[]>;
     bookRead?(lines: BookLine[], onLine?: (index: number) => void): Promise<boolean>;
     /** 绘本: a page's ambience ('ambience', looping until another or 停), a sound ('sfx'), or 'stop' — from the 音效 library while 音效 is on (false: off). */
     bookSound?(kind: 'ambience' | 'sfx' | 'stop', name?: string): Promise<boolean>;
@@ -1351,6 +1847,10 @@ export interface BackendAPI extends BackendFacade {
     userName(): string;
     /** Facts for the self-check report (core/diagnostics.js buildReport). Asks whether keys work; never returns them. */
     diagnose(): Promise<DiagnosticFacts>;
+    /** Host-level floating half-screen Bilibili player (lives on outer SillyTavern page so RP continues uninterrupted). */
+    biliDock?(payload: Record<string, unknown>): BiliHostPlayerState | null;
+    biliState?(): BiliHostPlayerState | null;
+    biliControl?(action: string, value?: unknown): BiliHostPlayerState | null;
     /** Remembers an error shown in the phone, for the self-check. */
     noteError(text: string): void;
 }
@@ -1361,6 +1861,23 @@ export interface DiagnosticFacts {
     tavern: { version: string; mode: 'hook' | 'legacy' };
     browser: { secure: boolean; audio: boolean; indexedDB: boolean; storage: { usage: number; quota: number } | null; agent: string };
     extensions: string[];
+    perf?: {
+        totalFloors: number;
+        renderedFloors: number;
+        domNodes: number;
+        iframes: number;
+        thRenders: number;
+        inlineBase64Images: number;
+        totalImages: number;
+        backdropBlurCount: number;
+        lazyPending: number;
+        longTaskCount: number;
+        worstLongTaskMs: number;
+        pressure: number;
+        grade: 'smooth' | 'moderate' | 'heavy';
+        gradeLabel: string;
+        bottlenecks: Array<{ level: string; label: string; detail: string }>;
+    };
     voice: { enabled: boolean; preset: string; format: string; injection: string; roles: { name: string; voice: boolean }[] };
     keys: Partial<Record<'fish' | 'mini' | 'eleven' | 'mimo' | 'doubao' | 'custom' | 'nai', { set: boolean; needed: string; check?: 'ok' | 'error'; detail?: string }>>;
     reply: { id: number; name: string; lines: number; tags: boolean; problems: { at: number; role: string; reason: string; snippet: string }[];
@@ -1369,14 +1886,24 @@ export interface DiagnosticFacts {
 }
 export interface PanelHostBridge { connect(source: Window): BackendAPI; }
 
+export interface PhoneController {
+    ready: Promise<void>; readonly active: PhoneApp | null; readonly locked: boolean;
+    open(name: PhoneApp, roleId?: string, from?: Element | null): void;
+    home(immediate?: boolean): void; back(): void; lock(): void; unlock(): void; dispose(): void;
+    views: Map<string, unknown>; loadApps(): Promise<unknown[]>;
+}
 declare global {
     interface Window {
         __stIphoniePanelBridge?: PanelHostBridge;
+        stTtsPhone?: PhoneController;
         /** Legacy callbacks remain supported; new views should use subscribe(). */
         stTtsUpdate?: (state: PlaybackSnapshot) => void;
         stTtsOpenRole?: (routeId: string) => void;
-        stTtsPanelVisibility?: (visible: boolean) => void;
+        stTtsPanelVisibility?: (visible: boolean, options?: {preserveView?: boolean}) => void;
         stTtsOpenDraw?: () => void;
+        stTtsOpenApp?: (name?: PhoneApp | 'chat:moments') => void;
+        stTtsOpenThread?: () => void;
+        stTtsBack?: () => boolean;
     }
 }
 /** Connect only from the installed plugin's settings iframe. Defaults to its window. */

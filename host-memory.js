@@ -2,19 +2,29 @@
 // gives the chat, call, 查手机, 朋友圈 and (when switched on) story requests what a chat remembers: the written-up
 // layers and the older messages that match what is being talked about now. Writing uses the 文字模型 and costs one
 // request per summary; searching is local unless a 向量模型 is set up.
+import {embedSpaceKey} from './core/embed.js';
 import {currentDm} from './core/chats.js';
-import {nextBatch, nextMerge, addNode, buildMemoryRequest, parseMemory, memoryText, chunks, recall, recallText, textKey, transcript, roots, storyMemoryText, unwritten, STORY_MEMORY} from './core/memory.js';
-import {activeChatPreset} from './core/chat.js';
+import {nextBatch, nextMerge, addNode, buildMemoryRequest, parseMemory, memoryText, chunks, recall, recallText, textKey, transcript, roots, storyMemoryText, filterStoryLinesForAudience, filterExactMessagesForAudience, scopeExactMessagesForAudience, STORY_DELIVERY_STATUS, unwritten, STORY_MEMORY} from './core/memory.js';
+import {activeChatPreset, messageLine, timeSyncMode} from './core/chat.js';
+import {formatChatTranscript} from './core/prompt-time.js';
 
 // How many requests one go may make: after a reply only a little (a long backlog is caught up over several replies),
 // when the user asks for it more.
 const AUTO_STEPS = 2, MANUAL_STEPS = 12;
 
-export function createMemoryHost({context, settings, backend, notice = () => {}}) {
-  const busy = new Map(), status = new Map();
-  let storyText = '', storyTimer = 0, storyRun = 0, storyError = '', storyDone = Promise.resolve(), storyFor = null, closed = false;
-  // Which card the story memory is for (the open character, or the group).
+export function createMemoryHost({context, settings, backend, notice = () => {}, storyHost = null}) {
+  const busy = new Map(), status = new Map(), vectorRuns = new Map();
+  let storyText = '', storyTimer = 0, storyRun = 0, storyError = '', storyDone = Promise.resolve(), storyFor = null, storyFinish = null, closed = false;
+  // Which card and active chat save the story memory is for (so switching saves on the same card invalidates cache immediately).
   const cardKey = () => { const ctx = context(); return ctx ? `${ctx.groupId || ''}|${ctx.name2 || ''}` : ''; };
+  const spaceIdentity = () => {
+    const here = backend.here?.();
+    if (here?.pending) return 'pending';
+    return here?.key || backend.saveKey?.() || backend.cardKey?.() || '';
+  };
+  const currentTimeMode = () => timeSyncMode(settings());
+  const timeOn = () => currentTimeMode() === 'real';
+  const storyKey = () => JSON.stringify([cardKey(), spaceIdentity(), currentTimeMode()]);
   const userName = () => context()?.name1 || '我';
   const options = () => activeChatPreset(settings().chat).memory;
   const windowSize = () => activeChatPreset(settings().chat).history;
@@ -63,10 +73,13 @@ export function createMemoryHost({context, settings, backend, notice = () => {}}
 
   /** Vectors of the pieces and of the query, when a 向量模型 is set up; null otherwise (or when it fails: local only). */
   async function vectors(threadId, pieces, query) {
-    if (!backend.embedReady()) return null;
+    const run = (vectorRuns.get(threadId) || 0) + 1; vectorRuns.set(threadId, run);
+    const current = () => !closed && vectorRuns.get(threadId) === run;
+    if (!backend.embedReady()) { if (status.get(threadId)?.vectorError) note(threadId, {vectorError: ''}); return null; }
     try {
-      const model = settings().embed.model + '@' + settings().embed.url;
-      const saved = await backend.memoryVectors(threadId), items = saved?.model === model ? {...saved.items} : {};
+      const model = embedSpaceKey(settings().embed || {});
+      const saved = await backend.memoryVectors(threadId);
+      const items = saved?.model === model && !status.get(threadId)?.vectorDimensionChanged ? {...saved.items} : {};
       const missing = [...new Set(pieces.map(p => textKey(p.text)))].filter(key => !items[key]), texts = new Map(pieces.map(p => [textKey(p.text), p.text]));
       if (missing.length) {
         const made = await backend.embed(missing.map(key => texts.get(key)));
@@ -74,12 +87,20 @@ export function createMemoryHost({context, settings, backend, notice = () => {}}
         // Only the pieces there still are.
         const keep = new Set(pieces.map(p => textKey(p.text)));
         for (const key of Object.keys(items)) if (!keep.has(key)) delete items[key];
-        await backend.memorySaveVectors(threadId, {model, items});
+        if (!current() || embedSpaceKey(settings().embed) !== model) return null;
       }
       const [q] = await backend.embed([query]);
+      if (!current() || embedSpaceKey(settings().embed) !== model) return null;
+      if (!q?.length || Object.values(items).some(vector => vector?.length !== q.length)) {
+        // Refresh the whole cached space on the next recall if the provider changed its output dimensions.
+        note(threadId, {vectorDimensionChanged: true});
+        throw Error('向量维度已变化，下次召回会刷新向量。');
+      }
+      if (missing.length) await backend.memorySaveVectors(threadId, { model, items });
+      if (status.get(threadId)?.vectorError) note(threadId, {vectorError: '', vectorDimensionChanged: false});
       return new Map([...Object.entries(items), ['query', q]]);
     } catch (error) {
-      note(threadId, {vectorError: error.message});
+      if (current()) note(threadId, {vectorError: error.message});
       return null;
     }
   }
@@ -92,14 +113,15 @@ export function createMemoryHost({context, settings, backend, notice = () => {}}
     const o = options();
     if (!o.enabled || !thread) return {text: '', used: null};
     const name = who(thread), book = await backend.memoryBook(thread.id);
-    const kept = memoryText(book, {who: thread.type === 'group' ? `群聊「${name}」` : `和${name}`, ...(cap ? {cap} : {})});
     let found = [];
     const limit = recallCount ?? o.recall;
     if (limit && String(query).trim()) {
-      const pieces = chunks(thread, {window: windowSize(), user: userName()});
+      const pieces = chunks(thread, {window: windowSize(), user: userName(), timestamps: timeOn()});
       if (pieces.length) found = recall(pieces, query, {limit, vectors: await vectors(thread.id, pieces, query)});
     }
-    const text = [kept, recallText(found, {who: thread.type === 'group' ? '群里' : `和${name}`})].filter(Boolean).join('\n\n');
+    const timestamps = timeOn();
+    const kept = memoryText(book, {who: thread.type === 'group' ? `群聊「${name}」` : `和${name}`, timestamps, ...(cap ? {cap} : {})});
+    const text = [kept, recallText(found, {who: thread.type === 'group' ? '群里' : `和${name}`, messages: thread.messages, user: userName(), timestamps})].filter(Boolean).join('\n\n');
     const used = {at: Date.now(), nodes: roots(book).length, recalled: found.map(p => ({from: p.from, to: p.to, score: p.score, text: p.text.slice(0, 300)})), vector: found.some(p => p.semantic !== null)};
     if (record) note(thread.id, {used});
     return {text, used};
@@ -125,16 +147,22 @@ export function createMemoryHost({context, settings, backend, notice = () => {}}
   // 正文: the phone chats with the people of the open card (their memory and the last messages), ready before inject()
   // asks, since the story's prompt is put together without waiting.
   function refreshStory(delay = 300) {
-    clearTimeout(storyTimer);
-    storyFor = cardKey();
+    if (closed) return;
+    clearTimeout(storyTimer); storyFinish?.();
+    const key = storyKey(), mode = currentTimeMode(), timestamps = mode === 'real';
+    const formatRecent = list => mode === 'story' ? formatChatTranscript(list, userName(), 'story', messageLine) : transcript(list, userName(), {timestamps});
+    if (storyFor !== key) storyText = '';
+    storyFor = key;
     // Only the latest run writes: an older one still reading (for the card open before) would put back its answer.
-    const run = ++storyRun, put = text => { if (run === storyRun) storyText = text; };
+    const run = ++storyRun, put = text => { if (!closed && run === storyRun && key === storyKey()) storyText = text; };
     let finish;
     storyDone = new Promise(resolve => { finish = resolve; });
+    storyFinish = finish;
     storyTimer = setTimeout(async () => {
+      storyTimer = 0;
       try {
         const o = options(), ctx = context();
-        if (!ctx) { put(''); return; }
+        if (!ctx || backend.here?.()?.pending) { put(''); return; }
         if (o.story) await moveOldSwitch(ctx);
         // 一直带着: the chats (of the card open now) the user marked, each with its written-up memory and every message
         // not written up yet, so nothing in between is missed; too many of those: the newest, and a write-up now.
@@ -150,19 +178,22 @@ export function createMemoryHost({context, settings, backend, notice = () => {}}
           const fresh = unwritten(thread, o.enabled ? await backend.memoryBook(thread.id) : null).filter(m => m.kind !== 'system');
           const kept = [];
           for (let i = fresh.length - 1, size = 0; i >= 0; i--) {
-            const line = transcript([fresh[i]], user);
+            const line = formatRecent([fresh[i]]);
             if (kept.length && size + line.length > budget) break;
             kept.unshift(fresh[i]); size += line.length;
           }
-          if (o.enabled && kept.length < fresh.length) tidy(thread.id, {force: true}).catch(() => {});
-          const recent = kept.length ? `【${user}和${group ? `群聊「${name}」` : name}在手机上${text ? '后来' : ''}的聊天${kept.length < fresh.length ? `（最近 ${kept.length} 条）` : ''}】\n${transcript(kept, user)}` : '';
+          // (Not forced: forcing here wrote a summary of whatever few messages there were before every story reply,
+          // so the book filled with 4- and 8-message 摘要 whatever 「每次整理多少条」 said. 0.9.46.)
+          if (o.enabled && kept.length < fresh.length) tidy(thread.id).catch(() => {});
+          const recent = kept.length ? `【${user}和${group ? `群聊「${name}」` : name}在手机上${text ? '后来' : ''}的聊天${kept.length < fresh.length ? `（最近 ${kept.length} 条）` : ''}】\n${formatRecent(kept)}` : '';
           if (text || recent) parts.push([text, recent].filter(Boolean).join('\n'));
         }
-        put(parts.length ? `【小手机历史】（以下是${user}和角色已经聊过的事。续写角色现在的反应或行动，保留相关事实，不逐条重演旧微信，也不把它写成新收到的消息。）\n${parts.join('\n\n')}` : '');
+        put(parts.length ? `【小手机】（${user}和角色们在手机上聊过的事，角色都记得；剧情里自然提起就好，不用复述）\n${parts.join('\n\n')}` : '');
         if (run === storyRun) storyError = '';
       } catch (error) { put(''); if (run === storyRun) storyError = error.message; }
-      finish();
+      finally { finish(); if (storyFinish === finish) storyFinish = null; }
     }, delay);
+    storyTimer.unref?.();
   }
   /** The characters of the card open now (the character, or the group's members). */
   function cardNames(ctx) {
@@ -183,37 +214,215 @@ export function createMemoryHost({context, settings, backend, notice = () => {}}
     try { backend.saveChatPreset({...preset, memory: {...preset.memory, story: false}}); } catch { /* tried again next time */ }
   }
   /** Waits (a little) for the story memory being worked out, so a story request right after changing cards has it. */
-  function storyReady(limit = 1500) {
-    // Worked out for another card (the card changed and the tavern has not said so yet): again, now.
-    if (storyFor !== cardKey()) refreshStory(0);
-    return Promise.race([storyDone, new Promise(r => setTimeout(r, limit))]);
+  async function storyReady(limit = 1500) {
+    if (closed) return;
+    // Replacing a scheduled run settles its old waiters; they follow the current run within the same deadline.
+    if (storyFor !== storyKey()) refreshStory(0);
+    let timer;
+    const timeout = new Promise(resolve => { timer = setTimeout(() => resolve(false), limit); timer.unref?.(); });
+    try {
+      while (!closed) {
+        const run = storyRun, pending = storyDone;
+        if (!await Promise.race([pending.then(() => true), timeout])) return;
+        if (run === storyRun) return;
+      }
+    } finally { clearTimeout(timer); }
   }
   /** Prompt entries for inject(): the phone memory for the story, placed like 带进剧情. */
   function storyPlan() {
-    if (!storyText) return [];
+    if (closed || !storyText || storyFor !== storyKey()) return [];
     const i = activeChatPreset(settings().chat).injection, inChat = i.position === 'in_chat';
     return [{key: 'myphone.entry.memory', text: storyText, position: {in_chat: 1, in_prompt: 0, before_prompt: 2}[i.position], depth: inChat ? i.depth : 0, role: inChat ? {system: 0, user: 1, assistant: 2}[i.role] : 0}];
   }
   // The phone's chats change: worked out again (the tavern side calls refreshStory once the phone's data is open, and
   // when the open card or the settings change).
-  const unsubscribe = backend.subscribe?.(event => { if (event.type === 'chat' && !event.typing || event.type === 'memory' && event.reset) refreshStory(); });
+  const unsubscribe = backend.subscribe?.(event => {
+    if (event.type === 'settings' || event.type === 'space' || event.type === 'partition') {
+      if (storyFor !== storyKey()) { storyText = ''; refreshStory(0); }
+    }
+    else if (event.type === 'chat' && !event.typing || event.type === 'memory' && event.reset) refreshStory();
+  });
 
-  /** 更早的剧情: what the picked memory plugins put into the tavern's extension prompts. */
-  function storyMemory() { return storyMemoryText(context()?.extensionPrompts, options().storyKeys); }
+  function audiencePeopleInfo() {
+    let info = null;
+    try { info = typeof storyHost === 'function' ? storyHost()?.getAudiencePeopleInfo?.() : storyHost?.getAudiencePeopleInfo?.(); } catch { info = null; }
+    const contactNames = (backend?.contacts?.() || []).map(c => c?.name).filter(Boolean);
+    const knownPeople = [...new Set([...(info?.knownPeople || []), ...contactNames])];
+    return {
+      knownPeople,
+      aliasesByName: info?.aliasesByName || new Map(),
+      homonymNames: info?.homonymNames || new Set(),
+      boundNames: info?.boundNames || new Set(),
+    };
+  }
+
+  /**
+   * Unified cross-App story memory delivery with explicit status discrimination:
+   * - `ok`: valid audience-scoped content returned
+   * - `empty`: projection/filtering succeeded and legitimately yielded no deliverable content
+   * - `unavailable`: story mode off, storyHost missing/inactive, or chat/save identity mismatch
+   * - `error`: projection or filtering threw an exception
+   * Under any restricted audience, `bakemono_memory` and `bakemono_memory_facts` are STRICTLY fail-closed:
+   * empty / unavailable / error NEVER fall back to reading raw omniscient extensionPrompts!
+   */
+  function storyMemoryResult(audience = null, {cap = 4000, ignoreStoryMode = false, onlyBakemono = false} = {}) {
+    if (!ignoreStoryMode && activeChatPreset(settings().chat).storyMode === 'off') {
+      return {status: STORY_DELIVERY_STATUS.UNAVAILABLE, text: '', reason: 'story_mode_off', sources: []};
+    }
+    const keys = Array.isArray(options().storyKeys) ? options().storyKeys : [];
+    const prompts = context()?.extensionPrompts;
+    if (!audience || audience.mode === 'omniscient') {
+      const omniKeys = onlyBakemono ? keys.filter(k => k === 'bakemono_memory' || k === 'bakemono_memory_facts') : keys;
+      const text = storyMemoryText(prompts, omniKeys, cap);
+      return {
+        status: text ? STORY_DELIVERY_STATUS.OK : STORY_DELIVERY_STATUS.EMPTY,
+        text,
+        reason: text ? '' : 'empty_prompts',
+        sources: omniKeys.map(key => ({key, status: text ? STORY_DELIVERY_STATUS.OK : STORY_DELIVERY_STATUS.EMPTY})),
+      };
+    }
+    const peopleInfo = audiencePeopleInfo();
+    const parts = [];
+    const sourceStatuses = [];
+    const activeStoryHost = typeof storyHost === 'function' ? storyHost() : storyHost;
+    const wantsBakemono = onlyBakemono || keys.includes('bakemono_memory') || keys.includes('bakemono_memory_facts');
+    const otherKeys = onlyBakemono ? [] : keys.filter(k => k !== 'bakemono_memory' && k !== 'bakemono_memory_facts');
+
+    if (wantsBakemono) {
+      let bakRes;
+      if (typeof activeStoryHost?.getStoryMemoryResultForAudience === 'function') {
+        try {
+          const got = activeStoryHost.getStoryMemoryResultForAudience(audience, {cap});
+          bakRes = got && typeof got === 'object'
+            ? {status: got.status || STORY_DELIVERY_STATUS.ERROR, text: String(got.text || ''), reason: String(got.reason || '')}
+            : {status: STORY_DELIVERY_STATUS.ERROR, text: '', reason: 'invalid_projection_result'};
+        } catch (error) {
+          bakRes = {status: STORY_DELIVERY_STATUS.ERROR, text: '', reason: String(error?.message || 'projection_error')};
+        }
+      } else if (typeof activeStoryHost?.getStoryMemoryForAudience === 'function') {
+        try {
+          const gotText = String(activeStoryHost.getStoryMemoryForAudience(audience, {cap}) || '').trim();
+          bakRes = gotText
+            ? {status: STORY_DELIVERY_STATUS.OK, text: gotText, reason: ''}
+            : {status: STORY_DELIVERY_STATUS.EMPTY, text: '', reason: 'filtered_empty'};
+        } catch (error) {
+          bakRes = {status: STORY_DELIVERY_STATUS.ERROR, text: '', reason: String(error?.message || 'projection_error')};
+        }
+      } else {
+        bakRes = {status: STORY_DELIVERY_STATUS.UNAVAILABLE, text: '', reason: 'story_host_unavailable'};
+      }
+      sourceStatuses.push({key: 'bakemono_memory', status: bakRes.status, reason: bakRes.reason, chars: bakRes.text.length});
+      if (bakRes.status === STORY_DELIVERY_STATUS.OK && bakRes.text.trim()) {
+        parts.push(bakRes.text.trim());
+      }
+    }
+
+    if (otherKeys.length) {
+      for (const key of otherKeys) {
+        const rawVal = String(prompts?.[key]?.value || '').trim();
+        if (!rawVal) {
+          sourceStatuses.push({key, status: STORY_DELIVERY_STATUS.UNAVAILABLE, reason: 'empty_slot', chars: 0});
+          continue;
+        }
+        try {
+          const filtered = storyMemoryText(prompts, [key], cap, {audience, ...peopleInfo});
+          if (filtered) {
+            parts.push(filtered);
+            sourceStatuses.push({key, status: STORY_DELIVERY_STATUS.OK, reason: '', chars: filtered.length});
+          } else {
+            sourceStatuses.push({key, status: STORY_DELIVERY_STATUS.EMPTY, reason: 'filtered_empty', chars: 0});
+          }
+        } catch (error) {
+          sourceStatuses.push({key, status: STORY_DELIVERY_STATUS.ERROR, reason: String(error?.message || 'third_party_filter_error'), chars: 0});
+        }
+      }
+    }
+
+    const joined = parts.join('\n\n').trim();
+    const text = joined.length > cap ? '……' + joined.slice(-cap) : joined;
+    if (text) {
+      return {status: STORY_DELIVERY_STATUS.OK, text, reason: '', sources: sourceStatuses};
+    }
+    const errSrc = sourceStatuses.find(s => s.status === STORY_DELIVERY_STATUS.ERROR);
+    if (errSrc) return {status: STORY_DELIVERY_STATUS.ERROR, text: '', reason: errSrc.reason || 'filter_error', sources: sourceStatuses};
+    const emptySrc = sourceStatuses.find(s => s.status === STORY_DELIVERY_STATUS.EMPTY);
+    if (emptySrc) return {status: STORY_DELIVERY_STATUS.EMPTY, text: '', reason: emptySrc.reason || 'filtered_empty', sources: sourceStatuses};
+    const unavailSrc = sourceStatuses.find(s => s.status === STORY_DELIVERY_STATUS.UNAVAILABLE);
+    return {status: STORY_DELIVERY_STATUS.UNAVAILABLE, text: '', reason: unavailSrc?.reason || 'no_sources', sources: sourceStatuses};
+  }
+
+  /** 更早的剧情: what the picked memory plugins put into the tavern's extension prompts, scoped to the target audience. */
+  function storyMemory(audience = null, optionsArg = {}) {
+    const res = storyMemoryResult(audience, optionsArg);
+    return res.status === STORY_DELIVERY_STATUS.OK ? res.text : '';
+  }
+  function filterStoryLines(lines, audience = null) {
+    if (!audience || audience.mode === 'omniscient') return lines;
+    try {
+      return filterStoryLinesForAudience(lines, audience, audiencePeopleInfo());
+    } catch {
+      return [];
+    }
+  }
+  function deliverExactForAudience(exact, audience = null, {cap = 4000} = {}) {
+    if (!exact || !exact.available) {
+      return {
+        status: STORY_DELIVERY_STATUS.UNAVAILABLE,
+        available: false,
+        messages: [],
+        reason: exact?.reason || 'exact_unavailable',
+        filteredOutCount: 0,
+        bakemonoReplaced: false,
+      };
+    }
+    const msgs = Array.isArray(exact.messages) ? exact.messages : [];
+    if (!audience || audience.mode === 'omniscient') {
+      return {
+        status: msgs.length ? STORY_DELIVERY_STATUS.OK : STORY_DELIVERY_STATUS.EMPTY,
+        available: true,
+        messages: msgs,
+        reason: msgs.length ? '' : 'empty_exact',
+        filteredOutCount: 0,
+        bakemonoReplaced: false,
+      };
+    }
+    try {
+      const scoped = scopeExactMessagesForAudience(msgs, audience, {
+        peopleInfo: audiencePeopleInfo(),
+        prompts: context()?.extensionPrompts,
+        keptPresetTexts: exact.keptPresetTexts || [],
+        bakemonoProjection: () => storyMemoryResult(audience, {cap, ignoreStoryMode: true, onlyBakemono: true}),
+      });
+      return {available: true, ...scoped};
+    } catch (error) {
+      return {
+        status: STORY_DELIVERY_STATUS.ERROR,
+        available: true,
+        messages: [],
+        reason: String(error?.message || 'exact_delivery_error'),
+        filteredOutCount: msgs.length,
+        bakemonoReplaced: false,
+      };
+    }
+  }
+  function filterExactMessages(messages, audience = null, optionsArg = {}) {
+    if (!audience || audience.mode === 'omniscient') return messages;
+    return deliverExactForAudience({available: true, messages}, audience, optionsArg).messages;
+  }
   /** Every extension prompt there is now (not the phone's own), for picking which hold story memory. */
   function storySources() {
     const prompts = context()?.extensionPrompts || {}, picked = new Set(options().storyKeys);
     const found = Object.entries(prompts).filter(([key, p]) => !key.startsWith('myphone.') && typeof p?.value === 'string' && p.value.trim())
-      .map(([key, p]) => ({key, name: STORY_MEMORY[key] || '', chars: p.value.trim().length, preview: p.value.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 90), picked: picked.has(key)}));
+      .map(([key, p]) => ({key, name: STORY_MEMORY[key] || '', chars: p.value.trim().length, text: p.value, position: p.position, depth: p.depth, role: p.role, preview: p.value.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 90), picked: picked.has(key)}));
     // Picked keys that have nothing in them right now are listed too, so they can be unpicked.
     for (const key of picked) if (!found.some(x => x.key === key)) found.push({key, name: STORY_MEMORY[key] || '', chars: 0, preview: '', picked: true});
     return found;
   }
 
   return {
-    storyMemory, storySources,
+    storyMemory, storyMemoryResult, storySources, filterStoryLines, filterExactMessages, deliverExactForAudience,
     tidy, after, contextFor, aboutPeople, storyPlan, storyReady, refreshStory,
     status: threadId => ({...status.get(threadId), busy: busy.has(threadId), ...(storyError ? {storyError} : {})}),
-    close() { closed = true; clearTimeout(storyTimer); unsubscribe?.(); }
+    close() { closed = true; ++storyRun; clearTimeout(storyTimer); storyFinish?.(); storyFinish = null; unsubscribe?.(); }
   };
 }

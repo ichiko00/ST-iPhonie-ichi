@@ -10,18 +10,24 @@ import { icon, spark } from './icons.js';
 import { currentDm } from '../core/chats.js';
 import { buildBondGraph } from '../core/journal/model.js';
 import { pickReplacement } from './replacement-album.js';
+import { objectURLs } from './object-urls.js';
+import { createJournalCalendarController } from './journal-calendar.js';
+import { openJournalDrawDialog } from './journal-draw.js';
 
-const PORTRAIT_KEY = 'st-iphonie-journal-portrait';
+const PORTRAIT_KEY = 'myphone-app-journal-portrait';
+const HERO_LOOKS_KEY = 'myphone-app-journal-hero-looks';
+const HERO_RECENT_LIMIT = 8;
+const HERO_CHATS_LIMIT = 60;
 const HELP = '手账是面向游玩的 RPG 随身游戏面板，自动融合四个数据源：\n'
   + '1. 酒馆 MVU / 楼层变量（自动算本楼 +N/-N 变动与新增物品）；\n'
   + '2. 最新楼层的常见状态栏与角色/立绘/衣柜「正在穿」；\n'
-  + '3. 开启「剧情 App」时自动合并事实卡与跨卡关系网；\n'
+  + '3. 开启「剧情 App」时自动合并本聊天的事实卡与人物关系网；\n'
   + '4. 不用剧情 App 或用第三方记忆插件也能顺畅使用：可随时点右上角「⋯ → 从最近正文更新手账」按需整理，或手动记一笔，绝不向正文注入记忆摘要。\n\n'
   + '点背包里的「出示/使用」、路标里的「前往」或委托里的「推进」，会把行动挂起并在下一次真正发送正文时一次性带入，发完自动清空；打开「手机聊天参考手账状态」后，聊天里的角色也能同步感知当前时间、地点与好感。';
 
 const SOURCE_LABELS = { mvu: 'MVU', status: '状态栏', story: '剧情', manual: '手账', extract: '整理', card: '角色卡', role: '角色' };
 const QUEST_STATUS_LABELS = { active: '进行中', done: '已了结', failed: '已失效' };
-const ACTION_PREFIX = { item: '出示/使用', place: '前往', quest: '推进' };
+const ACTION_PREFIX = { item: '出示/使用', place: '前往', quest: '推进', calendar: '事件', plotline: '暗线', invite: '赴约', timeskip: '时间' };
 const STAGE_ORBIT_SVG = `<svg class="jn-stage-orbit" viewBox="0 0 220 220" fill="none" aria-hidden="true">
   <circle cx="110" cy="110" r="88" stroke="currentColor" stroke-width="1" stroke-dasharray="4 6" opacity=".45"/>
   <circle cx="110" cy="110" r="62" stroke="currentColor" stroke-width="1" opacity=".28"/>
@@ -49,13 +55,6 @@ function itemGlyph(name = '', desc = '') {
 }
 
 export function journalApp(ctx) {
-  if (!ctx.doc.querySelector('[data-myphone-journal]')) {
-    const css = ctx.doc.createElement('link');
-    css.rel = 'stylesheet';
-    css.href = new URL('./journal.css', import.meta.url).href;
-    css.dataset.myphoneJournal = '';
-    ctx.doc.head.append(css);
-  }
   const { api, win } = ctx;
   const v = createView(ctx, 'journal');
 
@@ -67,11 +66,12 @@ export function journalApp(ctx) {
   let activeCharId = ''; // selected character standing in the Party showcase
   let detailCharId = ''; // focused deep-dossier subpage
   let selectedItemId = '';
+  let lastChatKey = '';
   let bagFilter = 'all';
   let query = '';
   let loading = false;
   let loadEpoch = 0;
-  const itemUrls = new Map();
+  const itemUrls = objectURLs(win, { max: 80 });
 
   const readPortraitMode = () => {
     try { return win.localStorage.getItem(PORTRAIT_KEY) === 'avatar' ? 'avatar' : 'sprite'; }
@@ -81,6 +81,84 @@ export function journalApp(ctx) {
   const setPortraitMode = mode => {
     portraitMode = mode === 'avatar' ? 'avatar' : 'sprite';
     try { win.localStorage.setItem(PORTRAIT_KEY, portraitMode); } catch { /* ignore */ }
+  };
+
+  const normalizeLook = raw => {
+    if (!raw || typeof raw !== 'object') return null;
+    const kind = raw.kind === 'photo' || raw.kind === 'url' || raw.kind === 'avatar' ? raw.kind : '';
+    const value = String(raw.value || '').trim();
+    if (!kind || (kind !== 'avatar' && !value)) return null;
+    return { kind, value, label: String(raw.label || '').slice(0, 32), at: Number(raw.at) || 0 };
+  };
+  const readHeroLooks = () => {
+    try {
+      const parsed = JSON.parse(win.localStorage.getItem(HERO_LOOKS_KEY) || '{}');
+      const byChat = {};
+      if (parsed?.byChat && typeof parsed.byChat === 'object') {
+        for (const [k, val] of Object.entries(parsed.byChat)) {
+          const clean = normalizeLook(val);
+          if (k && clean) byChat[k] = clean;
+        }
+      }
+      const recent = Array.isArray(parsed?.recent)
+        ? parsed.recent.map(normalizeLook).filter(x => x && x.kind !== 'avatar').slice(0, HERO_RECENT_LIMIT)
+        : [];
+      return { default: normalizeLook(parsed?.default), byChat, recent };
+    } catch {
+      return { default: null, byChat: {}, recent: [] };
+    }
+  };
+  const saveHeroLooks = state => {
+    const entries = Object.entries(state.byChat || {});
+    if (entries.length > HERO_CHATS_LIMIT) {
+      entries.sort((a, b) => (b[1]?.at || 0) - (a[1]?.at || 0));
+      state.byChat = Object.fromEntries(entries.slice(0, HERO_CHATS_LIMIT));
+    }
+    state.recent = (state.recent || []).filter(x => x && x.kind !== 'avatar').slice(0, HERO_RECENT_LIMIT);
+    try { win.localStorage.setItem(HERO_LOOKS_KEY, JSON.stringify(state)); } catch { /* ignore */ }
+  };
+  const activeChatKey = () => String(snap?.chatKey || lastChatKey || '').trim();
+  const lookUrlOf = entry => {
+    if (!entry) return '';
+    if (entry.kind === 'url') return entry.value;
+    if (entry.kind === 'photo') return itemUrls.get(entry.value) || '';
+    return '';
+  };
+  const resolveHeroLook = () => {
+    const looks = readHeroLooks();
+    const ck = activeChatKey();
+    const chatEntry = ck ? looks.byChat[ck] || null : null;
+    if (chatEntry) {
+      return { entry: chatEntry, source: 'chat', url: lookUrlOf(chatEntry), hasChatOverride: true, looks };
+    }
+    const vnSprite = portraitMode === 'sprite' ? String(snap?.hero?.sprite || '').trim() : '';
+    if (vnSprite) {
+      return { entry: { kind: 'url', value: vnSprite, label: '视觉小说立绘', at: 0 }, source: 'vn', url: vnSprite, hasChatOverride: false, looks };
+    }
+    if (looks.default) {
+      return { entry: looks.default, source: 'default', url: lookUrlOf(looks.default), hasChatOverride: false, looks };
+    }
+    return { entry: null, source: 'avatar', url: '', hasChatOverride: false, looks };
+  };
+  const applyHeroLook = (entry, scope = 'chat') => {
+    const looks = readHeroLooks();
+    const ck = activeChatKey();
+    const clean = entry ? normalizeLook({ ...entry, at: Date.now() }) : null;
+    if (scope === 'global' || !ck) {
+      looks.default = clean;
+      if (ck && looks.byChat[ck]) delete looks.byChat[ck];
+    } else if (clean) {
+      looks.byChat[ck] = clean;
+    } else {
+      delete looks.byChat[ck];
+    }
+    if (clean && clean.kind !== 'avatar') {
+      const sig = `${clean.kind}:${clean.value}`;
+      looks.recent = [clean, ...looks.recent.filter(r => `${r.kind}:${r.value}` !== sig)].slice(0, HERO_RECENT_LIMIT);
+    }
+    saveHeroLooks(looks);
+    hydrateItemPhotos();
+    render();
   };
 
   v.pagePath = () => detailCharId ? ['char', detailCharId] : [];
@@ -96,12 +174,22 @@ export function journalApp(ctx) {
     return (snap?.pendingActions || []).find(a => a.id === id) || null;
   };
 
-  /** Picks the active standing character (currently selected, else present with sprite, else first). */
+  const calCtrl = createJournalCalendarController({
+    ctx,
+    api,
+    getSnap: () => snap,
+    setSnap: next => { snap = next; },
+    render: () => render(),
+    pendingAction,
+    setPendingActions: next => { if (snap) snap = { ...snap, pendingActions: next }; },
+  });
+
+  /** Picks the active standing character (currently selected in this chat, else highest-ranked character). */
   function pickActiveChar(list = snap?.characters || []) {
     if (!list.length) return null;
     const hit = list.find(c => c.id === activeCharId);
     if (hit) return hit;
-    const best = list.find(c => c.present && c.sprite) || list.find(c => c.present) || list[0];
+    const best = list[0];
     activeCharId = best.id;
     return best;
   }
@@ -117,7 +205,18 @@ export function journalApp(ctx) {
   }
 
   async function hydrateItemPhotos() {
-    const ids = [...new Set((snap?.items || []).map(it => it.photoId).filter(Boolean))];
+    const looks = readHeroLooks();
+    const ck = activeChatKey();
+    const heroPhotoIds = [
+      looks.default,
+      ck ? looks.byChat[ck] : null,
+      ...(looks.recent || []),
+    ].filter(x => x?.kind === 'photo' && x.value).map(x => x.value);
+    const ids = [...new Set([
+      ...(snap?.items || []).map(it => it.photoId).filter(Boolean),
+      ...(snap?.characters || []).map(c => c.customPhotoId).filter(Boolean),
+      ...heroPhotoIds,
+    ])];
     let changed = false;
     for (const pid of ids) {
       if (itemUrls.has(pid)) continue;
@@ -125,12 +224,12 @@ export function journalApp(ctx) {
         const photo = await api.getPhoto?.(pid);
         if (v.disposed) return;
         if (photo?.blob) {
-          itemUrls.set(pid, win.URL.createObjectURL(photo.blob));
+          itemUrls.put(pid, photo.blob);
           changed = true;
         }
       } catch { /* ignore missing photo */ }
     }
-    if (changed && !v.disposed && (tab === 'bag' || tab === 'bonds' || detailCharId)) render();
+    if (changed && !v.disposed && (tab === 'overview' || tab === 'bag' || tab === 'bonds' || detailCharId)) render();
   }
 
   async function load() {
@@ -139,11 +238,20 @@ export function journalApp(ctx) {
     try {
       const next = await api.journalSnapshot?.();
       if (v.disposed || ticket !== loadEpoch) return;
+      const nextChatKey = String(next?.chatKey || '');
+      if (nextChatKey && lastChatKey && nextChatKey !== lastChatKey) {
+        activeCharId = '';
+        detailCharId = '';
+        graphFocus = 'me';
+        selectedItemId = '';
+        query = '';
+        itemUrls.clear();
+      }
+      if (nextChatKey) lastChatKey = nextChatKey;
       snap = next || null;
       hydrateItemPhotos();
     } catch (error) {
       if (v.disposed || ticket !== loadEpoch) return;
-      snap = null;
       ctx.notify(error?.message || '读取手账失败', { error: true });
     } finally {
       if (ticket === loadEpoch) loading = false;
@@ -182,6 +290,7 @@ export function journalApp(ctx) {
     const chapter = w.chapter || (snap?.totalFloors ? `第 ${snap.totalFloors} 幕` : '冒险手账');
     const loc = w.location || '尚未标定地点';
     const metaParts = [w.time, w.weather].filter(Boolean).join(' · ');
+    const calShort = snap?.calendar?.shortDate || '日历';
     return `<div class="jn-hud-bar" role="region" aria-label="当前场景坐标">
       <div class="jn-hud-brand">
         <span class="jn-hud-act">${esc(actNum)}</span>
@@ -190,6 +299,7 @@ export function journalApp(ctx) {
           <strong>${icon('pin')}<span>${esc(loc)}</span>${metaParts ? `<em>${esc(metaParts)}</em>` : ''}</strong>
         </div>
       </div>
+      <button type="button" class="jn-hud-cal-btn" data-action="go-calendar" aria-label="打开剧情日历">${icon('calendar')}<span>${esc(calShort)}</span></button>
     </div>`;
   }
 
@@ -203,26 +313,37 @@ export function journalApp(ctx) {
     const activeQuests = (s.quests || []).filter(q => q.status === 'active');
     const items = s.items || [];
     const places = s.places || [];
-    const leadSprite = lead && portraitMode === 'sprite' && !!lead.sprite;
+    const heroLook = resolveHeroLook();
+    const hasHeroImg = !!heroLook.url;
+    const heroLookCaption = heroLook.source === 'chat' && hasHeroImg
+      ? '本聊天立绘'
+      : heroLook.source === 'vn'
+      ? '视觉小说立绘'
+      : heroLook.source === 'default' && hasHeroImg
+      ? '全局默认立绘'
+      : '主角';
 
-    // Left standing figure in the Camp Hero Stage
-    const standee = lead
-      ? `<button type="button" class="jn-camp-figure${leadSprite ? ' has-sprite' : ''}" data-action="go-party" data-id="${esc(lead.id)}" aria-label="查看 ${esc(lead.name)}">
-          ${STAGE_ORBIT_SVG}
-          ${leadSprite
-            ? `<img class="jn-camp-sprite" src="${esc(lead.sprite)}" alt="${esc(lead.name)}" draggable="false">`
-            : `<span class="jn-camp-standee">${avatar(lead.name, lead.engine || 'none', 66)}</span>`}
-          <span class="jn-camp-plate">
-            <strong>${esc(lead.name)}</strong>
-            <small>${esc(lead.primaryMeter ? `${lead.primaryMeter.label} ${lead.primaryMeter.value}` : (lead.relation || '同伴'))}</small>
-          </span>
-        </button>`
-      : `<div class="jn-camp-figure is-hero-only">
-          ${STAGE_ORBIT_SVG}
-          <span class="jn-camp-standee">${avatar(h.name || '我', 'none', 64, 'me')}</span>
-          <span class="jn-camp-plate"><strong>${esc(h.name || '冒险者')}</strong><small>主角</small></span>
-        </div>`;
+    // Left standing figure in the Camp Hero Stage — Protagonist (User)
+    const standee = `<button type="button" class="jn-camp-figure is-hero-stage${hasHeroImg ? ' has-sprite' : ''}" data-action="hero-look" aria-label="设置主角立绘 · ${esc(h.name || '我')}">
+      ${STAGE_ORBIT_SVG}
+      <span class="jn-hero-edit-tag" aria-hidden="true">${icon('image')}<span>${hasHeroImg ? '换形象' : '设立绘'}</span></span>
+      ${hasHeroImg
+        ? `<img class="jn-camp-sprite" src="${esc(heroLook.url)}" alt="${esc(h.name || '主角')} 立绘" draggable="false">`
+        : `<span class="jn-camp-standee">${avatar(h.name || '我', 'none', 68, 'me')}</span>`}
+      <span class="jn-camp-plate">
+        <strong>${esc(h.name || '冒险者')}</strong>
+        <small>${esc(heroLookCaption)}</small>
+      </span>
+    </button>`;
 
+    const cleanExtras = (w.extras || []).filter(e => e?.value && String(e.value).length <= 28);
+    const myBagCount = items.filter(it => it.owner === 'me').length;
+    const fallbackHeroChips = (!h.meters?.length && !h.stats?.length && !h.tags?.length && !h.wear && !cleanExtras.length && s.hasContent)
+      ? `<div class="jn-camp-stats">
+          <div class="jn-stat-chip"><small>随身行囊</small><b>${myBagCount} 件</b></div>
+          <div class="jn-stat-chip"><small>当前事项</small><b>${activeQuests.length} 项</b></div>
+        </div>`
+      : '';
     // Hero RPG Stage (Side-by-Side: Left Character Standee + Right Protagonist HUD)
     const campStage = `<section class="jn-camp-stage jn-scene">${spark()}
       <div class="jn-camp-split">
@@ -233,12 +354,15 @@ export function journalApp(ctx) {
             <strong>${esc(h.name || '我')}</strong>
           </div>
           ${h.meters?.length ? `<div class="jn-meters">${h.meters.slice(0, 3).map(m => gaugeHTML(m, true)).join('')}</div>` : ''}
-          ${h.stats?.length ? `<div class="jn-camp-stats">${h.stats.slice(0, 4).map(st => `<div class="jn-stat-chip"><small>${esc(st.label)}</small><b>${esc(st.value)}</b></div>`).join('')}</div>` : ''}
+          ${h.stats?.length ? `<div class="jn-camp-stats${h.stats.length === 1 ? ' is-single' : ''}">${h.stats.slice(0, 4).map(st => `<div class="jn-stat-chip"><small>${esc(st.label)}</small><b>${esc(st.value)}</b></div>`).join('')}</div>` : ''}
+          ${h.tags?.length ? `<div class="jn-camp-extras">${h.tags.slice(0, 2).map(t => `<span class="jn-pill">${esc(t)}</span>`).join('')}</div>` : ''}
           ${h.wear ? `<button type="button" class="jn-camp-wear" data-action="open-wardrobe">${icon('hanger')}<span>${esc(h.wear)}</span>${icon('next')}</button>` : ''}
-          ${(w.extras || []).length ? `<div class="jn-camp-extras">${w.extras.slice(0, 2).map(e => `<span class="jn-pill">${esc(e.label)}：${esc(e.value)}</span>`).join('')}</div>` : ''}
+          ${cleanExtras.length ? `<div class="jn-camp-extras">${cleanExtras.slice(0, 2).map(e => `<span class="jn-pill">${esc(e.label)}：${esc(e.value)}</span>`).join('')}</div>` : ''}
+          ${fallbackHeroChips}
         </div>
       </div>
       <div class="jn-camp-foot">
+        ${lead ? `<button type="button" class="jn-pill accent jn-camp-lead-pill" data-action="go-party" data-id="${esc(lead.id)}">${icon('person')}同行 · ${esc(lead.name)}${lead.primaryMeter ? ` · ${esc(String(lead.primaryMeter.value))}` : ''}</button>` : ''}
         ${s.sources?.length ? s.sources.map(src => `<span class="jn-pill accent">${esc(src.label)}</span>`).join('') : '<span class="jn-pill">等待 MVU / 剧情同步</span>'}
         ${s.chatSync ? '<span class="jn-pill">聊天感知 · ON</span>' : ''}
         ${s.extracting ? '<span class="jn-pill solid">正在整理…</span>' : ''}
@@ -253,6 +377,7 @@ export function journalApp(ctx) {
       ) + `<div class="jn-empty-acts">
         ${btn('extract', icon('wand') + (s.extracting ? '整理中…' : '从最近正文更新手账'), 'primary', s.extracting ? 'disabled' : '')}
         ${btn('add-manual', icon('plus') + '手动记一笔', 'secondary')}
+        ${btn('open-story', '去剧情 App', 'text-button')}
       </div>`;
     }
 
@@ -353,7 +478,9 @@ export function journalApp(ctx) {
 
   /* ---------- Shared Side-by-Side JRPG Character Stage (Left Sprite + Right Stats/Intro/Held Items) ---------- */
   function characterStageHTML(c, { isSubpage = false } = {}) {
-    const showSprite = portraitMode === 'sprite' && !!c.sprite;
+    const customCharUrl = c.customPhotoId ? (itemUrls.get(c.customPhotoId) || '') : '';
+    const effectiveSprite = customCharUrl || c.sprite;
+    const showSprite = portraitMode === 'sprite' && !!effectiveSprite;
     const heldItems = charItemsFor(c);
     const orderedKeys = ['处境', '目标', '认知', '态度', '性格', '偏好', '持有', '外貌', '备注', '手账备注'];
     const factEntries = [];
@@ -372,12 +499,53 @@ export function journalApp(ctx) {
         }).join('')}</div>`
       : `<button type="button" class="jn-mini-empty" data-action="add-item-for" data-owner="${esc(c.name)}">${icon('plus')}<span>给 ${esc(c.name)} 记一件持有物</span></button>`;
 
+    const hasMetaPills = !!(c.mood || c.location || c.tags?.length);
+    const hasVitalStats = !!(c.meters?.length || c.stats?.length);
+    const profileBriefs = [];
+    if (!hasVitalStats) {
+      const seenBrief = new Set();
+      const pushBrief = (label, text) => {
+        const clean = String(text || '').trim();
+        if (!clean || seenBrief.has(clean)) return;
+        seenBrief.add(clean);
+        profileBriefs.push({ label, text: clean });
+      };
+      if (c.relation) pushBrief('关系', c.relation);
+      if (c.facts?.['处境'] || c.situation) pushBrief('处境', c.facts?.['处境'] || c.situation);
+      if (c.facts?.['态度']) pushBrief('态度', c.facts['态度']);
+      if (c.facts?.['目标']) pushBrief('目标', c.facts['目标']);
+      if (c.facts?.['性格'] || c.facts?.['手账备注'] || c.facts?.['备注'] || c.persona) {
+        pushBrief('印象', c.facts?.['性格'] || c.facts?.['手账备注'] || c.facts?.['备注'] || c.persona);
+      }
+      for (const [k, val] of factEntries) {
+        if (profileBriefs.length >= 3) break;
+        if (k === '认知') continue;
+        pushBrief(k, val);
+      }
+    }
+    const briefLimit = (hasMetaPills || c.wear) ? 2 : 3;
+    const shownBriefs = profileBriefs.slice(0, briefLimit);
+    const profileFillHTML = !hasVitalStats
+      ? (shownBriefs.length
+        ? `<div class="jn-profile-cards${shownBriefs.length === 1 ? ' is-single' : ''}">${shownBriefs.map(b => `<div class="jn-profile-card"><small>${esc(b.label)}</small><p>${esc(b.text)}</p></div>`).join('')}</div>`
+        : (!hasMetaPills && !c.wear
+          ? `<div class="jn-profile-empty">
+              <p>暂无状态与印象记录</p>
+              <div class="jn-profile-empty-acts">
+                <button type="button" class="jn-act-btn" data-action="edit-char-note" data-name="${esc(c.name)}">${icon('edit')}记印象</button>
+                <button type="button" class="jn-act-btn" data-action="extract">${icon('wand')}整理</button>
+              </div>
+            </div>`
+          : ''))
+      : '';
+
     // Left standing portrait + Right specs & held items
     const stageCard = `<section class="jn-rpg-stage jn-bond-card${showSprite ? ' has-sprite' : ''}">${spark()}
       <div class="jn-rpg-left${showSprite ? ' jn-portrait' : ''}">
         ${STAGE_ORBIT_SVG}
+        ${isSubpage ? `<button type="button" class="jn-char-draw-tag" data-action="draw-char" data-name="${esc(c.name)}" aria-label="一键画 ${esc(c.name)} 立绘">${icon('paint')}<span>${showSprite ? '换立绘' : '画立绘'}</span></button>` : ''}
         ${showSprite
-          ? `<button type="button" class="jn-standing-btn" data-action="preview-sprite" data-url="${esc(c.sprite)}" data-name="${esc(c.name)}" aria-label="放大查看 ${esc(c.name)} 立绘"><img src="${esc(c.sprite)}" alt="${esc(c.name)} 立绘" draggable="false"></button>`
+          ? `<button type="button" class="jn-standing-btn" data-action="preview-sprite" data-url="${esc(effectiveSprite)}" data-name="${esc(c.name)}" aria-label="放大查看 ${esc(c.name)} 立绘"><img src="${esc(effectiveSprite)}" alt="${esc(c.name)} 立绘" draggable="false"></button>`
           : `<div class="jn-standee-avatar">${avatar(c.name, c.engine || 'none', 72)}</div>`}
         <div class="jn-standing-plate">
           <div class="jn-standing-name"><strong>${esc(c.name)}</strong>${c.present ? '<i class="jn-present-dot" aria-label="当前在场"></i>' : ''}</div>
@@ -390,12 +558,13 @@ export function journalApp(ctx) {
           ${!isSubpage ? `<button type="button" class="jn-expand-btn" data-action="open-char" data-id="${esc(c.id)}">全屏志${icon('next')}</button>` : ''}
         </div>
         ${c.meters?.length ? `<div class="jn-meters">${c.meters.slice(0, 2).map(m => gaugeHTML(m, false)).join('')}</div>` : ''}
-        <div class="jn-rpg-meta">
+        ${hasMetaPills ? `<div class="jn-rpg-meta">
           ${c.mood ? `<span class="jn-pill">情绪：${esc(c.mood)}</span>` : ''}
           ${c.location ? `<span class="jn-pill">${icon('pin')}${esc(c.location)}</span>` : ''}
           ${(c.tags || []).slice(0, 3).map(t => `<span class="jn-pill accent">${esc(t)}</span>`).join('')}
-        </div>
-        ${c.stats?.length ? `<div class="jn-camp-stats">${c.stats.slice(0, 4).map(st => `<div class="jn-stat-chip"><small>${esc(st.label)}</small><b>${esc(st.value)}</b></div>`).join('')}</div>` : ''}
+        </div>` : ''}
+        ${c.stats?.length ? `<div class="jn-camp-stats${c.stats.length === 1 ? ' is-single' : ''}">${c.stats.slice(0, 4).map(st => `<div class="jn-stat-chip"><small>${esc(st.label)}</small><b>${esc(st.value)}</b></div>`).join('')}</div>` : ''}
+        ${profileFillHTML}
         ${c.wear ? `<button type="button" class="jn-camp-wear" data-action="open-wardrobe">${icon('hanger')}<span>${esc(c.wear)}</span>${icon('next')}</button>` : ''}
         <div class="jn-char-bag">
           <div class="jn-char-bag-head"><span>持有 / 关联物品</span><small>${heldItems.length} 件</small></div>
@@ -537,17 +706,22 @@ export function journalApp(ctx) {
     return tools + inspectTray + grid;
   }
 
-  /* ---------- Screen 4: RPG Quest Bounty Board & Waypoint Trail (委托/路标) ---------- */
+  /* ---------- Screen 4: Living World Calendar, RPG Quest Bounty Board & Waypoint Trail ---------- */
   function worldHTML() {
     const quests = snap?.quests || [];
     const places = snap?.places || [];
     const header = `<div class="jn-subtabs">
-      <div class="segmented" role="group" aria-label="委托或路标">
+      <div class="segmented" role="group" aria-label="日历、委托或路标">
+        <button type="button" data-action="world-sub" data-value="calendar" aria-pressed="${worldSub === 'calendar'}">日历</button>
         <button type="button" data-action="world-sub" data-value="quests" aria-pressed="${worldSub === 'quests'}">委托 ${quests.length}</button>
         <button type="button" data-action="world-sub" data-value="places" aria-pressed="${worldSub === 'places'}">路标 ${places.length}</button>
       </div>
-      ${btn(worldSub === 'quests' ? 'add-quest' : 'add-place', icon('plus') + '新增', 'chip-button')}
+      ${worldSub !== 'calendar' ? btn(worldSub === 'quests' ? 'add-quest' : 'add-place', icon('plus') + '新增', 'chip-button') : ''}
     </div>`;
+
+    if (worldSub === 'calendar') {
+      return header + calCtrl.renderHTML();
+    }
 
     if (worldSub === 'quests') {
       if (!quests.length) return header + empty('委托板还是空的', 'MVU 任务栏与剧情线索卡会自动贴在这里，也可以手动新增一条想推进的目标。', 'flag');
@@ -608,26 +782,51 @@ export function journalApp(ctx) {
   }
 
   function openMenu() {
+    const syncOn = snap?.chatSync === true;
     const d = ctx.dialog('手账选项', `<div class="pick-list">
+      <button type="button" class="list-row" data-menu="cal-config">
+        ${icon('calendar')}<span><strong>剧情日历与历法设置</strong><small>切换公历/架空历法/副本倒计时，控制是否影响正文</small></span>
+      </button>
+      <button type="button" class="list-row" data-menu="cal-dice">
+        ${icon('dice')}<span><strong>世界事件骰子</strong><small>0 API 离线摇 3 条偶发事件，或让 AI 结合剧情定制</small></span>
+      </button>
+      <button type="button" class="list-row" data-menu="hero-look">
+        ${icon('person')}<span><strong>主角立绘设置</strong><small>支持全局默认或按当前聊天单独设置，换卡互不干扰</small></span>
+      </button>
       <button type="button" class="list-row" data-menu="portrait">
         ${icon('image')}<span><strong>人物形象显示</strong><small>当前：${portraitMode === 'sprite' ? '优先视觉小说立绘（无立绘用头像）' : '仅用圆形头像'}</small></span>
       </button>
+      <button type="button" class="list-row" data-menu="chat-sync">
+        ${icon('chat')}<span><strong>手机聊天参考手账状态</strong><small>当前：${syncOn ? '已开启 · 聊天同步感知时间、地点与好感' : '已关闭'}</small></span>
+      </button>
       <button type="button" class="list-row" data-menu="extract"${snap?.extracting ? ' disabled' : ''}>
-        ${icon('wand')}<span><strong>从最近正文更新手账</strong><small>手动调用一次文字模型，从最近正文提取手账资料</small></span>
+        ${icon('wand')}<span><strong>从最近正文更新手账</strong><small>独立按需整理，不依赖剧情 App、不注入记忆</small></span>
       </button>
       <button type="button" class="list-row" data-menu="add-item">${icon('plus')}<span><strong>手动记一件道具</strong><small>放进当前聊天的背包格子</small></span></button>
       <button type="button" class="list-row" data-menu="add-quest">${icon('flag')}<span><strong>手动记一条委托 / 线索</strong><small>贴到当前聊天的委托板</small></span></button>
       <button type="button" class="list-row" data-menu="add-place">${icon('pin')}<span><strong>手动记一个路标地点</strong><small>加入当前聊天的探索路标</small></span></button>
-      <button type="button" class="list-row" data-menu="refresh">${icon('refresh')}<span><strong>立即重新读取</strong><small>重新读取当前聊天和 MVU 状态</small></span></button>
+      <button type="button" class="list-row" data-menu="refresh">${icon('refresh')}<span><strong>立即重新读取</strong><small>同步当前楼层 MVU 与剧情事实</small></span></button>
+      <button type="button" class="list-row" data-menu="story">${icon('story')}<span><strong>打开剧情 App</strong><small>管理摘要、事实卡与向量检索</small></span></button>
     </div>`);
     d.body.addEventListener('click', async e => {
       const b = e.target.closest('[data-menu]');
       if (!b) return;
       const act = b.dataset.menu;
       d.close();
-      if (act === 'portrait') {
+      if (act === 'cal-config') {
+        tab = 'world'; worldSub = 'calendar'; render(); calCtrl.openConfigDialog();
+      } else if (act === 'cal-dice') {
+        tab = 'world'; worldSub = 'calendar'; render(); await calCtrl.openDiceDialog();
+      } else if (act === 'hero-look') {
+        openHeroLookDialog();
+      } else if (act === 'portrait') {
         setPortraitMode(portraitMode === 'sprite' ? 'avatar' : 'sprite');
         ctx.notify(portraitMode === 'sprite' ? '已切回「优先视觉小说立绘」' : '已切换为「仅用头像」');
+        render();
+      } else if (act === 'chat-sync') {
+        const next = api.journalSetChatSync?.(!syncOn);
+        if (snap) snap = { ...snap, chatSync: !!next };
+        ctx.notify(next ? '手机聊天将参考当前手账状态' : '已关闭手机聊天参考手账状态');
         render();
       } else if (act === 'extract') {
         await runExtract();
@@ -635,14 +834,134 @@ export function journalApp(ctx) {
       else if (act === 'add-quest') openManualDialog('quest');
       else if (act === 'add-place') openManualDialog('place');
       else if (act === 'refresh') { await load(); ctx.notify('手账已刷新'); }
+      else if (act === 'story') ctx.open('story');
+    });
+  }
+
+  function openHeroLookDialog() {
+    const heroName = snap?.hero?.name || snap?.userName || '我';
+    const ck = activeChatKey();
+    const current = resolveHeroLook();
+    const { looks, hasChatOverride } = current;
+    let scope = hasChatOverride ? 'chat' : (looks.default && ck ? 'chat' : 'global');
+    const curSig = current.entry ? `${current.entry.kind}:${current.entry.value}` : '';
+    const recentItems = (looks.recent || []).map((entry, idx) => ({ entry, idx, url: lookUrlOf(entry) }));
+    const scopeHint = sc => sc === 'global'
+      ? '作为所有未单独设过立绘的聊天的默认主角形象。'
+      : '只给当前聊天（角色卡）单独使用，切到别的卡不会跟着变。';
+
+    const recentHTML = recentItems.length
+      ? `<div class="jn-hero-recent">
+          <div class="jn-hero-recent-head"><span>最近用过 · 点一下快切</span><small>${recentItems.length} 张</small></div>
+          <div class="jn-hero-recent-strip">${recentItems.map(({ entry, idx, url }) => {
+            const active = `${entry.kind}:${entry.value}` === curSig;
+            return `<button type="button" class="jn-hero-thumb" data-hero-recent="${idx}" aria-pressed="${active}" aria-label="${esc(entry.label || '最近立绘')}">${url ? `<img src="${esc(url)}" alt="" draggable="false">` : icon('image')}</button>`;
+          }).join('')}</div>
+        </div>`
+      : '';
+
+    const d = ctx.dialog(`${heroName} · 主角立绘`, `<div class="jn-hero-picker">
+      ${ck ? `<div class="jn-hero-scope">
+        <div class="segmented" role="group" aria-label="立绘生效范围">
+          <button type="button" data-hero-scope="chat" aria-pressed="${scope === 'chat'}">仅本聊天</button>
+          <button type="button" data-hero-scope="global" aria-pressed="${scope === 'global'}">设为全局默认</button>
+        </div>
+        <p class="hint" data-hero-scope-hint style="margin:6px 0 0;padding:0">${esc(scopeHint(scope))}</p>
+      </div>` : ''}
+      ${recentHTML}
+      <div class="pick-list">
+        <button type="button" class="list-row" data-hero-act="album">${icon('album')}<span><strong>从相册 / 设备选一张立绘</strong><small>支持图库、相簿或直接上传本地图片</small></span></button>
+        <button type="button" class="list-row" data-hero-act="draw">${icon('paint')}<span><strong>一键生成主角立绘</strong><small>V5 直出透明底，其余自动抠图并直接写回主角立绘</small></span></button>
+        ${current.url ? `<button type="button" class="list-row" data-hero-act="preview">${icon('image')}<span><strong>放大查看当前立绘</strong><small>全屏欣赏当前展示的主角形象</small></span></button>` : ''}
+        ${hasChatOverride ? `<button type="button" class="list-row" data-hero-act="clear-chat">${icon('refresh')}<span><strong>恢复跟随全局默认 / 视觉小说</strong><small>清除当前聊天的单独设定</small></span></button>` : ''}
+        ${current.url ? `<button type="button" class="list-row" data-hero-act="use-avatar">${icon('person')}<span><strong>暂用圆形头像</strong><small>${scope === 'global' ? '清空全局默认立绘，改用头像' : '本聊天改用圆形头像显示'}</small></span></button>` : ''}
+      </div>
+    </div>`);
+
+    d.body.addEventListener('click', async e => {
+      const scopeBtn = e.target.closest('[data-hero-scope]');
+      if (scopeBtn) {
+        scope = scopeBtn.dataset.heroScope === 'global' ? 'global' : 'chat';
+        for (const b of d.body.querySelectorAll('[data-hero-scope]')) b.setAttribute('aria-pressed', String(b === scopeBtn));
+        const hintEl = d.body.querySelector('[data-hero-scope-hint]');
+        if (hintEl) hintEl.textContent = scopeHint(scope);
+        const avSub = d.body.querySelector('[data-hero-act=use-avatar] small');
+        if (avSub) avSub.textContent = scope === 'global' ? '清空全局默认立绘，改用头像' : '本聊天改用圆形头像显示';
+        return;
+      }
+      const recentBtn = e.target.closest('[data-hero-recent]');
+      if (recentBtn) {
+        const picked = recentItems[Number(recentBtn.dataset.heroRecent)]?.entry;
+        if (picked) {
+          applyHeroLook(picked, scope);
+          d.close();
+          ctx.notify(scope === 'global' ? '已切换全局默认主角立绘' : '已切换本聊天主角立绘');
+        }
+        return;
+      }
+      const actBtn = e.target.closest('[data-hero-act]');
+      if (!actBtn) return;
+      const act = actBtn.dataset.heroAct;
+      if (act === 'album') {
+        const selected = await pickReplacement(ctx, api, {
+          title: `为「${heroName}」选一张立绘`,
+          accept: 'image/*',
+          over: true,
+          selected: current.entry?.kind === 'photo' ? current.entry.value : '',
+        });
+        if (!selected || v.disposed) return;
+        let pid = '';
+        let label = '';
+        if (typeof selected === 'string') {
+          pid = selected;
+        } else if (selected instanceof Blob || (selected && typeof selected === 'object' && 'type' in selected)) {
+          if (selected.type && !/^image\//.test(selected.type)) { ctx.notify('请选择图片文件', { error: true }); return; }
+          const added = await api.addPhoto?.({ name: selected.name || `${heroName}-立绘.png`, blob: selected });
+          pid = added?.id || '';
+          label = selected.name || '';
+        }
+        if (!pid) return;
+        applyHeroLook({ kind: 'photo', value: pid, label }, scope);
+        d.close();
+        ctx.notify(scope === 'global' ? '已设为全局默认主角立绘' : '已设为本聊天主角立绘');
+      } else if (act === 'draw') {
+        d.close();
+        const heroRoute = (api.getState?.()?.routes || []).find(r => r.name === heroName || (r.aliases || []).includes(heroName));
+        openJournalDrawDialog(ctx, {
+          target: 'hero',
+          name: heroName,
+          appearance: heroRoute?.appearance || '',
+          wear: snap?.hero?.wear || '',
+          onOpenFullDraw: prompt => ctx.openDraw?.({ prompt }),
+          onApply: async ({ blob }) => {
+            const added = await api.addPhoto?.({ name: `${heroName}-手账立绘.png`, blob });
+            const pid = added?.id || '';
+            if (!pid) throw Error('未能保存到相册');
+            applyHeroLook({ kind: 'photo', value: pid, label: `${heroName}立绘` }, scope);
+            api.recordLifeEvent?.({ kind: 'photo', scope: 'public', text: `在手账给自己画了一张新立绘`, dedupKey: `hero-draw:${heroName}` });
+            ctx.notify(scope === 'global' ? '已设为全局默认主角立绘（已加入相册保护）' : '已设为本聊天主角立绘（已加入相册保护）');
+          },
+        });
+      } else if (act === 'preview') {
+        d.close();
+        ctx.dialog(`${heroName} · 主角立绘`, `<img class="jn-sprite-preview" src="${esc(current.url)}" alt="${esc(heroName)}">`);
+      } else if (act === 'clear-chat') {
+        applyHeroLook(null, 'chat');
+        d.close();
+        ctx.notify('已恢复跟随全局默认 / 视觉小说立绘');
+      } else if (act === 'use-avatar') {
+        if (scope === 'global') applyHeroLook(null, 'global');
+        else applyHeroLook({ kind: 'avatar', value: '' }, 'chat');
+        d.close();
+        ctx.notify('已切换为圆形头像显示');
+      }
     });
   }
 
   function openItemArtMenu(name, desc, photoId) {
-    const owner = snap?.chatKey;
     const d = ctx.dialog(`「${name}」道具配图`, `<div class="pick-list">
       <button type="button" class="list-row" data-art="album">${icon('album')}<span><strong>从相册选一张图</strong><small>作为背包格子与检视台的专属图标</small></span></button>
-      <button type="button" class="list-row" data-art="draw">${icon('wand')}<span><strong>去绘图画一张 RPG 图标</strong><small>自动预填道具描述，画好后可从相册绑定</small></span></button>
+      <button type="button" class="list-row" data-art="draw">${icon('paint')}<span><strong>一键生成 RPG 道具图标</strong><small>V5 直出透明底，其余自动抠图并直接写回背包格子</small></span></button>
       ${photoId ? `<button type="button" class="list-row" data-art="clear">${icon('trash')}<span><strong>恢复默认纹章</strong><small>取消当前绑定的相册图片</small></span></button>` : ''}
     </div>`);
     d.body.addEventListener('click', async e => {
@@ -651,18 +970,32 @@ export function journalApp(ctx) {
       const mode = b.dataset.art;
       d.close();
       if (mode === 'album') {
-        const picked = await pickReplacement(ctx, api, { title: `为「${name}」选一张图标`, albumOnly:true });
+        const picked = await pickReplacement(ctx, api, { title: `为「${name}」选一张图标`, device: false, selected: photoId || '' });
         const pid = typeof picked === 'string' ? picked : picked?.id || '';
         if (!pid) return;
-        snap = await api.journalSetItemPhoto?.(name, pid, owner);
+        snap = await api.journalSetItemPhoto?.(name, pid);
         hydrateItemPhotos();
         ctx.notify(`已为「${name}」绑定道具图标`);
         render();
       } else if (mode === 'draw') {
-        const prompt = `no humans, rpg item icon, game inventory prop, centered, clean background, ${name}${desc ? ', ' + desc : ''}`;
-        ctx.openDraw?.({ prompt });
+        openJournalDrawDialog(ctx, {
+          target: 'item',
+          name,
+          desc,
+          onOpenFullDraw: prompt => ctx.openDraw?.({ prompt }),
+          onApply: async ({ blob }) => {
+            const added = await api.addPhoto?.({ name: `手账道具-${name}.png`, blob });
+            const pid = added?.id || '';
+            if (!pid) throw Error('未能保存到相册');
+            snap = await api.journalSetItemPhoto?.(name, pid);
+            hydrateItemPhotos();
+            api.recordLifeEvent?.({ kind: 'photo', scope: 'public', text: `在手账给道具「${name.slice(0, 20)}」画了专属图标`, dedupKey: `item-draw:${name}` });
+            ctx.notify(`已为「${name}」应用透明底道具图标（已加入相册保护）`);
+            render();
+          },
+        });
       } else if (mode === 'clear') {
-        snap = await api.journalSetItemPhoto?.(name, '', owner);
+        snap = await api.journalSetItemPhoto?.(name, '');
         ctx.notify('已恢复默认纹章');
         render();
       }
@@ -670,7 +1003,6 @@ export function journalApp(ctx) {
   }
 
   function openManualDialog(kind, preset = {}) {
-    const owner = snap?.chatKey;
     const titles = { item: '记一件道具', quest: '记一条委托 / 线索', place: '记一个路标地点', note: `给「${preset.name || '角色'}」记备注` };
     const body = kind === 'item'
       ? `${field('道具名称', input('m-name', preset.name || '', 'text', 'maxlength="60" placeholder="例如：锈钥匙"'))}
@@ -704,7 +1036,7 @@ export function journalApp(ctx) {
           : kind === 'place'
           ? { kind, name: val('m-name'), description: val('m-desc'), people: val('m-people') }
           : { kind, name: preset.name, situation: val('m-situation'), attitude: val('m-attitude'), goal: val('m-goal'), secret: val('m-secret'), memo: val('m-memo') };
-        snap = await api.journalSaveManual?.(payload, owner);
+        snap = await api.journalSaveManual?.(payload);
         d.close();
         ctx.notify('已记入手账');
         render();
@@ -773,6 +1105,7 @@ export function journalApp(ctx) {
   v.on('click', '[data-action]', async el => {
     switch (el.dataset.action) {
       case 'menu': openMenu(); break;
+      case 'hero-look': openHeroLookDialog(); break;
       case 'tab': tab = el.dataset.tab; query = ''; render(); break;
       case 'bonds-view': bondsView = el.dataset.value; render(); break;
       case 'toggle-portrait':
@@ -812,10 +1145,46 @@ export function journalApp(ctx) {
       case 'bag-filter': bagFilter = el.dataset.value; render(); break;
       case 'pick-item': selectedItemId = el.dataset.id; render(); break;
       case 'item-art': openItemArtMenu(el.dataset.name, el.dataset.desc, el.dataset.photo); break;
+      case 'draw-char': {
+        const cname = el.dataset.name || '';
+        const ch = (snap?.characters || []).find(x => x.name === cname);
+        const route = (api.getState?.()?.routes || []).find(r => r.name === cname || (r.aliases || []).includes(cname));
+        openJournalDrawDialog(ctx, {
+          target: 'character',
+          name: cname,
+          appearance: route?.appearance || '',
+          wear: ch?.wear || '',
+          onOpenFullDraw: prompt => ctx.openDraw?.({ prompt }),
+          onApply: async ({ blob, seed }) => {
+            let appliedViaVn = false;
+            if (typeof api.vnSprite === 'function') {
+              try {
+                await api.vnSprite(cname, blob, { look: '', outfit: '', seed, add: false });
+                appliedViaVn = true;
+                if (ch?.customPhotoId) await api.journalSetItemPhoto?.(`char_${cname}`, '').catch(() => {});
+                await load();
+              } catch { /* fallback to local protected album photo below */ }
+            }
+            if (!appliedViaVn) {
+              const added = await api.addPhoto?.({ name: `手账立绘-${cname}.png`, blob });
+              const pid = added?.id || '';
+              if (!pid) throw Error('未能保存到相册');
+              snap = await api.journalSetItemPhoto?.(`char_${cname}`, pid);
+              hydrateItemPhotos();
+              render();
+            }
+            api.recordLifeEvent?.({ kind: 'photo', scope: 'direct', actors: [cname], text: `在手账为${cname}画了一张新立绘`, dedupKey: `char-draw:${cname}` });
+            ctx.notify(`已为「${cname}」应用新立绘`);
+          },
+        });
+        break;
+      }
       case 'open-char': detailCharId = el.dataset.id; activeCharId = el.dataset.id; render(); break;
+      case 'go-calendar': tab = 'world'; worldSub = 'calendar'; detailCharId = ''; render(); break;
       case 'go-quests': tab = 'world'; worldSub = 'quests'; render(); break;
       case 'go-places': tab = 'world'; worldSub = 'places'; render(); break;
       case 'open-wardrobe': ctx.open('wardrobe'); break;
+      case 'open-story': ctx.open('story'); break;
       case 'chat-char': await openChatWith(el.dataset.name); break;
       case 'extract': await runExtract(); break;
       case 'add-manual': openManualDialog(tab === 'bag' ? 'item' : tab === 'world' && worldSub === 'places' ? 'place' : 'quest'); break;
@@ -850,39 +1219,42 @@ export function journalApp(ctx) {
       case 'toggle-action': {
         const kind = el.dataset.kind, label = el.dataset.label;
         const already = !!pendingAction(kind, label);
-        const next = await api.journalSetAction({ kind, label, remove: already }, snap.chatKey);
+        const next = api.journalSetAction?.({ kind, label, remove: already }) || [];
         if (snap) snap = { ...snap, pendingActions: next };
         ctx.notify(already ? `已取消「${label}」` : `已加入下一轮正文：${ACTION_PREFIX[kind] || ''}「${label}」`);
         render();
         break;
       }
       case 'remove-action': {
-        const next = await api.journalSetAction({ kind: el.dataset.kind, label: el.dataset.label, remove: true }, snap.chatKey);
+        const next = api.journalSetAction?.({ kind: el.dataset.kind, label: el.dataset.label, remove: true }) || [];
         if (snap) snap = { ...snap, pendingActions: next };
         render();
         break;
       }
       case 'clear-actions': {
-        const next = await api.journalClearActions(snap.chatKey);
+        const next = api.journalClearActions?.() || [];
         if (snap) snap = { ...snap, pendingActions: next };
         ctx.notify('已清空待带入行动');
         render();
         break;
       }
       case 'delete-manual': {
-        const owner = snap?.chatKey;
         if (!await ctx.confirm('删除这条手账记录？', '只删除手账里手动或整理保存的记录，不影响酒馆原聊天和 MVU 变量。')) break;
-        snap = await api.journalDeleteManual?.(el.dataset.kind, el.dataset.id, owner);
+        snap = await api.journalDeleteManual?.(el.dataset.kind, el.dataset.id);
         render();
         break;
       }
       case 'jump-floor': {
         const floor = Number(el.dataset.floor);
-        const ok = await api.journalJumpFloor?.(floor);
+        const ok = api.journalJumpFloor?.(floor);
         ctx.notify(ok ? `已定位到第 ${floor + 1} 楼` : `当前页面未渲染第 ${floor + 1} 楼`, { error: !ok });
         break;
       }
     }
+  });
+
+  v.on('click', '[data-cal-act]', async el => {
+    await calCtrl.handleClick(el);
   });
 
   const unsub = api.subscribe?.(event => {
@@ -892,8 +1264,7 @@ export function journalApp(ctx) {
   const baseDispose = v.dispose;
   v.dispose = () => {
     try { unsub?.(); } catch { /* ignore */ }
-    for (const url of itemUrls.values()) try { win.URL.revokeObjectURL(url); } catch { /* ignore */ }
-    itemUrls.clear();
+    itemUrls.dispose();
     baseDispose();
   };
 

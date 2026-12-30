@@ -133,7 +133,7 @@
 .al-preview-code{margin:0;padding:10px 12px;border-radius:12px;background:var(--card2);color:var(--ink);font-family:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:1.55;word-break:break-word;user-select:text;-webkit-user-select:text}
 .al-range-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;min-width:0}
 .al-num-pair{display:flex;align-items:center;gap:6px;min-width:0}
-.al-num-pair input[type=number]{width:100%;min-width:0;box-sizing:border-box;min-height:40px;text-align:center}
+.al-num-pair input[type=number]{width:100%;min-width:0;box-sizing:border-box;min-height:40px;padding-left:6px;padding-right:6px;text-align:center}
 .al-num-pair span{color:var(--ink2);font-size:12px;flex-shrink:0}
 .al-prompt-tools{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
 .al-prompt-tools .chip-button{min-height:34px;font-size:12px}
@@ -151,12 +151,13 @@
 .al-card{display:flex;flex-direction:column;border-radius:16px;background:var(--card);border:2px solid var(--line);overflow:hidden;min-width:0;transition:border-color .15s,box-shadow .15s}
 .al-card[data-liked]{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
 .al-card-media{position:relative;aspect-ratio:3/4;background:var(--card2);overflow:hidden}
+.al-card-slot{position:absolute;inset:0;display:grid;place-items:center}
 .al-card-zoom{all:unset;position:absolute;inset:0;width:100%;height:100%;cursor:pointer;display:grid;place-items:center}
 .al-card-zoom img{width:100%;height:100%;object-fit:cover;display:block}
 .al-card-zoom:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
 .al-card-state{display:grid;place-items:center;gap:6px;padding:10px;text-align:center;font-size:12px;color:var(--ink2)}
 .al-card-state .icon{width:22px;height:22px;color:var(--accent-ink)}
-.al-card-state.is-pending .icon{color:var(--ink2);opacity:.75}
+.al-card-state.is-pending .icon,.al-card-state.is-missing .icon{color:var(--ink2);opacity:.72}
 .al-card-state.is-error .icon{color:var(--danger)}
 .al-spinner{display:inline-grid;place-items:center;animation:al-spin .85s linear infinite}
 @keyframes al-spin{to{transform:rotate(360deg)}}
@@ -187,6 +188,7 @@
 .al-breed-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
 .al-breed-btn{display:grid;gap:2px;justify-items:center;align-content:center;min-height:54px;padding:8px 5px;border-radius:12px;border:1px solid var(--line);background:var(--card2);color:var(--ink);text-align:center;cursor:pointer}
 .al-breed-btn.is-main{background:var(--accent-btn);color:var(--on-accent);border-color:transparent}
+.al-breed-btn.is-main small{color:inherit;opacity:.88}
 .al-breed-btn b{font-size:12.5px;line-height:1.25}
 .al-breed-btn small{font-size:10.5px;opacity:.82;line-height:1.25}
 .al-breed-btn[disabled]{opacity:.45;cursor:default}

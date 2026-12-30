@@ -1,6 +1,6 @@
 /** Persistent, account-scoped data for the ST-TTS phone UI. No DOM or network access.
  * Public rows never expose the account scope or internal size accounting.
- * Notes: {id,title,text,createdAt,updatedAt}.
+ * Notes: {id,title,text,createdAt,updatedAt,remind?:{at,from,done}} (remind, 0.9.35: when a contact's note is reminded).
  * Photos/references: {id,name,type,size,createdAt,updatedAt,blob}; lists omit blob.
  * Favorites: {id,requestKey,role,text,translation,engine,model,voice,type,size,
  *             createdAt,updatedAt,blob}; listFavorites omits blob.
@@ -24,7 +24,7 @@ import {normalizeWidgets} from './widgets.js';
 import {normalizeBook} from './book.js';
 import {cleanTheme} from './theme-colors.js';
 export const LIBRARY_LIMITS = Object.freeze({total:256*1024*1024,photo:12*1024*1024,reference:20*1024*1024,vibe:40*1024*1024});
-export const PHONE_APPS = Object.freeze(['roles','engines','presets','library','gallery','notes','listen','settings','draw','chat','forum','peek','sounds','assistant','music','picbook','games','paint','vn','logs','indie','ledger','wardrobe','generator','bookshelf']);
+export const PHONE_APPS = Object.freeze(['roles','engines','presets','library','gallery','notes','listen','settings','draw','chat','forum','peek','sounds','assistant','music','picbook','games','paint','vn','logs','indie','ledger','wardrobe','generator','bookshelf','browser','story','journal']);
 export const PHONE_WALLPAPERS = Object.freeze(['sky','silver','midnight','rose','sand','aero','fresh','custom']);
 export const PHONE_SKINS = Object.freeze(['sky','aero','fresh','custom']);
 export const PHONE_GLYPHS = Object.freeze([...new Set(['default',...PHONE_APPS,'wave','book','music','camera','sliders','note','person','microphone','star','headphones'])]);
@@ -40,6 +40,21 @@ const validHue=value=>value===null||value==='theme'||(typeof value==='number'&&N
 const validLook=value=>value===null||(!!value&&typeof value.id==='string'&&value.id.length<=512&&Number.isFinite(value.at));
 // A 主题 can bring an icon for an app this version does not have: it stays, and shows once the plugin has that app.
 const iconFields=icons=>fields(icons,[...PHONE_APPS,...Object.keys(Object(icons)).filter(app=>/^[a-z][a-z0-9_-]{0,39}$/.test(app)&&(icons[app]===null||icons[app]?.kind==='look'))]);
+/** A note's reminder, checked: {at, from, done}; null when there is none. */
+function noteRemind(value){
+ if(!value||typeof value!=='object')return null;
+ const at=Number(value.at);if(!Number.isFinite(at)||at<=0)return null;
+ return {at,from:String(value.from??'').slice(0,40).trim(),done:value.done===true};
+}
+function noteSource(value) {
+ if (value == null) return null;
+ fields(value, ['chatId', 'chat', 'characterId', 'character', 'messageId', 'sentAt']);
+ const label = (key, max = 512) => string(String(value[key] ?? '').replace(/\u0000/g, '').trim().slice(0, max), '收录来源', max);
+ const {messageId, sentAt} = value;
+ if (!Number.isSafeInteger(messageId) || messageId < 0) throw fail('收录楼层无效');
+ return {chatId: label('chatId'), chat: label('chat'), characterId: label('characterId'), character: label('character'),
+  messageId, ...(Number.isFinite(sentAt) || (typeof sentAt === 'string' && sentAt.trim()) ? {sentAt: typeof sentAt === 'string' ? label('sentAt', 240) : sentAt} : {})};
+}
 function fields(value, allowed) {
  if(!value||Object.prototype.toString.call(value)!=='[object Object]')throw fail('请提供有效的设置内容');
  for(const key of Object.keys(value))if(!allowed.includes(key))throw fail('不支持的字段：'+key);
@@ -64,7 +79,7 @@ function blobValue(blob,max,label,kind,name='') {
  return blob;
 }
 /** How a drawn picture was made, [[label, value]], as kept with a photo. */
-const infoRows=list=>(Array.isArray(list)?list:[]).filter(r=>Array.isArray(r)&&r[1]!==undefined&&r[1]!==null&&String(r[1]).trim()).slice(0,20).map(([k,v])=>[String(k).slice(0,20),String(v).slice(0,4000)]);
+const infoRows=list=>(Array.isArray(list)?list:[]).filter(r=>Array.isArray(r)&&r[1]!==undefined&&r[1]!==null&&String(r[1]).trim()).slice(0,20).map(([k,v])=>[String(k).slice(0,20),String(v).slice(0,65536)]);
 /** 压缩旧图's mark on a photo: {at, size} (when, and how big the original was), or null. */
 const packedMark=p=>p&&Number.isFinite(p.at)&&p.at>0?{at:p.at,size:Number.isFinite(p.size)&&p.size>=0?p.size:0}:null;
 const PICTURE_EXT={'image/webp':'.webp','image/jpeg':'.jpg','image/png':'.png'};
@@ -187,7 +202,7 @@ export class LocalLibrary {
    const sizes=tx.objectStore('sizes');
    const apply=()=>{
     try{
-     const put=(name,row)=>{const stored={...row,scope:this.#scope};stored._bytes=bytes(stored);rows[name].set(stored.id,stored);ops.push(['put',name,stored]);};
+     const put=(name,row)=>{const old=rows[name].get(row.id),samePhoto=name==='photos'&&old&&old.updatedAt===row.updatedAt&&old.size===row.size&&old.type===row.type&&JSON.stringify(old.packed)===JSON.stringify(row.packed);const stored={...row,scope:this.#scope};stored._bytes=bytes(stored);rows[name].set(stored.id,stored);ops.push(['put',name,stored,!samePhoto]);};
      const remove=(name,id)=>{const existed=rows[name].delete(id);if(existed)ops.push(['delete',name,id]);return existed;};
      result=change({rows,put,remove});
      const after=new Map(ledger);
@@ -198,8 +213,8 @@ export class LocalLibrary {
      if(total>limit&&total>=before)throw fail(`本地资料已达到 ${sizeText(limit)} 上限（这个浏览器给小手机的空间），请删除不需要的内容后再保存`,'LIBRARY_FULL');
      // 'meta' follows every picture and recording; a photo saved again or deleted loses its smaller pictures
      const meta=tx.objectStore('meta'),thumbs=tx.objectStore('thumbs'),previews=tx.objectStore('previews');
-     for(const [op,name,x] of ops){
-      if(op==='put'){tx.objectStore(name).put(x);sizes.put({scope:this.#scope,store:name,id:x.id,bytes:x._bytes});if(MEDIA.includes(name))meta.put(metaRow(this.#scope,name,x));if(name==='photos'){thumbs.delete([this.#scope,x.id]);previews.delete([this.#scope,x.id]);}}
+     for(const [op,name,x,invalidate] of ops){
+      if(op==='put'){tx.objectStore(name).put(x);sizes.put({scope:this.#scope,store:name,id:x.id,bytes:x._bytes});if(MEDIA.includes(name))meta.put(metaRow(this.#scope,name,x));if(name==='photos'&&invalidate){thumbs.delete([this.#scope,x.id]);previews.delete([this.#scope,x.id]);}}
       else{tx.objectStore(name).delete([this.#scope,x]);sizes.delete([this.#scope,name,x]);if(MEDIA.includes(name))meta.delete([this.#scope,name,x]);if(name==='photos'){thumbs.delete([this.#scope,x]);previews.delete([this.#scope,x]);}}
      }
     }catch(e){ownError=friendly(e);tx.abort();}
@@ -238,16 +253,27 @@ export class LocalLibrary {
  async #remove(name,id){identifier(id);return this.#mutate(({remove})=>remove(name,id),{});}
  async listNotes(){return this.#list('notes');}
  async saveNote(input){
-  fields(input,['id','title','text']);const id=this.#makeId(input.id),title=string(input.title??'','标题',200),text=string(input.text??'','备忘录',1_000_000);
-  return this.#mutate(({rows,put})=>{const now=this.#time(),row={id,title,text,createdAt:rows.notes.get(id)?.createdAt??now,updatedAt:now};put('notes',row);return row;},{notes:[id]});
+  fields(input,['id','title','text','remind','source','space','save']);
+  const id=this.#makeId(input.id),title=string(input.title??'','标题',200),text=string(input.text??'','备忘录',1_000_000);
+  const remind=input.remind===undefined?undefined:noteRemind(input.remind), source=noteSource(input.source);
+  const space=input.space===undefined?undefined:string(String(input.space??''),'分区',300);
+  const save=input.save===undefined?undefined:string(String(input.save??''),'聊天存档',400);
+  return this.#mutate(({rows,put})=>{
+   const now=this.#time(),had=rows.notes.get(id),kept=remind===undefined?had?.remind:remind,origin=had?.source??source;
+   const keptSpace=space===undefined?had?.space:(space||undefined),keptSave=save===undefined?had?.save:(save||undefined);
+   const row={id,title,text,createdAt:had?.createdAt??now,updatedAt:now,...(kept?{remind:kept}:{}),...(origin?{source:origin}:{}),...(keptSpace?{space:keptSpace}:{}),...(keptSave?{save:keptSave}:{})};
+   put('notes',row);return row;
+  },{notes:[id]});
  }
  async deleteNote(id){return this.#remove('notes',id);}
  /** 绘本 (core/book.js): the books on the shelf, newest first; one; kept (made or changed); thrown away (its drawn pictures stay in 相册). */
  async listBooks(){return (await this.#list('books')).map(row=>normalizeBook(row.book));}
  async getBook(id){const row=await this.#read('books',identifier(id));return row?.book?normalizeBook(row.book):null;}
- async saveBook(input){
+ /** Content editors can preserve the latest reader notes in this transaction; full saves keep replacement semantics. */
+ async saveBook(input,{fields:patchFields,preserveReaders=false}={}){
   if(!input||typeof input!=='object')throw fail('绘本格式无效');const book=normalizeBook(input);identifier(book.id);
-  return this.#mutate(({rows,put})=>{const now=this.#time(),row={id:book.id,book:{...book,at:now},createdAt:rows.books.get(book.id)?.createdAt??now,updatedAt:now};put('books',row);return structuredClone(row.book);},{books:[book.id]});
+  if(patchFields&&(!Array.isArray(patchFields)||patchFields.some(key=>!['title','subtitle'].includes(key))))throw fail('绘本修改字段无效');
+  return this.#mutate(({rows,put})=>{const old=rows.books.get(book.id);if((patchFields||preserveReaders)&&!old)throw fail('这本绘本已经不在了');const next=patchFields?normalizeBook({...old.book,...Object.fromEntries(patchFields.map(key=>[key,book[key]]))}):book;if(preserveReaders)next.readers=structuredClone(old.book.readers||[]);const now=this.#time(),row={id:book.id,book:{...next,at:now},createdAt:rows.books.get(book.id)?.createdAt??now,updatedAt:now};put('books',row);return structuredClone(row.book);},{books:[book.id]});
  }
  async deleteBook(id){return this.#remove('books',id);}
  async listPhotos(){return this.#list('photos',true);}
@@ -333,6 +359,7 @@ export class LocalLibrary {
    if(phone){let changed=false;const next=structuredClone(phone);
     // The theme's own wallpaper comes back, not always 晴空.
     if(next.wallpaper.kind==='photo'&&next.wallpaper.photoId===id){next.wallpaper={kind:'builtin',key:PHONE_WALLPAPERS.includes(next.skin)?next.skin:'sky'};changed=true;}
+    if(next.wallpaperNight?.kind==='photo'&&next.wallpaperNight.photoId===id){delete next.wallpaperNight;changed=true;}
     for(const [app,icon] of Object.entries(next.icons))if(icon.kind==='photo'&&icon.photoId===id){delete next.icons[app];changed=true;}
     if(changed){next.updatedAt=this.#time();put('phone',next);}
    }
@@ -348,9 +375,9 @@ export class LocalLibrary {
  }
  async getFavorite(id){return publicRow(await this.#read('favorites',identifier(id)));}
  async deleteFavorite(id){return this.#remove('favorites',id);}
- async getPhone(){const row=await this.#read('phone','preferences');if(!row)return {...defaults(),widgets:normalizeWidgets()};const result={...defaults(),...publicRow(row)};delete result.id;delete result.createdAt;delete result.updatedAt;if(!PHONE_SKINS.includes(result.skin))result.skin='sky';if(result.wallpaper?.kind==='builtin'&&!PHONE_WALLPAPERS.includes(result.wallpaper.key))result.wallpaper=defaults().wallpaper;result.widgets=normalizeWidgets(result.widgets);return result;}
+ async getPhone(){const row=await this.#read('phone','preferences');if(!row)return {...defaults(),widgets:normalizeWidgets()};const result={...defaults(),...publicRow(row)};delete result.id;delete result.createdAt;delete result.updatedAt;if(!PHONE_SKINS.includes(result.skin))result.skin='sky';if(result.wallpaper?.kind==='builtin'&&!PHONE_WALLPAPERS.includes(result.wallpaper.key))result.wallpaper=defaults().wallpaper;if(result.wallpaperNight?.kind==='builtin'&&!PHONE_WALLPAPERS.includes(result.wallpaperNight.key))delete result.wallpaperNight;result.widgets=normalizeWidgets(result.widgets);return result;}
  async savePhone(patch){
-  fields(patch,['wallpaper','icons','iconStyle','skin','lockOnOpen','volume','widgets','monoHue','customTheme','look']);
+  fields(patch,['wallpaper','wallpaperNight','icons','iconStyle','skin','lockOnOpen','volume','widgets','monoHue','customTheme','look']);
   let clean;try{clean=structuredClone(patch);}catch{throw fail('手机设置包含无法保存的内容');}
   if('iconStyle'in clean&&!['color','glass','mono'].includes(clean.iconStyle))throw fail('图标样式无效');
   if('skin'in clean&&!PHONE_SKINS.includes(clean.skin))throw fail('主题风格无效');
@@ -361,11 +388,13 @@ export class LocalLibrary {
   if('volume'in clean&&(typeof clean.volume!=='number'||!Number.isFinite(clean.volume)||clean.volume<0||clean.volume>1))throw fail('音量必须在 0 到 1 之间');
   if('widgets'in clean){if(!Array.isArray(clean.widgets))throw fail('小组件列表无效');clean.widgets=normalizeWidgets(clean.widgets);}
   if('wallpaper'in clean)this.#appearance(clean.wallpaper,'wallpaper');
+  if('wallpaperNight'in clean&&clean.wallpaperNight!==null)this.#appearance(clean.wallpaperNight,'wallpaper');
   if('icons'in clean){iconFields(clean.icons);for(const value of Object.values(clean.icons))if(value!==null)this.#appearance(value,'icon');}
   return this.#mutate(({rows,put})=>{
    const existing=rows.phone.get('preferences'),now=this.#time(),next={...defaults(),...(existing?publicRow(existing):{}),...clean};
+   if(next.wallpaperNight===null)delete next.wallpaperNight;
    next.icons={...(existing?.icons||{})};for(const [key,value] of Object.entries(clean.icons||{})){if(value===null)delete next.icons[key];else next.icons[key]=value;}
-   for(const item of [next.wallpaper,...Object.values(next.icons)])if(item.kind==='photo'&&!rows.photos.has(item.photoId))throw fail('找不到这张图片，请重新选择','PHOTO_MISSING');
+   for(const item of [next.wallpaper,next.wallpaperNight,...Object.values(next.icons)])if(item?.kind==='photo'&&!rows.photos.has(item.photoId))throw fail('找不到这张图片，请重新选择','PHOTO_MISSING');
    const row={...next,id:'preferences',createdAt:existing?.createdAt??now,updatedAt:now};put('phone',row);
    const result={...next};delete result.id;delete result.createdAt;delete result.updatedAt;return result;
   },{phone:['preferences']});
@@ -399,27 +428,31 @@ export class LocalLibrary {
  /** Puts backup rows back with their ids and dates, checked like new ones, in one transaction (all or nothing).
   *  replace: the given stores are emptied first. A phone appearance pointing at a photo that is not there falls back
   *  to the default. Returns how many rows each store received. */
+ checkImport(data){for(const [name,list] of Object.entries(data||{})){if(!STORES.includes(name)||!Array.isArray(list))throw fail('备份内容无效：'+name);for(const row of list)this.#backupRow(name,row);}}
  async importRows(data,{replace=false,merge}={}){
   const clean={};for(const [name,list] of Object.entries(data||{})){if(!STORES.includes(name))throw fail('备份里有未知的资料类型：'+name);if(!Array.isArray(list))throw fail('备份内容无效：'+name);clean[name]=list.map(row=>this.#backupRow(name,row));}
   return this.#mutate(({rows,put,remove})=>{
    const counts={};
-   for(const [name,incoming] of Object.entries(clean)){if(name==='phone')continue;const list=replace&&merge?merge([...rows[name].values()].map(row=>publicRow(row)),name).map(row=>this.#backupRow(name,row)):incoming;if(replace)for(const id of [...rows[name].keys()])remove(name,id);for(const row of list)put(name,row);counts[name]=list.length;}
-   const phone=clean.phone?.at(-1)||(replace&&clean.photos&&rows.phone.get('preferences'));
-   if(phone){const next={...publicRow(phone)};delete next.id;if(next.wallpaper.kind==='photo'&&!rows.photos.has(next.wallpaper.photoId))next.wallpaper=defaults().wallpaper;next.icons={...next.icons};for(const [app,icon] of Object.entries(next.icons))if(icon.kind==='photo'&&!rows.photos.has(icon.photoId))delete next.icons[app];put('phone',{...next,id:'preferences'});if(clean.phone)counts.phone=1;}
+   for(const [name,incoming] of Object.entries(clean)){if(name==='phone')continue;const list=replace&&merge?merge([...rows[name].values()].map(row=>publicRow(row)),name).map(row=>this.#backupRow(name,row)):incoming;const ids=new Set(list.map(row=>row.id));if(replace)for(const id of [...rows[name].keys()])if(!ids.has(id))remove(name,id);for(const row of list){put(name,row);}counts[name]=list.length;}
+   let phoneIncoming=clean.phone;
+   if(phoneIncoming&&replace&&merge){phoneIncoming=merge([...rows.phone.values()].map(row=>publicRow(row)),'phone').map(row=>this.#backupRow('phone',row));}
+   const phone=phoneIncoming?.at(-1)||(!clean.phone&&replace&&clean.photos&&rows.phone.get('preferences'));
+   if(phone){const next={...publicRow(phone)};delete next.id;if(next.wallpaper.kind==='photo'&&!rows.photos.has(next.wallpaper.photoId))next.wallpaper=defaults().wallpaper;if(next.wallpaperNight?.kind==='photo'&&!rows.photos.has(next.wallpaperNight.photoId))delete next.wallpaperNight;next.icons={...next.icons};for(const [app,icon] of Object.entries(next.icons))if(icon.kind==='photo'&&!rows.photos.has(icon.photoId))delete next.icons[app];put('phone',{...next,id:'preferences'});if(clean.phone)counts.phone=1;}
+   else if(clean.phone&&replace){remove('phone','preferences');counts.phone=0;}
    return counts;
   });
  }
  #backupRow(name,row){
   if(!row||typeof row!=='object')throw fail('备份内容无效：'+name);
   const now=this.#time(),time=v=>Number.isFinite(v)&&v>0?v:now,dates={createdAt:time(row.createdAt),updatedAt:time(row.updatedAt)};
-  if(name==='notes')return {id:identifier(row.id),title:string(row.title??'','标题',200),text:string(row.text??'','备忘录',1_000_000),...dates};
+  if(name==='notes'){const remind=noteRemind(row.remind),source=noteSource(row.source),space=row.space?string(String(row.space),'分区',300):'',save=row.save?string(String(row.save),'聊天存档',400):'';return {id:identifier(row.id),title:string(row.title??'','标题',200),text:string(row.text??'','备忘录',1_000_000),...(remind?{remind}:{}),...(source?{source}:{}),...(space?{space}:{}),...(save?{save}:{}),...dates};}
   if(name==='books'){const book=normalizeBook(row.book);return {id:identifier(book.id),book,...dates};}
-  if(name==='photos'||name==='references'){const media=name==='photos',blob=blobValue(row.blob,media?LIBRARY_LIMITS.photo:LIBRARY_LIMITS.reference,media?'图片':'参考音频',media?'image':'audio',row.name);return {id:identifier(row.id),name:string(row.name??(media?'图片':'reference.wav'),media?'图片名称':'音频名称',512,true),blob,type:blob.type,size:blob.size,...dates,...(media&&infoRows(row.info).length?{info:infoRows(row.info)}:{}),...(media&&packedMark(row.packed)?{packed:packedMark(row.packed)}:{})};}
+  if(name==='photos'||name==='references'){const media=name==='photos',blob=blobValue(row.blob,media?LIBRARY_LIMITS.photo:LIBRARY_LIMITS.reference,media?'图片':'参考音频',media?'image':'audio',row.name);return {id:identifier(row.id),name:string(row.name??(media?'图片':'reference.wav'),media?'图片名称':'音频名称',512,true),blob,type:blob.type,size:blob.size,...dates,...(media&&infoRows(row.info).length?{info:infoRows(row.info)}:{}),...(media&&packedMark(row.packed)?{packed:packedMark(row.packed)}:{}),...(media&&Number.isSafeInteger(row.packTried)&&row.packTried>0?{packTried:row.packTried}:{})};}
   if(name==='favorites'){if(!['fish','mini','eleven','mimo','doubao','custom'].includes(row.engine))throw fail('备份里的收藏语音引擎无效');const blob=blobValue(row.blob,LIBRARY_LIMITS.total,'音频','audio');return {id:identifier(row.id),requestKey:string(row.requestKey,'音频编号',512,true),role:string(row.role,'角色名',200,true),text:string(row.text,'原文',1_000_000,true),translation:string(row.translation??'','译文',1_000_000),engine:row.engine,model:string(row.model??'','模型',200),voice:string(row.voice??'','音色',512),blob,type:blob.type,size:blob.size,...dates};}
   if(name==='vibes'){if(!row.meta||typeof row.meta!=='object'||Array.isArray(row.meta))throw fail('备份里的 Vibe 信息无效');const blob=blobValue(row.blob,LIBRARY_LIMITS.vibe,'Vibe 文件','data');return {id:identifier(row.id),name:string(row.name,'Vibe 名字',80,true),meta:structuredClone(row.meta),blob,size:blob.size,...dates};}
-  const {wallpaper,icons,iconStyle,skin,lockOnOpen,volume,widgets,monoHue,customTheme,look}={...defaults(),...row};
-  this.#appearance(wallpaper,'wallpaper');iconFields(icons);for(const icon of Object.values(icons))this.#appearance(icon,'icon');
-  return {wallpaper,icons,iconStyle:['color','glass','mono'].includes(iconStyle)?iconStyle:'color',skin:PHONE_SKINS.includes(skin)?skin:'sky',lockOnOpen:lockOnOpen===true,volume:Number.isFinite(volume)?Math.min(1,Math.max(0,volume)):1,...(monoHue!==undefined&&validHue(monoHue)?{monoHue}:{}),...(cleanTheme(customTheme)?{customTheme:cleanTheme(customTheme)}:{}),...(look&&validLook(look)?{look}:{}),...(Array.isArray(widgets)?{widgets:normalizeWidgets(widgets)}:{}),...dates};
+  const {wallpaper,wallpaperNight,icons,iconStyle,skin,lockOnOpen,volume,widgets,monoHue,customTheme,look}={...defaults(),...row};
+  this.#appearance(wallpaper,'wallpaper');if(wallpaperNight!==undefined&&wallpaperNight!==null)this.#appearance(wallpaperNight,'wallpaper');iconFields(icons);for(const icon of Object.values(icons))this.#appearance(icon,'icon');
+  return {id:'preferences',wallpaper,...(wallpaperNight?{wallpaperNight}:{}),icons,iconStyle:['color','glass','mono'].includes(iconStyle)?iconStyle:'color',skin:PHONE_SKINS.includes(skin)?skin:'sky',lockOnOpen:lockOnOpen===true,volume:Number.isFinite(volume)?Math.min(1,Math.max(0,volume)):1,...(monoHue!==undefined&&validHue(monoHue)?{monoHue}:{}),...(cleanTheme(customTheme)?{customTheme:cleanTheme(customTheme)}:{}),...(look&&validLook(look)?{look}:{}),...(Array.isArray(widgets)?{widgets:normalizeWidgets(widgets)}:{}),...dates};
  }
  async #room(){try{const n=await this.#limit();return Number.isFinite(n)&&n>0?n:LIBRARY_LIMITS.total;}catch{return LIBRARY_LIMITS.total;}}
  async stats(){

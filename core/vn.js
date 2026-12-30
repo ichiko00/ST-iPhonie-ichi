@@ -1,7 +1,8 @@
 // 视觉小说: the story read as a galgame. Its settings, the story cut into pages (core of the stage in vn-stage.js),
 // the 立绘 (with their 表情 and 动作) and the requests that draw them, and the cut-out that takes the plain background
 // off a drawn 立绘.
-import {skippedRanges, narrationPieces, NARRATION_SKIP, NARRATION_BODY, cleanSkip} from './narration.js';
+import {narrationPieces} from './narration.js';
+import {storyScope, NARRATION_SKIP, NARRATION_BODY, cleanSkip} from './story-scope.js';
 import {normalizeModels, normalizeMoveFiles} from './model-files.js';
 import {visualEmotion, visualEffects, matchesVisualWord, visualWordEmotion, visualWordHits, doneBy} from './visual-emotion.js';
 import {activeStyle, sizeFor, tavernPicture} from './draw.js';
@@ -19,7 +20,26 @@ export const VN_WAITS = Object.freeze([0.6, 1.2, 2, 3]);
 export const VN_FONTS = Object.freeze({s: '小', m: '中', l: '大'});
 /** tavern: the tavern's theme colours; phone: the phone's (a copy kept in palette, taken by the 视觉小说 App). */
 export const VN_BOXES = Object.freeze({night: '夜幕', day: '晴空', sakura: '樱色', ink: '墨染', tavern: '跟随酒馆', phone: '跟随小手机'});
-const LIMIT = {cast: 200, rule: 1000, url: 1000, name: 60, actions: 24, words: 20, label: 12, tags: 300, alts: 8, outfits: 6, appearance: 1500};
+/** 对白版式: classic bottom frame, comic speech bubble (upper half, follows speaker), or vertical manga strip. */
+export const VN_LAYOUTS = Object.freeze({classic: '经典底框', comic: '漫画气泡', vertical: '竖排对白'});
+const LIMIT = {cast: 200, rule: 16384, url: 1000, name: 60, actions: 24, words: 20, label: 12, tags: 300, alts: 8, outfits: 6, appearance: 32768};
+export const VN_PROMPT_LIMITS = Object.freeze({rule: LIMIT.rule, appearance: LIMIT.appearance});
+export function assertVnPrompts(patch) {
+  if (!patch || typeof patch !== 'object') return;
+  if (typeof patch.rule === 'string' && patch.rule.length > LIMIT.rule) {
+    throw Error(`立绘规则超出本地保存上限（当前 ${patch.rule.length} 字符，上限 ${LIMIT.rule} 字符），已保留原内容未覆盖`);
+  }
+  if (patch.cast && typeof patch.cast === 'object') {
+    for (const [name, entry] of Object.entries(patch.cast)) {
+      for (const outfit of Array.isArray(entry?.outfits) ? entry.outfits : []) {
+        if (typeof outfit?.appearance === 'string' && outfit.appearance.length > LIMIT.appearance) {
+          const label = String(outfit.label || '').trim() ? `「${name} · ${String(outfit.label).trim()}」` : `「${name}」`;
+          throw Error(`立绘形象${label}的外貌 tag 超出本地保存上限（当前 ${outfit.appearance.length} 字符，上限 ${LIMIT.appearance} 字符），已保留原内容未覆盖`);
+        }
+      }
+    }
+  }
+}
 
 /**
  * 表情: one 立绘 each, picked by a line's 情绪 (a word or a director's note, English or Chinese). tags: what is added
@@ -35,7 +55,7 @@ export const EXPRESSIONS = Object.freeze([
 /** The 表情 a 情绪 names; in a longer note (「强忍着眼泪，却努力笑着」) the one named first. */
 export const expressionOf = visualEmotion;
 
-export const defaultVn = () => ({speed: 2, wait: 1, voice: true, narrate: false, font: 'm', box: 'night', opacity: 0.86, effects: true, rule: SPRITE_RULE, palette: null, skip: [], cast: {}, moves: []});
+export const defaultVn = () => ({speed: 2, wait: 1, voice: true, narrate: false, font: 'm', box: 'night', layout: 'classic', opacity: 0.86, effects: true, rule: SPRITE_RULE, palette: null, skip: [], cast: {}, moves: [], globalActions: []});
 const pick = (value, list, fallback) => list.includes(value) ? value : fallback;
 const text = (value, max) => typeof value === 'string' ? value.trim().slice(0, max) : '';
 const COLOR = /^(#[0-9a-f]{3,8}|(rgb|hsl)a?\([\d\s.,%/+-]+\))$/i;
@@ -80,32 +100,39 @@ function normalizeGroup(g) {
 function normalizeSet(c, ids) {
   const looks = {};
   for (const [id, look] of Object.entries(c?.looks && typeof c.looks === 'object' ? c.looks : {})) {
-    const g = ids.has(id) && normalizeGroup(look);
+    const g = (ids.has(id) || /^a-[\w-]{1,38}$/.test(id)) && normalizeGroup(look);
     if (g) looks[id] = g;
   }
   const base = normalizeGroup(c), seed = Number(c?.seed);
   return {sprite: base?.sprite || '', at: base?.at || 0, alts: base?.alts || [], mix: !!base?.mix,
     ...(base && Number.isInteger(seed) && seed >= 0 ? {seed} : {}), looks};
 }
-function normalizeCast(value) {
+function cleanActions(items) {
+  return (Array.isArray(items) ? items : []).slice(0, LIMIT.actions).map(a => ({id: text(a?.id, 40), label: text(a?.label, LIMIT.label), tags: text(a?.tags, LIMIT.tags), words: words(a?.words,a?.kind==='expression'?80:LIMIT.label), ...(a?.kind==='expression'?{kind:'expression'}:{})})).filter(a => /^a-[\w-]+$/.test(a.id) && a.label);
+}
+export function actorActions(vn,entry) {
+  return [...(entry?.actions || []), ...(vn.globalActions || []).filter(a=>!entry?.hiddenActions?.includes(a.id))];
+}
+function normalizeCast(value,globals) {
   const cast = {};
   for (const [name, c] of Object.entries(value && typeof value === 'object' ? value : {}).slice(0, LIMIT.cast)) {
     const key = String(name).trim().slice(0, LIMIT.name);
     if (!key || !c || typeof c !== 'object') continue;
-    const actions = (Array.isArray(c.actions) ? c.actions : []).slice(0, LIMIT.actions).map(a => ({id: text(a?.id, 40), label: text(a?.label, LIMIT.label), tags: text(a?.tags, LIMIT.tags), words: words(a?.words,a?.kind==='expression'?80:LIMIT.label), ...(a?.kind==='expression'?{kind:'expression'}:{})})).filter(a => /^a-[\w-]+$/.test(a.id) && a.label);
+    const actions = cleanActions(c.actions);
+    const hiddenActions = Array.isArray(c.hiddenActions) ? c.hiddenActions.filter(id => globals.some(a => a.id===id)) : [];
     const ids = new Set([...EXPRESSIONS.map(e => e.id), ...actions.map(a => a.id)]);
     const outfits = (Array.isArray(c.outfits) ? c.outfits : []).slice(0, LIMIT.outfits)
       .map(o => ({id: text(o?.id, 40), label: text(o?.label, LIMIT.label), appearance: text(o?.appearance, LIMIT.appearance), ...normalizeSet(o, ids)}))
       .filter(o => /^o-[\w-]+$/.test(o.id) && o.label);
     const set = normalizeSet(c, ids), {models, useModel} = normalizeModels(c);
-    if (!set.sprite && !Object.keys(set.looks).length && !actions.length && !outfits.length && !models.length) continue;
-    cast[key] = {...set, actions, outfits, ...(models.length ? {models, useModel} : {})};
+    if (!set.sprite && !Object.keys(set.looks).length && !actions.length && !hiddenActions.length && !outfits.length && !models.length) continue;
+    cast[key] = {...set, actions, outfits, ...(hiddenActions.length ? {hiddenActions} : {}), ...(models.length ? {models, useModel} : {})};
   }
   return cast;
 }
 export function normalizeVn(value) {
   const base = defaultVn(), v = value && typeof value === 'object' ? value : {};
-  const opacity = Number(v.opacity);
+  const opacity = Number(v.opacity), globals=cleanActions(v.globalActions);
   return {
     speed: pick(Number(v.speed), [0, 1, 2, 3, 4], base.speed),
     wait: pick(Number(v.wait), [0, 1, 2, 3], base.wait),
@@ -113,6 +140,7 @@ export function normalizeVn(value) {
     narrate: v.narrate === true,
     font: Object.hasOwn(VN_FONTS, v.font) ? v.font : base.font,
     box: Object.hasOwn(VN_BOXES, v.box) ? v.box : base.box,
+    layout: Object.hasOwn(VN_LAYOUTS, v.layout) ? v.layout : base.layout,
     opacity: Number.isFinite(opacity) ? Math.min(1, Math.max(0.3, Math.round(opacity * 100) / 100)) : base.opacity,
     effects: v.effects !== false,
     rule: typeof v.rule === 'string' ? (v.rule === OLD_RULE ? SPRITE_RULE : v.rule.slice(0, LIMIT.rule)) : base.rule,
@@ -121,7 +149,7 @@ export function normalizeVn(value) {
     skip: cleanSkip(v.skip),
     // 模型的动作文件 (.vrma) the user added, for every VRM character.
     moves: normalizeMoveFiles(v.moves),
-    cast: normalizeCast(v.cast),
+    globalActions:globals, cast: normalizeCast(v.cast,globals),
   };
 }
 
@@ -187,8 +215,8 @@ export function pickLook(entry, {emotion = '', context = '', after = '', name = 
   const act = actionFor(drawn, {emotion, context, after, name, names});
   if (act) { tell({kind: 'action', label: act.action.label, word: act.word, where: act.where}); return fromGroup(looks[act.action.id]?.sprite ? looks[act.action.id] : entry.looks[act.action.id], last, random); }
   const feeling=expressionOf(emotion);
-  for(const a of entry.actions||[])if(a.kind==='expression'&&a.words.some(w=>matchesVisualWord(emotion,w)||(feeling&&visualWordEmotion(w)===feeling))){tell({kind:'expression',label:a.label,word:emotion});return looks[a.id]?.sprite?fromGroup(looks[a.id],last,random):(set.sprite?fromGroup(set,last,random):'');}
-  const e = expressionOf(emotion);
+  for(const a of entry.actions||[])if(a.kind==='expression'&&looks[a.id]?.sprite&&a.words.some(w=>matchesVisualWord(emotion,w)||(feeling&&visualWordEmotion(w)===feeling))){tell({kind:'expression',label:a.label,word:emotion});return fromGroup(looks[a.id],last,random);}
+  const e = feeling;
   if (e && looks[e]?.sprite) { tell({kind: 'expression', label: EXPRESSIONS.find(x => x.id === e)?.label || e, word: emotion}); return fromGroup(looks[e], last, random); }
   tell({kind: 'usual', label: '', word: emotion});
   return set.sprite ? fromGroup(set, last, random) : '';
@@ -283,10 +311,8 @@ export function pages(value, max = PAGE) {
  * The parts not read aloud by 整篇朗读 (thinking, status bars, code, the phone's tags) are not shown either.
  */
 export function storySteps(raw, lines = [], {pics = [], sounds = [], bgm = [], skip = NARRATION_SKIP, body = NARRATION_BODY, max = PAGE} = {}) {
-  const source = String(raw ?? ''), cut = skippedRanges(source, skip, body);
-  let masked = source;
-  for (const [a, b] of cut) masked = masked.slice(0, a) + masked.slice(a, b).replace(/[^\n]/g, ' ') + masked.slice(b);
-  const hidden = (a, b) => cut.some(([s, e]) => a < e && b > s);
+  const {text: source, masked, contains} = storyScope(raw, {skip, body});
+  const hidden = (a, b) => !contains(a, b);
   const out = [];
   const prose = (a, b) => { if (b > a) for (const piece of narrationPieces(masked.slice(a, b))) for (const page of pages(piece, max)) out.push({kind: 'narrate', text: page}); };
   const point = (list, kind) => list.filter(p => Number.isFinite(p?.start) && (kind !== 'bg' || p.url)).map(p => ({point: kind, p, start: p.start, end: p.start}));
@@ -386,10 +412,17 @@ export function toneOf(text, emotion = '') {
   if (feel === 'happy') return 'bounce';
   return '';
 }
-/** lineFx and more for one line: {move, pose, camera, burst, tint, lines, cut, bars, tone, feel}; seed: the line itself. */
+const MARK_FOR = {
+  happy: 'note', angry: 'anger', sad: 'drop', surprised: 'surprise', shy: 'blush',
+  nervous: 'sweat', fearful: 'sweat', tired: 'sigh', confused: 'dots',
+  tender: 'heart', sulky: 'anger', worried: 'sweat', curious: 'dots', moved: 'heart',
+};
+/** lineFx and more for one line: {move, pose, camera, burst, tint, lines, mark, cut, bars, tone, feel, thought}; seed: the line itself. */
 export function lineStage(emotion, text = '', seed = '') {
   const base = visualEffects(emotion), feel = visualEmotion(emotion), s = STAGE[feel] || {}, tone = toneOf(text, emotion), k = hashOf(`${seed}|${text}`);
   const strong = tone === 'shout';
+  const trimmed = String(text || '').trim();
+  const thought = tone === 'whisper' && (/^[（(][\s\S]*[）)]$/.test(trimmed) || /内心|心想|暗想|默念|独白|thought|inner/i.test(String(emotion || '')));
   return {
     move: s.move ? pickOf(s.move, k) : base.move,
     pose: pickOf(s.pose, k >>> 3),
@@ -397,9 +430,10 @@ export function lineStage(emotion, text = '', seed = '') {
     burst: s.burst ? pickOf(s.burst, k >>> 9) : base.burst,
     tint: base.tint,
     lines: base.lines || (strong ? 'light' : ''),
+    mark: base.mark || MARK_FOR[feel] || '',
     cut: strong && (!!s.cut || /[！!]{2,}/.test(String(text))),
     bars: !!s.bars && (k >>> 12) % 3 !== 0,
-    tone, feel,
+    tone, feel, thought,
   };
 }
 
@@ -428,6 +462,8 @@ const WEATHER = [
   ['bubbles', /气泡|泡泡|水下|海底|潜入水|\bbubbles?|underwater/gi],
   ['wind', /狂风|大风|寒风|风呼啸|呼啸的风|一阵风|风很大|狂风大作|\bgust|\bwindy/gi],
   ['fireworks', /烟花|烟火|焰火|礼花|firework/gi],
+  ['feathers', /羽毛|白羽|落羽|飘羽|羽翼|\bfeathers?/gi],
+  ['aurora', /极光|星纱|流光溢彩|\baurora/gi],
   ['clear', /雨停|雨势渐歇|雨渐渐停|放晴|雪停|天晴了|雾散|雾气散去|风停了|走进屋|进了屋|回到室内|关上窗|\bindoors/gi],
 ];
 const GRADES = [
@@ -439,6 +475,7 @@ const GRADES = [
   ['cold', /阴天|乌云|阴沉沉|灰蒙蒙|阴冷|冷风|overcast/gi],
 ];
 const SKIP = /^[\s「『"“（(…—\-*#]*(?:而|直到|等到|到了)?((?:第二天|翌日|次日|隔天|第二日)(?:早上|清晨|一早|中午|下午|傍晚|晚上|夜里)?|(?:几|数|[一二三四五六七八九十两半]+)(?:天|日|周|个星期|星期|个月|年)(?:之)?后|那天(?:晚上|夜里)|当晚|当天晚上|深夜|半夜|清晨|黎明时分|黄昏时分|傍晚时分|午后|入夜(?:后)?)/;
+const PLACE_CUE = /(?:来到|踏入|抵达|步入|走进)(?:了)?([^\s，。！？；：、…「」『』“”"（）()\n]{0,10}?(?:城门|宅邸|书房|大厅|花园|庭院|酒馆|旅馆|客栈|咖啡馆|教堂|钟楼|港口|码头|灯塔|车站|月台|走廊|长廊|露台|屋顶|天台|山顶|森林|海边|海岸|湖畔|教室|图书馆|社团室|礼堂|广场|集市|宫殿|王座|神殿|废墟|古城|密室|地牢|病房|医院|街道|小巷|桥上|阁楼|卧室|客厅|厨房|餐厅|茶室))/;
 export function storyFx(text) {
   const t = String(text || ''), found = [];
   for (const [kind, re] of WEATHER) for (const m of t.matchAll(re)) found.push({kind, at: m.index});
@@ -450,6 +487,7 @@ export function storyFx(text) {
   kinds = kinds.slice(-2);
   let grade = '', at = -1;
   for (const [kind, re] of GRADES) for (const m of t.matchAll(re)) if (m.index > at) { at = m.index; grade = kind; }
+  const place = (PLACE_CUE.exec(t)?.[1] || '').replace(/^[那这的]+/, '').trim();
   return {
     weather: kinds.length ? kinds.join('+') : cleared ? 'clear' : '',
     flash: /闪电|雷声|雷鸣|惊雷|电光一闪|lightning|thunder/i.test(t) ? 'lightning' : /爆炸|轰的一声|轰然|巨响|炸开|explo/i.test(t) ? 'boom' : '',
@@ -461,7 +499,33 @@ export function storyFx(text) {
     rays: /阳光(?:洒|透过|穿过|照进|倾泻|铺满)|光柱|一束光|一道光(?!芒)|圣光|光芒(?:四射|万丈|洒)|曙光|晨光(?:洒|照)|sunbeam|god ?rays?/i.test(t),
     grade,
     skip: (SKIP.exec(t)?.[1] || '').replace(/[了，,。]$/, ''),
+    place: place.length >= 2 && place.length <= 12 ? place : '',
   };
+}
+
+const EYELID_OPEN_RE = /(?:睁开(?:了)?眼|缓缓睁眼|慢慢睁眼|醒来|苏醒|幽幽转醒|恢复(?:了)?意识|从昏迷中醒|睡醒)/;
+const EYELID_CLOSE_RE = /(?:闭上(?:了)?眼|合上(?:了)?眼|缓缓闭眼|沉沉睡去|陷入(?:了)?黑暗|陷入昏迷|昏睡过去)/;
+const SHUTTER_CUE_RE = /(?:快门|闪回|白光一闪|记忆如潮|刹那间想起|恍惚间|仿佛回到了|那一年|照片里|脑海(?:中|里)闪过)/;
+const WIPE_CUE_RE = /(?:推开(?:了)?(?:房|木|大|铁)?门|走出(?:了)?|迈入(?:了)?|踏出(?:了)?|转身离开|穿过(?:了)?|步出(?:了)?|换了个地方)/;
+const CLOSEUP_CTX_RE = /(?:凑近|贴近|靠近(?:了)?耳边|在耳边|俯身|俯下身|低头看着|逼近|捧起(?:了)?(?:的)?脸|轻轻抚摸|轻声细语|咬着耳朵|呼吸可闻|鼻尖相抵)/;
+
+/** Detects a semantic cinematic transition curtain for a narration/scene beat: 'eyelid-open' | 'eyelid-close' | 'shutter' | 'wipe' | ''. */
+export function transitionOf(text, fx = {}) {
+  const t = String(text || '');
+  if (!t) return '';
+  if (EYELID_OPEN_RE.test(t)) return 'eyelid-open';
+  if (EYELID_CLOSE_RE.test(t) || fx?.blackout) return 'eyelid-close';
+  if (SHUTTER_CUE_RE.test(t) || fx?.memory) return 'shutter';
+  if (fx?.place || WIPE_CUE_RE.test(t)) return 'wipe';
+  return '';
+}
+
+/** Detects dynamic framing ('closeup' | 'wide' | '') for static-sprite pseudo-camera blocking. */
+export function shotOf(feel, tone = '', context = '', actorCount = 1) {
+  const ctx = String(context || '');
+  if (tone === 'whisper' || ['shy', 'tender', 'moved'].includes(feel) || CLOSEUP_CTX_RE.test(ctx)) return 'closeup';
+  if (actorCount >= 2 && (tone === 'shout' || feel === 'angry')) return 'wide';
+  return '';
 }
 /** Whether a CG fills the screen (cut a little at the edges) or is shown whole (its shape is far from the screen's). */
 export function coverFits(iw, ih, sw, sh) {

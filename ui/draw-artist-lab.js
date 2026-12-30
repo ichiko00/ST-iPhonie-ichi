@@ -4,6 +4,7 @@
 import {
   DEFAULT_LAB_CONFIG,
   DEFAULT_DICT_SYNC_URL,
+  LEGACY_DICT_SYNC_URL,
   SAMPLE_TEST_PROMPT,
   artistKey,
   cleanArtistName,
@@ -14,19 +15,20 @@ import {
   loadArtistIndex,
   parseArtistIndexText,
   mergeArtistIndexes,
+  resolveLatestDictUrl,
   verifyArtists,
   rollArtistString,
   breedArtistString,
 } from '../core/artist-lab.js';
-import {esc, btn, field, toggle, empty} from './common.js';
+import {esc, btn, field, toggle, empty, captureScroll, restoreScroll} from './common.js';
 import {icon} from './icons.js';
 import {openImageViewer} from '../image-viewer.js';
 
-const STORAGE_KEY = 'myphone-artist-lab-v1';
-const WHITELIST_KEY = 'myphone-artist-whitelist-v1';
-const DICT_URL_KEY = 'myphone-artist-dict-url-v1';
-const DICT_DB_NAME = 'myphone-artist-dict-v1';
-const STATE_DB_NAME = 'myphone-artist-lab-store-v1';
+const STORAGE_KEY = 'myphone-app-artist-lab-v1';
+const WHITELIST_KEY = 'myphone-app-artist-whitelist-v1';
+const DICT_URL_KEY = 'myphone-app-artist-dict-url-v1';
+const DICT_DB_NAME = 'myphone-app-artist-dict-v1';
+const STATE_DB_NAME = 'myphone-app-artist-lab-store-v1';
 const MAX_ROUNDS = 12;
 const PAGE_STEP = 60;
 
@@ -119,6 +121,7 @@ function slimSnapshot(data, savedAt) {
     status: a.status || 'unchecked',
     count: Number(a.count) || 0,
     canonical: a.canonical || '',
+    source: a.source || '',
     candidates: Array.isArray(a.candidates) ? a.candidates.slice(0, 3) : [],
     checkedModel: a.checkedModel || '',
   }));
@@ -325,14 +328,14 @@ export function openArtistLab({
   let verifyAbort = null;
   let running = false;
   let runStatus = '';
-  let runAbort = null, drawKey = '';
-  const stopRound = () => {
-    runAbort?.abort();
-    if (drawKey) api.cancelDraw(drawKey);
-  };
+  let runAbort = null;
 
-  // Photo object URL cache (revoked on sheet close)
-  const urls = new Map();
+  // Photo object URL caches (revoked on sheet close) — preview/thumbs for grid, full-res lazily on zoom.
+  const thumbUrls = new Map();
+  const fullUrls = new Map();
+  const missingPhotos = new Set();
+  const inflightPhotos = new Set();
+  let hydrateEpoch = 0;
   let disposed = false;
 
   const persist = () => {
@@ -379,13 +382,20 @@ export function openArtistLab({
 
   const filteredPool = () => {
     const q = searchQuery.trim().toLowerCase();
+    const qUnder = q.replace(/\s+/g, '_');
     return pool.filter(a => {
       if (groupFilter && (a.group || '默认') !== groupFilter) return false;
       if (statusFilter === 'verified' && a.status !== 'verified') return false;
       if (statusFilter === 'suggestion' && a.status !== 'suggestion') return false;
       if (statusFilter === 'missing' && a.status !== 'missing') return false;
       if (statusFilter === 'locked' && !a.locked) return false;
-      if (q && !a.name.toLowerCase().includes(q) && !(a.canonical || '').toLowerCase().includes(q) && !(a.group || '').toLowerCase().includes(q)) return false;
+      if (q) {
+        const lowerName = a.name.toLowerCase();
+        const spaceName = lowerName.replace(/_/g, ' ');
+        const lowerCanon = (a.canonical || '').toLowerCase();
+        const lowerGroup = (a.group || '').toLowerCase();
+        if (!lowerName.includes(q) && !lowerName.includes(qUnder) && !spaceName.includes(q) && !lowerCanon.includes(q) && !lowerCanon.includes(qUnder) && !lowerGroup.includes(q)) return false;
+      }
       return true;
     });
   };
@@ -426,36 +436,105 @@ export function openArtistLab({
     return {added, skipped};
   };
 
-  const ensurePhotoUrl = async photoId => {
-    if (!photoId) return '';
-    if (urls.has(photoId)) return urls.get(photoId);
+  const ensureCardPhoto = async photoId => {
+    if (!photoId || disposed) return '';
+    if (thumbUrls.has(photoId)) return thumbUrls.get(photoId);
+    if (missingPhotos.has(photoId)) return '';
     try {
-      const photo = await api.getPhoto(photoId);
-      if (!photo?.blob || disposed) return '';
-      if (urls.has(photoId)) return urls.get(photoId);
+      const photo = await api.getPhoto?.(photoId);
+      if (disposed) return '';
+      if (!photo?.blob) {
+        missingPhotos.add(photoId);
+        return '';
+      }
+      if (thumbUrls.has(photoId)) return thumbUrls.get(photoId);
       const url = ctx.win.URL.createObjectURL(photo.blob);
-      urls.set(photoId, url);
+      thumbUrls.set(photoId, url);
+      if (!fullUrls.has(photoId)) fullUrls.set(photoId, url);
       return url;
     } catch {
+      missingPhotos.add(photoId);
       return '';
     }
   };
 
-  const hydrateRoundImages = async round => {
-    if (!round || disposed) return;
-    const ids = (round.cards || []).map(c => c.photoId).filter(id => id && !urls.has(id));
-    if (!ids.length) return;
-    await Promise.all(ids.map(ensurePhotoUrl));
-    if (!disposed && tab === 'results') paint();
+  const ensureFullUrl = async photoId => {
+    if (!photoId || disposed) return '';
+    if (fullUrls.has(photoId)) return fullUrls.get(photoId);
+    try {
+      const photo = await api.getPhoto?.(photoId);
+      if (disposed) return '';
+      if (photo?.blob) {
+        if (!fullUrls.has(photoId)) fullUrls.set(photoId, ctx.win.URL.createObjectURL(photo.blob));
+        return fullUrls.get(photoId);
+      }
+    } catch { /* fallback to cached thumb */ }
+    return thumbUrls.get(photoId) || '';
   };
 
-  if (!ctx.doc.head.querySelector('[data-myphone-artist-lab]')) {
-    const css = ctx.doc.createElement('link');
-    css.rel = 'stylesheet';
-    css.href = new URL('./draw-artist-lab.css', import.meta.url).href;
-    css.dataset.myphoneArtistLab = '';
-    ctx.doc.head.append(css);
-  }
+  const cardMediaHTML = (card, idx) => {
+    if (card.status === 'error') return `<div class="al-card-state is-error">${icon('alert')}<span>${esc(card.error || '出图失败')}</span></div>`;
+    if (card.status === 'cancelled') return `<div class="al-card-state">${icon('stop')}<span>已停止</span></div>`;
+    if (card.status === 'running') return `<div class="al-card-state"><span class="al-spinner">${icon('spin')}</span><span>正在绘制…</span></div>`;
+    if (card.status === 'done') {
+      const url = card.photoId ? (thumbUrls.get(card.photoId) || fullUrls.get(card.photoId)) : '';
+      if (url) return `<button type="button" class="al-card-zoom" data-al-zoom="${esc(card.id)}" aria-label="查看大图 #${idx + 1}"><img src="${esc(url)}" alt="试炼结果 #${idx + 1}" loading="lazy" decoding="async"></button>`;
+      if (!card.photoId || missingPhotos.has(card.photoId)) return `<div class="al-card-state is-missing">${icon('image')}<span>原图已清理</span></div>`;
+      return `<div class="al-card-state is-pending"><span class="al-spinner">${icon('spin')}</span><span>读取图片…</span></div>`;
+    }
+    return `<div class="al-card-state is-pending">${icon('clock')}<span>排队中…</span></div>`;
+  };
+
+  const patchCardMedia = (card, idx) => {
+    if (disposed || tab !== 'results') return;
+    const slot = [...d.body.querySelectorAll('[data-al-media]')].find(el => el.dataset.alMedia === card.id);
+    if (slot) slot.innerHTML = cardMediaHTML(card, idx);
+  };
+
+  const hydrateRoundImages = async round => {
+    if (!round || disposed) return;
+    const ticket = ++hydrateEpoch;
+    const roundId = round.id;
+    const cards = (round.cards || []).map((card, idx) => ({card, idx}))
+      .filter(({card}) => card.status === 'done' && card.photoId && !thumbUrls.has(card.photoId) && !missingPhotos.has(card.photoId) && !inflightPhotos.has(card.photoId));
+    if (!cards.length) return;
+    for (const {card} of cards) inflightPhotos.add(card.photoId);
+    const activeStill = () => !disposed && ticket === hydrateEpoch && tab === 'results' && activeRound()?.id === roundId;
+    try {
+      // Pass 1: single readonly batch read of already-cached thumbnails (zero canvas encode, zero #previewSoon storm).
+      if (typeof api.photoThumbs === 'function') {
+        const ids = [...new Set(cards.map(({card}) => card.photoId))];
+        const kept = await Promise.resolve().then(() => api.photoThumbs(ids)).catch(() => []) || [];
+        if (disposed) return;
+        const hitMap = new Map();
+        for (const row of kept) if (row?.id && row?.blob) hitMap.set(row.id, row.blob);
+        for (const {card, idx} of cards) {
+          const blob = hitMap.get(card.photoId);
+          if (!blob) continue;
+          if (!thumbUrls.has(card.photoId)) thumbUrls.set(card.photoId, ctx.win.URL.createObjectURL(blob));
+          inflightPhotos.delete(card.photoId);
+          if (activeStill()) patchCardMedia(card, idx);
+        }
+      }
+      // Pass 2: for cards without a cached thumb yet, read directly via getPhoto in fast batches of 4 (1 IDB read, 0 re-encode).
+      const remaining = cards.filter(({card}) => !thumbUrls.has(card.photoId) && !missingPhotos.has(card.photoId));
+      for (let i = 0; i < remaining.length; i += 4) {
+        if (!activeStill()) return;
+        const batch = remaining.slice(i, i + 4);
+        await Promise.all(batch.map(async ({card, idx}) => {
+          try {
+            await ensureCardPhoto(card.photoId);
+          } finally {
+            inflightPhotos.delete(card.photoId);
+          }
+          if (activeStill()) patchCardMedia(card, idx);
+        }));
+      }
+    } finally {
+      for (const {card} of cards) inflightPhotos.delete(card.photoId);
+    }
+  };
+
   const d = ctx.dialog('画师炼丹', '');
   d.overlay.classList.add('artist-lab-sheet');
   d.overlay.querySelector('.sheet-header [data-sheet-close]')?.insertAdjacentHTML(
@@ -465,12 +544,15 @@ export function openArtistLab({
 
   d.onClose?.(() => {
     disposed = true;
+    hydrateEpoch++;
     verifyAbort?.abort();
-    stopRound();
-    for (const url of urls.values()) {
-      if (url) ctx.win.URL.revokeObjectURL(url);
-    }
-    urls.clear();
+    runAbort?.abort();
+    const allUrls = new Set([...thumbUrls.values(), ...fullUrls.values()]);
+    for (const url of allUrls) if (url) ctx.win.URL.revokeObjectURL(url);
+    thumbUrls.clear();
+    fullUrls.clear();
+    missingPhotos.clear();
+    inflightPhotos.clear();
   });
 
   // Hydrate asynchronously from IndexedDB (recovers full pool/rounds even when localStorage was full or cleared!).
@@ -513,7 +595,7 @@ export function openArtistLab({
 
     const statusBadge = a => {
       if (a.status === 'verified') return `<span class="al-pill is-verified">${icon('check')}已收录${a.count ? ' · ' + esc(formatCount(a.count)) : ''}</span>`;
-      if (a.status === 'suggestion') return `<span class="al-pill is-suggestion">${icon('alert')}相近画师</span>`;
+      if (a.status === 'suggestion') return `<span class="al-pill is-suggestion">${icon('alert')}${a.source === 'danbooru-alias' ? '已改名' : '相近画师'}</span>`;
       if (a.status === 'missing') return `<span class="al-pill is-missing">${icon('alert')}未在词库</span>`;
       return `<span class="al-pill">未查证</span>`;
     };
@@ -540,7 +622,7 @@ export function openArtistLab({
         <div class="al-import-body">
           <div class="field" style="margin:0">
             <span>粘贴画师名单</span>
-            <textarea data-al-draft placeholder="例如：&#10;ciloranko, ask (askzy)&#10;1.2::artist:wlop::&#10;{{mika pikazo}}" autocomplete="off" spellcheck="false">${esc(importDraft)}</textarea>
+            <textarea data-al-draft placeholder="例如：&#10;ciloranko, ask_(askzy)&#10;1.2::artist:sheya_chen ::&#10;{{mika_pikazo}}" autocomplete="off" spellcheck="false">${esc(importDraft)}</textarea>
           </div>
           <div class="field" style="margin:0">
             <span>导入到分组</span>
@@ -565,7 +647,7 @@ export function openArtistLab({
         </div>
         ${verifying && verifyProgress ? `<div class="token-bar"><i data-al-verify-bar style="width:${pct}%"></i></div>
           <div class="al-verify-meta" data-al-verify-meta>正在查证 ${verifyProgress.done} / ${verifyProgress.total} · 已收录 ${verifyProgress.verified} · 待修正 ${verifyProgress.suggestion} · 未在词库 ${verifyProgress.missing}</div>`
-          : `<div class="al-verify-meta">共 <strong>${c.total}</strong> 位（已启用 ${c.enabled} · 必带 ${c.locked}）。核对内置 8.3 万 Danbooru 画师词库，点「管理 → 词库设置」可随时在线同步或导入新词库。</div>`}
+          : `<div class="al-verify-meta">共 <strong>${c.total}</strong> 位（已启用 ${c.enabled} · 必带 ${c.locked}）。核对内置 12.6 万 Danbooru 画师词库（含 2.3 万别名），点「管理 → 词库设置」可随时在线同步或导入新词库。</div>`}
         ${(c.suggestion > 0 || c.missing > 0) && !verifying ? `<div class="al-quick-fixes">
           ${c.suggestion > 0 ? btn('al-fix-all', icon('check') + `采用全部建议 (${c.suggestion})`, 'chip-button') : ''}
           ${c.missing > 0 ? btn('al-drop-missing', icon('trash') + `移除未在词库 (${c.missing})`, 'chip-button') : ''}
@@ -599,6 +681,7 @@ export function openArtistLab({
               </div>
             </div>
             <div class="al-row-acts">
+              <button type="button" class="al-icon-btn" data-al-copy-name="${esc(a.key)}" aria-label="复制 ${esc(a.name)}" title="复制 D 站画师名">${icon('copy')}</button>
               <button type="button" class="al-icon-btn" data-al-lock="${esc(a.key)}" aria-pressed="${!!a.locked}" aria-label="${a.locked ? '取消必带' : '设为必带画师'}" title="设为必带（每轮都会带上）">${icon('tack')}</button>
               <button type="button" class="al-icon-btn is-del" data-al-del="${esc(a.key)}" aria-label="删除 ${esc(a.name)}">${icon('trash')}</button>
             </div>
@@ -737,22 +820,13 @@ export function openArtistLab({
     }).join('');
 
     const cardsHtml = (round.cards || []).map((card, idx) => {
-      const url = card.photoId ? urls.get(card.photoId) : '';
-      const media = card.status === 'done' && url
-        ? `<button type="button" class="al-card-zoom" data-al-zoom="${esc(card.id)}" aria-label="查看大图 #${idx + 1}"><img src="${esc(url)}" alt="试炼结果 #${idx + 1}" loading="lazy" decoding="async"></button>`
-        : card.status === 'error'
-          ? `<div class="al-card-state is-error">${icon('alert')}<span>${esc(card.error || '出图失败')}</span></div>`
-          : card.status === 'cancelled'
-            ? `<div class="al-card-state">${icon('stop')}<span>已停止</span></div>`
-            : card.status === 'running'
-              ? `<div class="al-card-state"><span class="al-spinner">${icon('spin')}</span><span>正在绘制…</span></div>`
-              : `<div class="al-card-state is-pending">${icon('clock')}<span>排队中…</span></div>`;
+      const media = cardMediaHTML(card, idx);
 
       const allItems = card.items || [];
       const isExpanded = expandedCards.has(card.id);
       const shownItems = isExpanded ? allItems : allItems.slice(0, 3);
       const hiddenCount = Math.max(0, allItems.length - shownItems.length);
-      const shortLabel = name => isExpanded ? name : String(name || '').replace(/\s*\([^)]*\)$/, '').trim() || name;
+      const shortLabel = name => isExpanded ? name : String(name || '').replace(/[\s_]*\([^)]*\)$/, '').trim() || name;
       const tags = shownItems.map(it => {
         const showW = Math.abs((Number(it.weight) || 1) - 1) >= 0.005;
         return `<span class="al-tag" title="${esc(it.name)}"><span>${esc(shortLabel(it.name))}</span>${showW ? `<b>${esc(formatWeightNumber(it.weight))}</b>` : ''}</span>`;
@@ -764,7 +838,7 @@ export function openArtistLab({
         <div class="al-card-media">
           <span class="al-card-badge">#${idx + 1}</span>
           ${card.status === 'done' ? `<button type="button" class="al-card-star" data-al-like="${esc(card.id)}" aria-pressed="${!!card.liked}" aria-label="${card.liked ? '取消喜欢' : '喜欢，选作下轮参考'}">${icon('star', !!card.liked)}</button>` : ''}
-          ${media}
+          <div class="al-card-slot" data-al-media="${esc(card.id)}">${media}</div>
         </div>
         <div class="al-card-body">
           <div class="al-tags">${tags}</div>
@@ -806,11 +880,12 @@ export function openArtistLab({
 
   function paint() {
     if (disposed || d.live === false) return;
-    const saved = d.body.scrollTop;
+    const saved = captureScroll(d.body);
     const bodyHtml = tab === 'pool' ? renderPoolTab() : tab === 'roll' ? renderRollTab() : renderResultsTab();
     d.body.innerHTML = renderTabs() + bodyHtml;
-    d.body.scrollTop = saved;
+    restoreScroll(d.body, saved);
     if (tab === 'results') hydrateRoundImages(activeRound());
+    else hydrateEpoch++;
   }
 
   // ---------- Group Helpers ----------
@@ -935,18 +1010,22 @@ export function openArtistLab({
   // ---------- Dictionary Settings Sub-sheet ----------
   async function openDictSheet() {
     const saved = await readCustomDict(ctx.win);
-    let syncUrl = ctx.win?.localStorage?.getItem(DICT_URL_KEY) || DEFAULT_DICT_SYNC_URL;
+    const storedUrl = ctx.win?.localStorage?.getItem(DICT_URL_KEY) || '';
+    let syncUrl = (!storedUrl || storedUrl === LEGACY_DICT_SYNC_URL) ? DEFAULT_DICT_SYNC_URL : storedUrl;
+    if (storedUrl === LEGACY_DICT_SYNC_URL) {
+      try { ctx.win?.localStorage?.setItem(DICT_URL_KEY, DEFAULT_DICT_SYNC_URL); } catch { /* ignore */ }
+    }
     let syncing = false;
     const sub = ctx.dialog('画师词库设置', '', {over: true});
     const renderSub = (extra = saved) => {
       const updatedAt = extra?.updatedAt ? new Date(extra.updatedAt).toLocaleDateString('zh-CN') : '';
       sub.body.innerHTML = `<div class="group pad">
-        <p style="margin:0"><b>内置 Danbooru 画师词库：</b>约 8.3 万位画师（离线可用）。</p>
+        <p style="margin:0"><b>内置 Danbooru 画师词库：</b>约 12.6 万位画师（含 2.3 万官方别名，离线可用）。</p>
         <p class="hint" style="margin:6px 0 0;padding:0">扩展词库：${extra?.count ? `已加载 ${extra.count} 条${updatedAt ? `（${updatedAt} 更新）` : ''}` : '未添加'} · 个人确认有效：${whitelist.length} 位。</p>
       </div>
       <div class="group pad">
         <div class="field" style="margin:0">
-          <span>在线词库地址（支持 Danbooru artist.csv 或每行一位画师的 .txt）</span>
+          <span>在线词库地址（支持 Danbooru 4 列含别名 CSV、artist.csv 或 .txt）</span>
           <input type="url" data-al-dict-url value="${esc(syncUrl)}" placeholder="${esc(DEFAULT_DICT_SYNC_URL)}" autocomplete="off">
         </div>
         <div class="al-import-actions" style="margin-top:8px">
@@ -954,7 +1033,7 @@ export function openArtistLab({
           <label class="secondary al-file-btn">${icon('file')}导入本地词库<input type="file" data-al-dict-file accept=".csv,.txt,.tsv,text/plain,text/csv" hidden></label>
           ${btn('al-dict-clear', icon('trash') + '清扩展词库', 'secondary', extra?.count ? '' : 'disabled')}
         </div>
-        <p class="hint" style="margin:6px 0 0;padding:0">以后有新画师时，可以直接点「在线同步最新词库」，或从社区下载最新 artist.csv 导进来；新词库会和内置词库自动合并保存。</p>
+        <p class="hint" style="margin:6px 0 0;padding:0">使用默认地址同步时会自动查找公开仓库里最新日期的 Danbooru 词库（含画师别名重定向），也可导入本地 CSV；新词库会与内置词库自动合并保存。</p>
       </div>`;
     };
     renderSub();
@@ -987,11 +1066,12 @@ export function openArtistLab({
       const act = e.target.closest('[data-action]')?.dataset.action;
       if (!act) return;
       if (act === 'al-dict-sync') {
-        const url = (syncUrl || DEFAULT_DICT_SYNC_URL).trim();
-        if (!/^https?:\/\//i.test(url)) { ctx.notify('请填写有效的 http/https 词库地址', {error: true}); return; }
+        const rawUrl = (syncUrl || DEFAULT_DICT_SYNC_URL).trim();
+        if (!/^https?:\/\//i.test(rawUrl)) { ctx.notify('请填写有效的 http/https 词库地址', {error: true}); return; }
         syncing = true;
         renderSub();
         try {
+          const url = await resolveLatestDictUrl(rawUrl, u => ctx.win.fetch(u));
           const resp = await ctx.win.fetch(url);
           if (!resp.ok) throw Error(`下载失败（HTTP ${resp.status}）`);
           const text = await resp.text();
@@ -1027,7 +1107,7 @@ export function openArtistLab({
 
   async function startVerify(force = false) {
     if (verifying) return;
-    const modelKey = 'v3:' + modelFamily(state().params?.model);
+    const modelKey = 'v4:' + modelFamily(state().params?.model);
     const pending = pool.filter(a => force || a.status === 'unchecked' || a.checkedModel !== modelKey);
     if (!pending.length) {
       ctx.notify('所有画师都已查证过，点「全部重查」可重新核对');
@@ -1070,6 +1150,7 @@ export function openArtistLab({
         onItem: (item, res) => {
           item.status = res.status;
           item.canonical = res.canonical;
+          item.source = res.source || '';
           item.count = res.count;
           item.candidates = res.candidates;
           item.checkedModel = res.checkedModel;
@@ -1156,7 +1237,7 @@ export function openArtistLab({
 
     const q = api.drawQuote(drawState.params);
     const paid = await askPaid(q, cards.length);
-    if (paid === false || disposed || running) return;
+    if (paid === false) return;
 
     if (lockSeed && cards.length < batch) {
       ctx.notify(`锁种子模式下可用不重复组合仅 ${cards.length} 种，已自动去重为画 ${cards.length} 张`);
@@ -1191,9 +1272,7 @@ export function openArtistLab({
         runStatus = `正在绘制第 ${i + 1} / ${cards.length} 张…`;
         paint();
         try {
-          drawKey = 'artist-lab:' + crypto.randomUUID();
-            const made = await api.generateImage({
-              key: drawKey,
+          const made = await api.generateImage({
             prompt: joinWords([card.text, curStyle?.positive, scenePrompt]),
             negative: joinWords([curStyle?.negative, currentNegative()]),
             characters: [],
@@ -1209,7 +1288,14 @@ export function openArtistLab({
           card.photoId = made.photoId;
           card.seed = made.seed ?? roundSeed;
           card.status = 'done';
-          await ensurePhotoUrl(made.photoId);
+          missingPhotos.delete(made.photoId);
+          if (made.blob && !thumbUrls.has(made.photoId)) {
+            const url = ctx.win.URL.createObjectURL(made.blob);
+            thumbUrls.set(made.photoId, url);
+            fullUrls.set(made.photoId, url);
+          } else {
+            await ensureCardPhoto(made.photoId);
+          }
         } catch (err) {
           if (err?.cancelled || runAbort.signal.aborted) {
             card.status = 'cancelled';
@@ -1294,41 +1380,52 @@ export function openArtistLab({
   }
 
   function openCardViewer(round, card, fromEl) {
-    const doneCards = (round.cards || []).filter(c => c.status === 'done' && c.photoId && urls.has(c.photoId));
+    const doneCards = (round.cards || []).filter(c => c.status === 'done' && c.photoId && (fullUrls.has(c.photoId) || thumbUrls.has(c.photoId)));
     const startIdx = Math.max(0, doneCards.findIndex(c => c.id === card.id));
-    if (!doneCards.length) return;
-    openImageViewer({
+    if (!doneCards.length || disposed) return;
+    let viewer = null;
+    const upgradeFull = idx => {
+      const target = doneCards[idx];
+      if (!target?.photoId || fullUrls.has(target.photoId)) return;
+      ensureFullUrl(target.photoId).then(url => {
+        if (url && !disposed) viewer?.setSrc?.(idx, url);
+      });
+    };
+    viewer = openImageViewer({
       doc: ctx.doc,
       from: fromEl,
       gallery: {
         items: doneCards.map((c, idx) => ({
-          src: urls.get(c.photoId),
+          src: fullUrls.get(c.photoId) || thumbUrls.get(c.photoId),
           alt: `第 ${round.index} 轮 #${idx + 1}`,
           caption: c.text,
         })),
         index: startIdx,
+        onIndex: upgradeFull,
       },
       actions: [
         {
-          label: '喜欢 / 取消',
+          label: i => doneCards[i]?.liked ? '已喜欢' : '喜欢',
           run: i => {
             const target = doneCards[i];
-            if (!target) return;
+            if (!target) return false;
             target.liked = !target.liked;
             persist();
             paint();
             ctx.notify(target.liked ? '已选作下轮调配参考' : '已取消喜欢标记');
+            return false;
           },
         },
         {
-          label: '复制画师串',
+          label: '复制',
           run: async i => {
             const target = doneCards[i];
             if (target && await copyText(ctx, target.text)) ctx.notify('已复制画师串');
+            return false;
           },
         },
         {
-          label: '存为画风',
+          label: '存画风',
           run: i => {
             const target = doneCards[i];
             if (target) saveCardAsStyle(target);
@@ -1336,6 +1433,7 @@ export function openArtistLab({
         },
       ],
     });
+    upgradeFull(startIdx);
   }
 
   // ---------- Event Delegation ----------
@@ -1343,7 +1441,7 @@ export function openArtistLab({
     if (!e.target.closest('[data-action=al-help]')) return;
     ctx.dialog('画师炼丹怎么玩', `<div class="group pad">
       <p><b>1. 建画师库：</b>粘贴或导入名单（支持纯名字、artist: / artist 空格、单双冒号权重与 {{}} 语法），也可一键从已有画风提取，会自动过滤质量词；点每行分组胶囊或顶部分组条可随时整理分组。</p>
-      <p><b>2. 免费查证（0 Anlas）：</b>核对内置 8.3 万 Danbooru 画师词库；在「管理 → 词库设置」里可随时在线同步最新词库或导入本地 CSV，也可以手动把新画师「标为有效」。</p>
+      <p><b>2. 免费查证（0 Anlas）：</b>核对内置 12.6 万 Danbooru 画师词库（含 2.3 万官方别名重定向），保留下划线方便直接回 D 站核对；在「管理 → 词库设置」里可随时在线同步最新词库或导入本地 CSV，也可以手动把新画师「标为有效」。</p>
       <p><b>3. 随机试炼：</b>锁定同轮相同种子，固定测试画面，逐张出图对比不同组合的画风差异；开启「总权重平衡」可防止权重全高炸图。</p>
       <p><b>4. 选优调配：</b>给喜欢的图点星标，选「融合重组」「微调权重」或「换入新画师」继续调配下一轮；满意后点「存画风」连效果图一起保存。</p>
     </div>`, {over: true});
@@ -1519,6 +1617,13 @@ export function openArtistLab({
       return;
     }
 
+    const copyNameBtn = e.target.closest('[data-al-copy-name]');
+    if (copyNameBtn) {
+      const item = pool.find(a => a.key === copyNameBtn.dataset.alCopyName);
+      if (item && await copyText(ctx, item.name)) ctx.notify(`已复制 ${item.name}`);
+      return;
+    }
+
     const lockBtn = e.target.closest('[data-al-lock]');
     if (lockBtn) {
       const item = pool.find(a => a.key === lockBtn.dataset.alLock);
@@ -1547,6 +1652,7 @@ export function openArtistLab({
       if (item) {
         item.status = 'verified';
         item.canonical = item.name;
+        item.source = 'whitelist';
         item.candidates = [];
         if (!whitelist.includes(item.name)) {
           whitelist = [...whitelist, item.name];
@@ -1578,6 +1684,7 @@ export function openArtistLab({
           item.key = newKey;
           item.name = candName;
           item.canonical = candName;
+          item.source = 'danbooru';
           item.status = 'verified';
           item.count = candCount;
           item.candidates = [];
@@ -1621,7 +1728,7 @@ export function openArtistLab({
     const zoomBtn = e.target.closest('[data-al-zoom]');
     if (zoomBtn) {
       const hit = findCardById(zoomBtn.dataset.alZoom);
-      if (hit) openCardViewer(hit.round, hit.card, zoomBtn);
+      if (hit) await openCardViewer(hit.round, hit.card, zoomBtn);
       return;
     }
 
@@ -1696,7 +1803,7 @@ export function openArtistLab({
             const name = cleanArtistName(item.canonical);
             const key = artistKey(name);
             if (!merged.has(key)) {
-              merged.set(key, {...item, key, name, canonical: name, status: 'verified', candidates: []});
+              merged.set(key, {...item, key, name, canonical: name, source: 'danbooru', status: 'verified', candidates: []});
             }
             fixed++;
           } else if (!merged.has(item.key)) {
@@ -1779,7 +1886,8 @@ export function openArtistLab({
         break;
       case 'al-run-blind': await startRound('blind'); break;
       case 'al-run-stop':
-        stopRound();
+        runAbort?.abort();
+        api.cancelAllDraws?.();
         ctx.notify('正在停止剩余出图');
         break;
       case 'al-clear-likes':

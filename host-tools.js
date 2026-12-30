@@ -1,23 +1,67 @@
+import {createSelectionDraw} from './host-selection.js';
 // Compact menus on the tavern page; colors inherit the active tavern theme.
 // entry: whether the 楼层工具 button is shown on each reply (hidden() takes it away too, with the voice menu).
-export function createStoryTools({doc = document, hidden, entry = () => true, message, valid, wave, actions, notice}) {
- let menu = null, anchor = null, hold = null, suppress = null;
+export function createStoryTools({doc = document, hidden, selectionEnabled = () => true, collectEnabled = () => true, entry = () => true, message, valid, selectionMessage = message, selectionValid = valid, wave, actions, notice, narration = () => ({})}) {
+ let menu = null, anchor = null, hold = null, suppress = null, subBack = null;
  const win = doc.defaultView;
- function close() { menu?.remove(); menu = null; anchor = null; }
+ const CHEV_SVG = '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>';
+ // Floating text-selection actions (生图 / 收录) do not inject inline buttons into message DOM and each has its own
+ // independent toggle (draw.selectionDraw / general.selectionCollect), so hideStoryWaves must not hide 生图 behind 收录.
+ const selection=createSelectionDraw({doc,hidden:()=>false,drawEnabled:selectionEnabled,collectEnabled,message:selectionMessage,valid:selectionValid,scope:narration,draw:actions.drawSelection,collect:actions.collectSelection,notice});
+ function close() { menu?.remove(); menu = null; anchor = null; subBack = null; }
  function cancel() { if (hold) win.clearTimeout(hold.timer); hold = null; }
- function show(button, rows) {
-  close(); anchor = button;
-  menu = doc.createElement('div'); menu.className = 'myphone-context-menu'; menu.setAttribute('role', 'menu');
-  for (const [label, action] of rows) {
-   const item = doc.createElement('button'); item.type = 'button'; item.textContent = label; item.setAttribute('role', 'menuitem');
-   item.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); close(); Promise.resolve().then(action).catch(error => notice(error.message)); });
-   menu.append(item);
+ function makeItem(label, action, opts = {}) {
+  const item = doc.createElement('button');
+  item.type = 'button';
+  if (opts.sub) {
+   const left = doc.createElement('span'); left.className = 'myphone-menu-style-k'; left.textContent = label;
+   const right = doc.createElement('span'); right.className = 'myphone-menu-style-v';
+   const name = doc.createElement('span'); name.textContent = opts.sub;
+   right.append(name);
+   right.insertAdjacentHTML('beforeend', CHEV_SVG);
+   item.append(left, right);
+   item.setAttribute('aria-label', `${label}：${opts.sub}`);
+  } else {
+   item.textContent = label;
   }
-  doc.body.append(menu);
+  item.setAttribute('role', 'menuitem');
+  if (opts.wide) item.classList.add('myphone-menu-wide');
+  if (opts.primary) item.classList.add('myphone-menu-primary');
+  if (opts.className) item.classList.add(opts.className);
+  if (opts.dataset) Object.assign(item.dataset, opts.dataset);
+  item.addEventListener('click', event => {
+   event.preventDefault(); event.stopPropagation();
+   if (!opts.keepOpen) close();
+   Promise.resolve().then(action).catch(error => notice(error.message));
+  });
+  return item;
+ }
+ function place(button) {
+  if (!menu.isConnected) doc.body.append(menu);
   const rect = button.getBoundingClientRect(), box = menu.getBoundingClientRect();
   const width = win.innerWidth, height = win.innerHeight;
   menu.style.left = Math.max(8, Math.min(rect.left, width - box.width - 8)) + 'px';
   menu.style.top = Math.max(8, Math.min(rect.bottom + 6, height - box.height - 8)) + 'px';
+ }
+ function show(button, rows) {
+  close(); anchor = button;
+  menu = doc.createElement('div'); menu.className = 'myphone-context-menu'; menu.setAttribute('role', 'menu');
+  for (const [label, action, opts] of rows) menu.append(makeItem(label, action, opts));
+  place(button);
+ }
+ function showGroups(button, groups) {
+  close(); anchor = button;
+  menu = doc.createElement('div'); menu.className = 'myphone-context-menu myphone-menu-grouped'; menu.setAttribute('role', 'menu');
+  for (const {title, rows} of groups) {
+   if (!rows.length) continue;
+   const sec = doc.createElement('div'); sec.className = 'myphone-menu-section'; sec.setAttribute('role', 'group'); sec.setAttribute('aria-label', title);
+   const head = doc.createElement('div'); head.className = 'myphone-menu-heading'; head.textContent = title; sec.append(head);
+   const grid = doc.createElement('div'); grid.className = 'myphone-menu-grid';
+   for (const [label, action, opts] of rows) grid.append(makeItem(label, action, opts));
+   sec.append(grid);
+   menu.append(sec);
+  }
+  place(button);
  }
  function scope(button) {
   const mes = button.closest('#chat .mes[mesid]');
@@ -28,8 +72,71 @@ export function createStoryTools({doc = document, hidden, entry = () => true, me
  function voiceMenu(button) {
   const snap = scope(button), line = snap && wave(button, snap);
   if (!line || hidden()) return false;
-  show(button, [['下载', checked(snap, () => actions.download(line))], ['收藏', checked(snap, () => actions.favorite(line))]]);
+  show(button, [['下载', checked(snap, () => actions.download(line))], ['收藏', checked(snap, () => actions.favorite(line))], ['重新配音', checked(snap, () => actions.retake(line, snap, button))]]);
   return true;
+ }
+ function openFloorMenu(button, snap) {
+  // Single-level categorized popover: zero submenu clicks, cleanly split into 画面与演出 and 语音与朗读.
+  const selected = selectionEnabled() && selection.forMessage(snap.id);
+  const voiceOn = actions.canVoice?.(), resume = voiceOn ? actions.resumeAt?.(snap.id) : undefined;
+  const draw = actions.drawState?.();
+  const canPickStyle = (draw?.styles?.length || 0) >= 2 && typeof actions.pickStyle === 'function';
+  const styleName = canPickStyle ? (draw.randomStyle === true ? '每次随机' : (actions.activeStyleName?.() || draw.styles.find(s => s.id === ((draw.engine === 'nai' ? '' : draw[draw.engine]?.style) || draw.activeStyle))?.name || draw.styles[0]?.name || '')) : '';
+  const playRow = actions.playing?.(snap.id)
+   ? ['停止播放', () => actions.stop(), {wide: true, primary: true}]
+   : [resume === undefined ? '整楼播放' : resume < 0 ? '继续播放' : `从第 ${resume + 1} 句继续`, checked(snap, () => actions.play(snap.id)), {wide: true, primary: true}];
+  showGroups(button, [
+   {title: '画面与演出', rows: [
+    ...(selected ? [['给选中文字生图', () => selection.activate(selected), {wide: true}]] : []),
+    [actions.drawLabel?.() || '给这层楼生图', checked(snap, () => actions.draw(snap.id))],
+    ['从这层看视觉小说', checked(snap, () => actions.vn(snap.id))],
+    ...(canPickStyle ? [['画风', () => openStyleSubmenu(button, snap), {wide: true, keepOpen: true, sub: styleName, className: 'myphone-menu-style-row', dataset: {myphoneStyleTrigger: ''}}]] : []),
+   ]},
+   {title: '语音与朗读', rows: [
+    ...(voiceOn ? [
+     [actions.voiceLabel?.(snap.id) || '整楼生成语音', checked(snap, () => actions.generateVoice(snap.id))],
+     ['重新标注台词', checked(snap, () => actions.voice(snap.id))],
+    ] : []),
+    ['台词小窗', checked(snap, () => actions.dialogue(snap.id)), voiceOn ? {wide: true} : {}],
+    playRow,
+   ]},
+  ]);
+ }
+ async function openStyleSubmenu(button, snap) {
+  const currentMenu = menu;
+  const {buildStylePicker} = await import('./host-style-picker.js');
+  if (!currentMenu || menu !== currentMenu || anchor !== button) return;
+  const back = () => {
+   if (anchor !== button) return;
+   openFloorMenu(button, snap);
+   menu?.querySelector('[data-myphone-style-trigger]')?.focus?.({preventScroll: true});
+  };
+  const picker = buildStylePicker({
+   doc,
+   theme: 'menu',
+   getDraw: () => actions.drawState?.(),
+   onPick: async style => {
+    await actions.pickStyle(style.id, {random: false});
+    if (anchor === button && menu === currentMenu) openFloorMenu(button, snap);
+    return false;
+   },
+   onRoll: async style => {
+    await actions.pickStyle(style.id, {random: false, rolled: true});
+    if (anchor === button && menu === currentMenu) openFloorMenu(button, snap);
+    return false;
+   },
+   ...(typeof actions.toggleRandomStyle === 'function' ? {
+    onToggleRandom: async on => {
+     await actions.toggleRandomStyle(on);
+     return true;
+    },
+   } : {}),
+   onBack: back,
+  });
+  subBack = back;
+  menu.replaceChildren(picker.el);
+  place(button);
+  picker.focus();
  }
  function click(event) {
   if (suppress && Date.now() < suppress.until && suppress.button.contains(event.target)) { event.preventDefault(); event.stopImmediatePropagation(); suppress = null; return; }
@@ -38,7 +145,7 @@ export function createStoryTools({doc = document, hidden, entry = () => true, me
   event.preventDefault(); event.stopImmediatePropagation();
   if (anchor === button) return close();
   const snap = scope(button); if (!snap || hidden()) return;
-  show(button, [['给这层楼生图', checked(snap, () => actions.draw(snap.id))], ['从这层看视觉小说', checked(snap, () => actions.vn(snap.id))], ['台词小窗', checked(snap, () => actions.dialogue(snap.id))], actions.playing?.(snap.id) ? ['停止播放', () => actions.stop()] : ['整条播放', checked(snap, () => actions.play(snap.id))]]);
+  openFloorMenu(button, snap);
  }
  function down(event) {
   cancel(); suppress = null; if (event.button !== 0 || hidden()) return;
@@ -50,14 +157,24 @@ export function createStoryTools({doc = document, hidden, entry = () => true, me
  function context(event) { const button = event.target.closest?.('#chat [data-myphone-action="line"]'); if (button && voiceMenu(button)) { cancel(); suppress = {button, until: Date.now() + 1500}; event.preventDefault(); } }
  function key(event) {
   if (!menu) return;
-  if (event.key === 'Escape') { const previous = anchor; close(); previous?.focus(); event.preventDefault(); }
-  else if (['ArrowDown', 'ArrowUp'].includes(event.key)) { const items = [...menu.querySelectorAll('button')], i = items.indexOf(doc.activeElement); items[(i + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus(); event.preventDefault(); }
+  if (event.key === 'Escape') {
+   event.preventDefault(); event.stopPropagation();
+   if (subBack) { const fn = subBack; subBack = null; fn(); return; }
+   const previous = anchor; close(); previous?.focus();
+   return;
+  }
+  if (event.target?.closest?.('input,textarea,select,[contenteditable]')) return;
+  if (['ArrowDown', 'ArrowUp'].includes(event.key)) { const items = [...menu.querySelectorAll('button')], i = items.indexOf(doc.activeElement); items[i < 0 ? (event.key === 'ArrowDown' ? 0 : items.length - 1) : (i + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]?.focus(); event.preventDefault(); }
  }
  const listeners = [['click', click], ['pointerdown', down], ['pointermove', move], ['pointerup', cancel], ['pointercancel', cancel], ['contextmenu', context], ['keydown', key]];
  for (const [type, fn] of listeners) doc.addEventListener(type, fn, true);
- function buttons() {
+ function buttons(only = null) {
+  selection.refresh();
   if (hidden() || !entry()) close();
-  for (const mes of doc.querySelectorAll('#chat .mes[mesid]')) {
+  const nodes = only
+   ? [...only].map(id => doc.querySelector(`#chat .mes[mesid="${id}"]`)).filter(Boolean)
+   : doc.querySelectorAll('#chat .mes[mesid]');
+  for (const mes of nodes) {
    const old = mes.querySelector('[data-myphone-tools]');
    if (hidden() || !entry() || !message(Number(mes.getAttribute('mesid')))) { old?.remove(); continue; }
    if (old) continue;
@@ -66,5 +183,5 @@ export function createStoryTools({doc = document, hidden, entry = () => true, me
    button.title = '小手机工具'; button.setAttribute('aria-label', '小手机工具'); button.setAttribute('aria-haspopup', 'menu'); bar.prepend(button);
   }
  }
- return {buttons, close, dispose() { cancel(); close(); for (const [type, fn] of listeners) doc.removeEventListener(type, fn, true); doc.querySelectorAll('[data-myphone-tools]').forEach(el => el.remove()); }};
+ return {buttons, close, dispose() { selection.dispose(); cancel(); close(); for (const [type, fn] of listeners) doc.removeEventListener(type, fn, true); doc.querySelectorAll('[data-myphone-tools]').forEach(el => el.remove()); }};
 }

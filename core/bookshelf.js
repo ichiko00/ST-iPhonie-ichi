@@ -1,7 +1,69 @@
 import {archiveBuffer} from './archive-io.js';
-// Local EPUB/TXT reading. Archive entries are opened on demand, never retained by the ZIP directory.
+// Local book reading. Archive entries are opened on demand, never retained by the ZIP directory.
 import {readZipBlob} from './model-files.js';
 import {AppStore} from './app-store.js';
+
+const bookExtensions = ['.epub', '.txt', '.md', '.markdown', '.cbz'];
+export const bookFileAccept = [...bookExtensions, '.zip'].join(',');
+const fileExtension = name => /\.[^.\/]+$/.exec(name.toLowerCase())?.[0] || '';
+const bookTitle = name => name.slice(0, name.length - fileExtension(name).length);
+const visibleEntry = path => path.split('/').every(part => part && !part.startsWith('.') && part !== '__MACOSX');
+
+const LEADING_TAG_RE = /^(?:\s*(?:\[[^\]\n]{1,28}\]|【[^】\n]{1,28}】|\((?:[^()\n]{0,16}(?:完结|番外|全本|精校|校对|无删|未删|合集|整理|txt|epub|nph|np|1v1|bg|bl|gl|he|be|po|高h|肉|甜文|爽文|年下|年上|快穿|穿书|系统|重生|修仙|同人)[^()\n]{0,16})\)|（(?:[^（）\n]{0,16}(?:完结|番外|全本|精校|校对|无删|未删|合集|整理|txt|epub|nph|np|1v1|bg|bl|gl|he|be|po|高h|肉|甜文|爽文|年下|年上|快穿|穿书|系统|重生|修仙|同人)[^（）\n]{0,16})）)[\s_\-—–·:：]*)+/i;
+const TRAILING_TAG_RE = /[\s_\-—–·]*(?:\[(?:[^\]\n]{0,20}(?:完结|番外|全本|精校|校对|无删|未删|txt|epub|下载|nph|np|1v1|bg|bl|gl|he|be|po)[^\]\n]{0,20})\]|【(?:[^】\n]{0,20}(?:完结|番外|全本|精校|校对|无删|未删|txt|epub|下载|nph|np|1v1|bg|bl|gl|he|be|po)[^】\n]{0,20})】|\((?:[^()\n]{0,20}(?:完结|番外|全本|精校|校对|无删|未删|txt|epub|下载|nph|np|1v1|bg|bl|gl|he|be|po)[^()\n]{0,20})\)|（(?:[^（）\n]{0,20}(?:完结|番外|全本|精校|校对|无删|未删|txt|epub|下载|nph|np|1v1|bg|bl|gl|he|be|po)[^（）\n]{0,20})）)+\s*$/i;
+
+/**
+ * Strips common web-novel filename noise like `[完结229+番外] 《书名》 作者：某某` while keeping genuine short titles intact.
+ * Returns `{ title, author }` so rename & batch cleanup can also populate empty author metadata.
+ */
+export function cleanBookTitleMeta(raw) {
+  const original = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!original) return { title: '', author: '' };
+  let work = original.replace(/\.(?:txt|epub|md|markdown|cbz|zip)$/i, '').trim();
+  let author = '';
+
+  // Remove leading bracketed tags such as [完结356+番外] / 【精校】
+  const withoutLead = work.replace(LEADING_TAG_RE, '').trim();
+  if (withoutLead.length >= 2) work = withoutLead;
+
+  // Strip trailing status tags before author extraction (e.g. `书名 作者：晚风 (精校版)`)
+  const withoutTailFirst = work.replace(TRAILING_TAG_RE, '').trim();
+  if (withoutTailFirst.length >= 2) work = withoutTailFirst;
+
+  // Extract explicit author suffix (`作者：xxx` / `by xxx`)
+  const authorMatch = work.match(/[\s_\-—–·|（(]*(?:作者\s*[:：]\s*|by\s+)([^)）\]】/\\|]{1,30})[)）\]】]?\s*$/i);
+  if (authorMatch) {
+    const candidate = work.slice(0, authorMatch.index).trim();
+    if (candidate.length >= 2) {
+      author = authorMatch[1].trim();
+      work = candidate;
+    }
+  }
+
+  // Unwrap outer book quotes 《书名》 if wrapping the whole remaining title
+  const quoted = work.match(/^《([^》]{2,80})》(.*)$/);
+  if (quoted) {
+    const tail = quoted[2].replace(TRAILING_TAG_RE, '').trim();
+    work = tail && tail.length <= 16 ? `${quoted[1].trim()} ${tail}` : quoted[1].trim();
+  }
+
+  // Strip trailing status tags again in case author sat behind one
+  const withoutTail = work.replace(TRAILING_TAG_RE, '').trim();
+  if (withoutTail.length >= 2) work = withoutTail;
+
+  work = work.replace(/^[\s_\-—–·:：]+|[\s_\-—–·:：]+$/g, '').trim();
+  return { title: work.length >= 2 ? work.slice(0, 120) : original.slice(0, 120), author: author.slice(0, 60) };
+}
+
+export const cleanBookTitle = raw => cleanBookTitleMeta(raw).title;
+
+/** Spine label shown on vertical spines: skips leading `[完结...]` / `【...】` tags and trailing noise so the real title is visible immediately. */
+export function spineDisplayTitle(raw) {
+  const original = String(raw || '').trim();
+  if (!original) return '';
+  const cleaned = cleanBookTitleMeta(original).title;
+  return cleaned.length >= 2 ? cleaned : original;
+}
 
 export const readerDefaults = {size: 19, line: 1.9, margin: 24, font: 'serif', theme: 'auto', mode: 'pages', rtl: false, annotations: true, effect: 'page'};
 /** 翻页效果 (0.9.52): 仿真翻页 / 平滑滑动 / 无。 */
@@ -65,13 +127,58 @@ const bookStep = async (name, step, run) => { try {return await run();} catch (e
 export async function openBook(blob, name, Parser = globalThis.DOMParser) {
   return bookStep(name, '打开电子书', () => openBookData(blob, name, Parser));
 }
+async function openMarkdown(blob, name, Parser) {
+  // Reuse the bundled local Markdown renderer. Links and raw markup remain inert.
+  const {assistantMarkdown} = await import('../ui/assistant-markdown.js');
+  const source = decodeBook(await archiveBuffer(blob));
+  const body = new Parser().parseFromString(assistantMarkdown(source), 'text/html').body;
+  const chapters = [];
+  let current, length = 0;
+  for (const node of body.children) {
+    const heading = /^H[12]$/.test(node.tagName);
+    if (!current || heading || length >= 16000) {
+      current = {title: heading ? node.textContent : current?.title || '正文', blocks: []};
+      chapters.push(current);
+      length = 0;
+    }
+    current.blocks.push(node);
+    length += node.textContent.length;
+  }
+  if (!chapters.length) throw Error('Markdown 文件没有可阅读的正文');
+  return {
+    title: body.querySelector('h1')?.textContent.trim() || bookTitle(name), author: '', type: 'novel',
+    estimatedPages: Math.max(1, Math.ceil(body.textContent.length / 500)), chapters: chapters.map(c => ({title: c.title})),
+    chapter: async i => ({html: chapters[i].blocks.map(n => n.outerHTML).join(''), text: chapters[i].blocks.map(n => n.textContent).join('\n'), images: []}),
+    image: async () => null
+  };
+}
+function archivedImage(files, name, path) {
+  return bookStep(name, `读取书内图片「${path}」`, async () => {
+    if (!raster(path) || !files.has(path)) return null;
+    const blob = await files.get(path).blob();
+    const type = fileExtension(path).slice(1).replace(/^jpg$/, 'jpeg');
+    return blob.slice(0, blob.size, 'image/' + type);
+  });
+}
 async function openBookData(blob, name, Parser) {
-  if (/\.txt$/i.test(name)) {
+  const ext = fileExtension(name);
+  if (ext === '.md' || ext === '.markdown') return openMarkdown(blob, name, Parser);
+  if (ext === '.txt') {
     const chapters = txtChapters(decodeBook(await archiveBuffer(blob)));
-    return {title: name.replace(/\.txt$/i, ''), author: '', type: 'novel', chapters: chapters.map(c => ({title: c.title})),
+    return {title: name.replace(/\.txt$/i, ''), author: '', type: 'novel', estimatedPages: Math.max(1, Math.ceil(chapters.reduce((sum,c) => sum + c.text.length, 0) / 500)), chapters: chapters.map(c => ({title: c.title})),
       chapter: async i => ({html: chapters[i].text.split('\n').map(t => `<p>${escape(t) || '<br>'}</p>`).join(''), text: chapters[i].text, images: []}), image: async () => null};
   }
   const files = await readZipBlob(blob, {cache: false, verify: true});
+  const image = path => archivedImage(files, name, path);
+  if (ext === '.cbz' || ext === '.zip') {
+    const pages = [...files.keys()].filter(path => visibleEntry(path) && raster(path)).sort(naturalCompare);
+    if (!pages.length) throw Error('漫画压缩包里没有支持的图片');
+    return {
+      title: bookTitle(name), author: '', type: 'comic', cover: pages[0], image, estimatedPages: pages.length,
+      chapters: pages.map((path, i) => ({title: path.split('/').pop(), source: i, image: path})),
+      chapter: async i => ({html: `<img data-book-image="${escape(pages[i])}" alt="漫画页">`, text: '', images: [pages[i]]})
+    };
+  }
   const read = path => bookStep(name, `读取书内文件「${path}」`, async () => { const f = files.get(path); if (!f || f.size > 16 * 1024 * 1024) throw Error('电子书章节缺失或过大'); return new TextDecoder().decode(await archiveBuffer(await f.blob())); });
   const container = xml(await read('META-INF/container.xml'), Parser), opfPath = nodes(container, 'rootfile')[0]?.getAttribute('full-path');
   const opf = xml(await read(opfPath), Parser), manifest = new Map(nodes(opf, 'item').map(n => [n.getAttribute('id'), {path: bookPath(opfPath, n.getAttribute('href')), properties: n.getAttribute('properties') || '', mime: n.getAttribute('media-type')} ]));
@@ -93,14 +200,29 @@ async function openBookData(blob, name, Parser) {
   const comic = fixed || sample.every(c => c.images.length > 0 && c.text.length < 100);
   const coverId = nodes(opf, 'meta').find(n => n.getAttribute('name') === 'cover')?.getAttribute('content');
   const cover = manifest.get(coverId)?.path || [...manifest.values()].find(n => n.properties.split(/\s+/).includes('cover-image'))?.path || (comic ? sample[0].images[0] : '');
-  const image = path => bookStep(name, `读取图片「${path}」`, async () => raster(path) && files.has(path) ? new Blob([await archiveBuffer(await files.get(path).blob())], {type: /\.png$/i.test(path) ? 'image/png' : /\.webp$/i.test(path) ? 'image/webp' : /\.gif$/i.test(path) ? 'image/gif' : /\.avif$/i.test(path) ? 'image/avif' : 'image/jpeg'}) : null);
-  return {title: nodes(opf, 'title')[0]?.textContent.trim() || name.replace(/\.epub$/i, ''), author: nodes(opf, 'creator').map(n => n.textContent.trim()).join('、'), type: comic ? 'comic' : 'novel', chapters, cover, chapter, image};
+  // Project the sampled visible text onto uncompressed spine documents only (exclude images, fonts and audio).
+  const spineBytes = chapters.reduce((sum,c) => sum + (files.get(c.path)?.size || 0), 0);
+  const sampleBytes = chapters.slice(0,sample.length).reduce((sum,c) => sum + (files.get(c.path)?.size || 0), 0);
+  const letters = sample.reduce((sum,c) => sum + c.text.length, 0);
+  const estimatedPages = comic ? Math.round(chapters.length * sample.reduce((sum,c) => sum + c.images.length, 0) / sample.length)
+    : Math.ceil(spineBytes * (letters ? letters / Math.max(1,sampleBytes) : .22) / 500);
+  return {title: nodes(opf, 'title')[0]?.textContent.trim() || name.replace(/\.epub$/i, ''), author: nodes(opf, 'creator').map(n => n.textContent.trim()).join('、'), type: comic ? 'comic' : 'novel', estimatedPages: Math.max(1,estimatedPages), chapters, cover, chapter, image};
 }
 export async function bookImports(files) {
   const out = [];
   for (const file of files) {
-    if (/\.(epub|txt)$/i.test(file.name)) out.push({name: file.name, open: async () => file});
-    else if (/\.zip$/i.test(file.name)) for (const [name, item] of await bookStep(file.name, '读取书籍压缩包', () => readZipBlob(file, {cache: false, verify: true}))) if (/\.(epub|txt)$/i.test(name)) out.push({name: name.split('/').pop(), open: item.blob});
+    const direct = {name: file.name, open: async () => file};
+    if (bookExtensions.includes(fileExtension(file.name))) out.push(direct);
+    else if (fileExtension(file.name) === '.zip') {
+      let entries;
+      try { entries = await bookStep(file.name, '读取书籍压缩包', () => readZipBlob(file, {cache: false, verify: true})); }
+      catch (error) { out.push({name: file.name, open: async () => { throw error; }}); continue; }
+      const paths = [...entries.keys()].filter(visibleEntry);
+      const books = paths.filter(path => bookExtensions.includes(fileExtension(path)));
+      if (books.length) {
+        for (const path of books) out.push({name: path.split('/').pop(), open: entries.get(path).blob});
+      } else if (paths.some(raster)) out.push(direct);
+    }
   }
   return out;
 }
@@ -112,7 +234,9 @@ export const naturalCompare = (a, b) => NATURAL ? NATURAL.compare(String(a), Str
  * '' when the name has no number at its end to take off.
  */
 export function seriesOf(name) {
-  const base = String(name || '').replace(/\.(epub|txt|zip)$/i, '').trim();
+  const value = String(name || '').trim();
+  const ext = fileExtension(value);
+  const base = ext === '.zip' || bookExtensions.includes(ext) ? bookTitle(value).trim() : value;
   const cut = base.replace(/[\s_\-—–·.]*[(（\[【]?\s*(?:第\s*[0-9０-９一二三四五六七八九十百零〇两]+\s*[卷册集话話部巻本期]|(?:vol(?:ume)?|v|#|no)\.?\s*[0-9０-９]+|[0-9０-９]+\s*[卷册集话話部巻]?)\s*[)）\]】]?\s*$/i, '').trim();
   return cut && cut !== base ? cut.replace(/[\s_\-—–·.]+$/, '') : '';
 }
@@ -185,22 +309,22 @@ const cleanText = (value, most) => String(value ?? '').replace(/\s+/g, ' ').trim
 export function normalizeHighlights(list) {
   const out = [], seen = new Set();
   for (const h of Array.isArray(list) ? list : []) {
-    const text = cleanText(h?.text, 600), chapter = Math.trunc(Number(h?.chapter)), para = Math.trunc(Number(h?.para));
+    const text = typeof h?.text === 'string' && Number.isInteger(h.start) ? h.text : cleanText(h?.text, 600), chapter = Math.trunc(Number(h?.chapter)), para = Math.trunc(Number(h?.para));
     if (!text || !Number.isFinite(chapter) || !Number.isFinite(para) || chapter < 0 || para < 0) continue;
-    const key = `${chapter}:${para}`;
+    const ranged = Number.isInteger(h.start) && Number.isInteger(h.end) && Number.isInteger(h.endPara);
+    const key = [chapter, para, ...(ranged ? [h.start,h.endPara,h.end] : [])].join(':');
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({id: String(h?.id || `h:${chapter}:${para}`), chapter, para, text, at: Number(h?.at) || Date.now()});
+    out.push({id: String(h?.id || `h:${key}`), chapter, para, ...(ranged ? {start:h.start,end:h.end,endPara:h.endPara} : {}), text, at: Number(h?.at) || Date.now()});
   }
   return out.slice(-HIGHLIGHT_MAX);
 }
 /** Adds a 书摘, or takes it off again when that paragraph is already picked — what the long-press menu does. */
-export function toggleHighlight(list, {chapter, para, text, at = Date.now()}) {
-  const rows = normalizeHighlights(list), body = cleanText(text, 600);
-  const at0 = rows.findIndex(h => h.chapter === Number(chapter) && h.para === Number(para));
-  if (at0 >= 0) { const copy = rows.slice(); copy.splice(at0, 1); return copy; }
-  if (!body) return rows;
-  return normalizeHighlights([...rows, {chapter, para, text: body, at}]);
+export function toggleHighlight(list, selection) {
+  const rows = normalizeHighlights(list), [entry] = normalizeHighlights([selection]);
+  if (!entry) return rows;
+  const found = rows.find(h => h.chapter === entry.chapter && h.para === entry.para && h.start === entry.start && h.endPara === entry.endPara && h.end === entry.end);
+  return found ? rows.filter(h => h !== found) : normalizeHighlights([...rows, entry]);
 }
 export const highlighted = (list, chapter, para) => normalizeHighlights(list).some(h => h.chapter === Number(chapter) && h.para === Number(para));
 
@@ -211,14 +335,14 @@ export function normalizeAnnotations(list) {
     const text = cleanText(n?.text, 200), chapter = Math.trunc(Number(n?.chapter));
     if (!text || !Number.isFinite(chapter) || chapter < 0) continue;
     const para = Math.max(0, Math.trunc(Number(n?.para)) || 0);
-    out.push({id: String(n?.id || crypto.randomUUID()), chapter, para, text, who: cleanText(n?.who, 40), at: Number(n?.at) || Date.now()});
+    out.push({id: String(n?.id || crypto.randomUUID()), chapter, para, ...(Number.isInteger(n.offset) ? {offset:n.offset} : {}), text, who: cleanText(n?.who, 40), at: Number(n?.at) || Date.now()});
   }
   return out.slice(-ANNOTATION_MAX);
 }
 export class BookshelfStore {
   constructor(scope, options = {}) {
-    this.meta = new AppStore(scope, {...options, database: 'st-iphonie-bookshelf-v1'});
-    this.files = new AppStore(scope, {...options, database: 'st-iphonie-bookshelf-files-v1'});
+    this.meta = new AppStore(scope, {...options, database: 'myphone-app-bookshelf-v1'});
+    this.files = new AppStore(scope, {...options, database: 'myphone-app-bookshelf-files-v1'});
   }
   list() { return this.meta.list('reading'); }
   get(id) { return this.meta.get(id); }
@@ -226,17 +350,44 @@ export class BookshelfStore {
   async add(data, blob, cover) {
     const id = 'reading:' + crypto.randomUUID(), at = Date.now();
     await this.files.put([{id, kind: 'reading-file', at, blob, cover}]);
-    const row = {...data, id, kind: 'reading', at, size: blob.size, position: readingPosition(), settings: {...readerDefaults}, bookmarks: [], annotations: [], turns: 0};
+    const row = {...data, id, kind: 'reading', at, updatedAt: at, size: blob.size, fileMime: blob.type || '', position: readingPosition(), settings: {...readerDefaults}, bookmarks: [], annotations: [], turns: 0};
     try { await this.meta.put([row]); } catch (e) { await this.files.remove(id); throw e; }
     return row;
   }
   async update(id, patch) {
     return this.meta.change(id, row => {
-      for (const key of ['companion','settings','bookmarks','annotations','turns','nextNote','daily','shelf','lastRead','chapters','stats','highlights']) if (key in patch) row[key] = structuredClone(patch[key]);
+      for (const key of ['estimatedPages','companion','settings','bookmarks','annotations','turns','nextNote','daily','shelf','lastRead','chapters','stats','highlights']) if (key in patch) row[key] = structuredClone(patch[key]);
+      if ('title' in patch) {
+        const nextTitle = cleanText(patch.title, 120);
+        if (nextTitle) row.title = nextTitle;
+      }
+      if ('author' in patch) {
+        row.author = cleanText(patch.author, 60);
+      }
+      if (patch.settingsPatch) row.settings = {...row.settings, ...structuredClone(patch.settingsPatch)};
+      if (patch.illustration?.photoId) {
+        const {version, ...pic} = structuredClone(patch.illustration);
+        const images = row.illustrations ||= [];
+        const previous = images.find(item => (item.id || item.photoId) === (pic.id || pic.photoId));
+        if (!previous && patch.requireIllustration) throw Error('这幅书摘插图已从书中移除');
+        const versions = previous?.versions || (previous ? [{photoId:previous.photoId}] : []);
+        if (!versions.some(v => v.photoId === pic.photoId)) versions.push({...version, photoId:pic.photoId});
+        if (previous) Object.assign(previous,pic,{versions});
+        else images.push({...pic,versions});
+      }
+      if (patch.pickIllustration) {
+        const {id,photoId} = patch.pickIllustration;
+        const pic = row.illustrations?.find(item => (item.id || item.photoId) === id);
+        if (pic?.versions?.some(v => v.photoId === photoId)) pic.photoId = photoId;
+      }
+      if (patch.removeIllustration && row.illustrations) {
+        row.illustrations = row.illustrations.filter(item => (item.id || item.photoId) !== patch.removeIllustration);
+      }
       if (patch.position) row.position = readingPosition(patch.position, row.chapters.length);
       if ('stats' in patch) row.stats = normalizeStats(row.stats);
       if ('highlights' in patch) row.highlights = normalizeHighlights(row.highlights);
       if ('annotations' in patch) row.annotations = normalizeAnnotations(row.annotations);
+      row.updatedAt = Date.now();
     });
   }
   /** 多选 (0.9.52): the same change on several books at once (a category, say). */

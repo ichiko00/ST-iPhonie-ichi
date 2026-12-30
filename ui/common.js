@@ -1,5 +1,6 @@
 import {icon, spark} from './icons.js';
 import {plainImage} from '../download.js';
+import {allocateBuiltinAvatar, builtinAvatarUrl} from '../core/builtin-avatars.js';
 
 export const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
 export const engines = {fish: 'Fish Audio', mini: 'MiniMax', eleven: 'ElevenLabs', mimo: '小米 MiMo', doubao: '豆包语音', custom: '自己的接口'};
@@ -17,16 +18,21 @@ export const field = (label, control, info = '') => `<div class="field"><span>${
 export const input = (key, value = '', type = 'text', attrs = '') => `<input data-field="${esc(key)}" aria-label="${esc(key)}" type="${type}" value="${esc(value)}" ${attrs}>`;
 export const select = (key, value, choices, attrs = '') => `<span class="select"><select data-field="${esc(key)}" aria-label="${esc(key)}" ${attrs}>${choices.map(([v, t, disabled]) => `<option value="${esc(v)}" ${String(value) === String(v) ? 'selected' : ''} ${disabled ? 'disabled' : ''}>${esc(t)}</option>`).join('')}</select></span>`;
 export const textArea = (key, value, attrs = '') => `<textarea data-field="${esc(key)}" aria-label="${esc(key)}" ${/\brows=/.test(attrs) ? '' : 'rows="5" '}${attrs}>${esc(value)}</textarea>`;
-export const toggle = (key, label, value, info = '') => `<div class="setting-row"><span class="switch-label">${esc(label)}${info ? help(info) : ''}</span><input class="switch" aria-label="${esc(label)}" type="checkbox" data-field="${esc(key)}" ${value ? 'checked' : ''}></div>`;
+export const toggle = (key, label, value, info = '', {disabled = false} = {}) => `<div class="setting-row"><span class="switch-label">${esc(label)}${info ? help(info) : ''}</span><input class="switch" aria-label="${esc(label)}" type="checkbox" data-field="${esc(key)}" ${value ? 'checked' : ''}${disabled ? ' disabled' : ''}></div>`;
 export const empty = (title, detail = '', art = 'music') => `<div class="empty">${icon(art)}<h2>${esc(title)}</h2>${detail ? `<p>${esc(detail)}</p>` : ''}</div>`;
 
 // Page title: small English eyebrow, a big title with a marker underline, and optional actions.
 export const heading = (title, actions = '', eyebrow = '') => `<header class="page-heading"><div>${eyebrow ? `<span class="eyebrow">${esc(eyebrow)}</span>` : ''}<h1><span>${esc(title)}</span>${spark()}</h1></div>${actions ? `<div class="heading-actions">${actions}</div>` : ''}</header>`;
 /** Copies text: the clipboard API where the page may use it, else the old selection copy (LAN http addresses). */
 export async function copyText(win, text) {
-  try { if (win.navigator.clipboard?.writeText) { await win.navigator.clipboard.writeText(text); return true; } } catch { /* tried the old way below */ }
-  const doc = win.document, box = doc.createElement('textarea');
-  box.value = text; box.setAttribute('readonly', ''); box.style.cssText = 'position:fixed;top:-1000px;opacity:0';
+  if (typeof win === 'string' && text && typeof text === 'object') [win, text] = [text, win];
+  const targetWin = win?.document ? win : (win?.win?.document ? win.win : globalThis.window);
+  const str = String(text ?? '');
+  try { if (targetWin?.navigator?.clipboard?.writeText) { await targetWin.navigator.clipboard.writeText(str); return true; } } catch { /* tried the old way below */ }
+  const doc = targetWin?.document;
+  if (!doc?.createElement || !doc.body) return false;
+  const box = doc.createElement('textarea');
+  box.value = str; box.setAttribute('readonly', ''); box.style.cssText = 'position:fixed;top:-1000px;opacity:0';
   doc.body.append(box); box.select();
   let done = false;
   try { done = doc.execCommand('copy'); } catch { done = false; }
@@ -38,10 +44,10 @@ export const groupTitle = (title, extra = '') => `<div class="group-title"><span
  * The 「⋯」 of a page: what is not used every time, as a sheet of rows. items: [{key, icon, label, note, danger}] (falsy
  * ones are left out). Resolves to the key tapped, or null when the sheet is closed.
  */
-export function menu(ctx, title, items) {
+export function menu(ctx, title, items, options) {
   return new Promise(resolve => {
     let picked = null;
-    const d = ctx.dialog(title, `<div class="pick-list">${items.filter(Boolean).map(x => `<button type="button" class="list-row${x.danger ? ' danger-row' : ''}" data-menu="${esc(x.key)}">${icon(x.icon || 'next')}<span><strong>${esc(x.label)}</strong>${x.note ? `<small>${esc(x.note)}</small>` : ''}</span></button>`).join('')}</div>`);
+    const d = ctx.dialog(title, `<div class="pick-list">${items.filter(Boolean).map(x => `<button type="button" class="list-row${x.danger ? ' danger-row' : ''}" data-menu="${esc(x.key)}">${icon(x.icon || 'next')}<span><strong>${esc(x.label)}</strong>${x.note ? `<small>${esc(x.note)}</small>` : ''}</span></button>`).join('')}</div>`, options);
     d.onClose(() => resolve(picked));
     d.body.addEventListener('click', e => { const key = e.target.closest('[data-menu]')?.dataset.menu; if (key) { picked = key; d.close(key); } });
   });
@@ -50,28 +56,123 @@ export function menu(ctx, title, items) {
 // A skewed name plate; engine colour comes from the nearest data-engine ancestor.
 export const plate = (text, attrs = '') => `<span class="plate" ${attrs}><span>${esc(text)}</span></span>`;
 // Pictures for avatars, by name ('me' for the user): filled by the phone from the user's choices and the tavern's own
-// avatars (ui/phone.js refreshAvatars). A name without one shows its first letter.
+// avatars (ui/phone.js refreshAvatars). When no explicit picture exists and built-in default avatars are on, a sticky
+// non-repeating universal avatar is allocated per chat environment; otherwise the first letter is shown.
 const avatarPictures = new Map();
+const avatarBuiltinState = {enabled: true, envKey: 'default', textOnly: new Set(), reservedIds: new Set()};
+const AVATAR_PLACEHOLDERS = new Set(['?', '…', '...', '听', 'TA']);
 export function setAvatarPictures(map) { avatarPictures.clear(); for (const [k, v] of Object.entries(map || {})) if (v) avatarPictures.set(k, v); }
+export function setAvatarBuiltinConfig({enabled = true, envKey = 'default', textOnly = [], reservedIds = []} = {}) {
+  avatarBuiltinState.enabled = enabled !== false;
+  avatarBuiltinState.envKey = String(envKey || 'default').trim() || 'default';
+  avatarBuiltinState.textOnly = new Set(Array.isArray(textOnly) ? textOnly.filter(Boolean) : []);
+  avatarBuiltinState.reservedIds = new Set(Array.isArray(reservedIds) ? reservedIds.filter(Boolean) : []);
+}
 export const avatarPicture = key => avatarPictures.get(key) || '';
-export const avatar = (name, engine = 'none', size = 48, key = name) => {
-  const picture = avatarPictures.get(key), letter = esc(String(name || '?').trim().slice(0, 1) || '?');
+export function resolveAvatarPicture(key, {kind = 'person', name = '', hint = ''} = {}) {
+  const explicit = avatarPictures.get(key);
+  if (explicit) return explicit;
+  if (!avatarBuiltinState.enabled) return '';
+  if (avatarBuiltinState.textOnly.has(key)) return '';
+  const slot = String(key || name || '').trim();
+  if (!slot || AVATAR_PLACEHOLDERS.has(slot)) return '';
+  const id = allocateBuiltinAvatar(slot, {
+    kind,
+    name: String(name || slot).trim(),
+    hint,
+    envKey: avatarBuiltinState.envKey,
+    reservedIds: avatarBuiltinState.reservedIds,
+  });
+  return id ? builtinAvatarUrl(id) : '';
+}
+export const avatar = (name, engine = 'none', size = 48, key = name, options = null) => {
+  const picture = resolveAvatarPicture(key, options ? {kind: options.kind || 'person', name, hint: options.hint || ''} : {kind: 'person', name});
+  const letter = esc(String(name || '?').trim().slice(0, 1) || '?');
   return `<span class="avatar${engine === 'none' ? ' none' : ''}${picture ? ' pic' : ''}" data-engine="${engine}" style="--s:${size}px">${picture ? `<img src="${esc(picture)}" alt="" loading="lazy" decoding="async" draggable="false">` : letter}</span>`;
 };
 
 /** Rows that keep who they are when a page is drawn again: they glide to their new places (FLIP), new ones fade in. */
-const KEYED = '.sw-row[data-swipe],.conv[data-conv],.list-row[data-id],.list-row[data-name],.moment[data-id],.forum-card[data-id],[data-flip]';
+const KEYED = '.sw-row[data-swipe],.conv[data-conv]:not(.sw-row .conv),.list-row[data-id],.list-row[data-name],.moment[data-id],.forum-card[data-id],[data-flip]';
 const keyOf = el => el.dataset.swipe || el.dataset.conv || el.dataset.flip || (el.dataset.id ? el.className.split(' ')[0] + ':' + el.dataset.id : 'name:' + el.dataset.name);
 const titleOf = root => root.querySelector('.page-heading h1')?.textContent || '';
 /** A tap on something that goes back (the phone's back, a 返回 of the app's own) makes the next page come from the left. */
 const BACKWARD = '[data-action$=back],[data-action^=back],[aria-label^="返回"],.nav-back';
+
+const scrollSignature = el => `${el.tagName}|${el.getAttribute('role') || ''}|${el.getAttribute('aria-label') || ''}|${typeof el.className === 'string' ? el.className : ''}`;
+const FAST_SCROLL_SKIP_MS = 140;
+
+const HSCROLL_CANDIDATES = '.filter-row,.segmented,.tool-pages,.home-pages,.deco-row,.music-shelves,.bs-chips,.canvas-side,.story-tabs,.jn-tabs,.wd-tabs,.gen-tabs,.sd-tabs,.vibe-groups,[role="tablist"],[role="group"],[data-hscroll]';
+
+/** Snapshots vertical + horizontal scroll positions (and open <details>) inside a container before an innerHTML redraw. */
+export function captureScroll(container) {
+  const inner = new Map(), hScroll = new Map();
+  for (const el of container.querySelectorAll('[data-keep-scroll]')) {
+    inner.set(el.dataset.keepScroll, {top: el.scrollTop, left: el.scrollLeft});
+  }
+  const byTag = new Map();
+  for (const el of container.querySelectorAll(HSCROLL_CANDIDATES)) {
+    if (!el.scrollLeft || el.hasAttribute('data-keep-scroll') || el.matches('input,textarea')) continue;
+    const sig = scrollSignature(el);
+    let list = byTag.get(sig);
+    if (!list) {
+      list = [...container.querySelectorAll(HSCROLL_CANDIDATES)].filter(x => !x.hasAttribute('data-keep-scroll') && !x.matches('input,textarea') && scrollSignature(x) === sig);
+      byTag.set(sig, list);
+    }
+    const idx = list.indexOf(el);
+    if (idx >= 0) hScroll.set(`${sig}#${idx}`, el.scrollLeft);
+  }
+  return {
+    top: container.scrollTop,
+    opened: [...container.querySelectorAll('details[open]')].map(el => el.dataset.group),
+    inner,
+    hScroll,
+  };
+}
+
+/** Restores scroll positions captured by captureScroll without triggering a spurious fast-scroll popup. */
+export function restoreScroll(container, saved, {restoreTop = true, restoreDetails = true} = {}) {
+  const skipUntil = String(Date.now() + FAST_SCROLL_SKIP_MS);
+  if (saved) {
+    if (restoreDetails) {
+      for (const el of container.querySelectorAll('details')) if (saved.opened?.includes(el.dataset.group)) el.open = true;
+    }
+    for (const el of container.querySelectorAll('[data-keep-scroll]')) {
+      const pos = saved.inner?.get(el.dataset.keepScroll);
+      if (!pos) continue;
+      if (typeof pos === 'number') {
+        if (el.scrollTop !== pos) { el.dataset.fastScrollSkipUntil = skipUntil; el.scrollTop = pos; }
+      } else {
+        if (el.scrollTop !== pos.top) { el.dataset.fastScrollSkipUntil = skipUntil; el.scrollTop = pos.top; }
+        if (el.scrollLeft !== pos.left) el.scrollLeft = pos.left;
+      }
+    }
+    if (saved.hScroll?.size) {
+      const seen = new Map();
+      for (const el of container.querySelectorAll(HSCROLL_CANDIDATES)) {
+        if (el.hasAttribute('data-keep-scroll') || el.matches('input,textarea')) continue;
+        const sig = scrollSignature(el);
+        const idx = seen.get(sig) || 0;
+        seen.set(sig, idx + 1);
+        const left = saved.hScroll.get(`${sig}#${idx}`);
+        if (left !== undefined && el.scrollLeft !== left) el.scrollLeft = left;
+      }
+    }
+  }
+  if (restoreTop) {
+    const nextTop = saved?.top ?? 0;
+    if (container.scrollTop !== nextTop) {
+      container.dataset.fastScrollSkipUntil = skipUntil;
+      container.scrollTop = nextTop;
+    }
+  }
+}
 
 export function createView(ctx, name) {
   const root = ctx.doc.createElement('section');
   root.className = 'view';
   root.dataset.app = name;
   const controller = new ctx.win.AbortController();
-  const failed = error => { try { ctx.api.reportDiagnostic?.('应用 · ' + name, error); } catch {} ctx.notify(error.message, {error: true}); };
+  const failed = error => { try { ctx.api.reportDiagnostic?.('应用 · ' + name, error); } catch {} ctx.notify(error.message, {error: true, logged: true}); };
   let disposed = false, backAt = 0, drawnPath = [];
   const parentPositions = new Map();
   // ---------- motion between drawings of the page ----------
@@ -93,35 +194,35 @@ export function createView(ctx, name) {
     // The first drawing of an app comes in with its own entrance. A page with no title (聊天's list) is the same page if it still has rows it had.
     if (!title && ![...root.querySelectorAll(KEYED)].some(el => before.has(keyOf(el)))) return;
     let moved = 0;
-    const fresh = [];
+    const fresh = [], glides = [];
+    // Every row is measured first, then the ones that moved are set going: an animation started between two
+    // measurements made the browser lay the page out again for each row (0.9.39; a page of 300 rows took 80 ms here).
     for (const el of root.querySelectorAll(KEYED)) {
       const was = before.get(keyOf(el));
       if (!was) { fresh.push(el); continue; }
-      const box = el.getBoundingClientRect(), dy = was.top - box.top;
-      if (Math.abs(dy) > 1 && moved++ < 60) el.animate([{transform: `translateY(${dy}px)`}, {transform: 'none'}], {duration: 420, easing: 'cubic-bezier(.2,1.15,.3,1)'});
+      const dy = was.top - el.getBoundingClientRect().top;
+      if (Math.abs(dy) > 1 && moved++ < 60) glides.push([el, dy]);
     }
+    for (const [el, dy] of glides) el.animate([{transform: `translateY(${dy}px)`}, {transform: 'none'}], {duration: 420, easing: 'cubic-bezier(.2,1.15,.3,1)'});
     // Rows that came (a new message, a song added): only a few, not a whole new list.
     if (fresh.length && fresh.length <= 6) fresh.forEach((el, i) => el.animate([{opacity: 0, transform: 'translateY(10px) scale(.98)'}, {opacity: 1, transform: 'none'}], {duration: 320, delay: i * 40, easing: 'cubic-bezier(.2,.9,.25,1)', fill: 'backwards'}));
   }
   const view = {
     root,
     back: null,
+    // Apps with subpages can supply the current path, from the list to its active child.
     pagePath: null,
     refresh() {},
     dispose() { disposed = true; controller.abort(); },
     get disposed() { return disposed; },
     // Replaces the view content while keeping scroll position, open <details> groups and the scroll of inner lists
     // marked data-keep-scroll.
-    draw(html) {
+    draw(html, restore) {
       const path = view.pagePath?.() ?? [];
       let shared = 0;
       while (shared < Math.min(path.length, drawnPath.length) && path[shared] === drawnPath[shared]) shared++;
       const samePage = shared === drawnPath.length && shared === path.length;
-      const position = {
-        top: root.scrollTop,
-        opened: [...root.querySelectorAll('details[open]')].map(el => el.dataset.group),
-        inner: new Map([...root.querySelectorAll('[data-keep-scroll]')].map(el => [el.dataset.keepScroll, el.scrollTop])),
-      };
+      const position = captureScroll(root);
       if (!samePage) {
         if (shared === drawnPath.length) parentPositions.set(shared, position);
         drawnPath = path;
@@ -132,13 +233,12 @@ export function createView(ctx, name) {
       // The box being typed in stays the one with the cursor (a field saved when left redraws the page).
       const focus = active?.dataset.field ? `[data-field="${active.dataset.field}"]` : active?.dataset.param ? `[data-param="${active.dataset.param}"]` : '';
       const before = motionOn() ? measure() : null, title = before ? titleOf(root) : '';
+      const wasEmpty = samePage && root.querySelector('.empty');
       root.innerHTML = html;
+      if (!wasEmpty) for (const empty of root.querySelectorAll('.empty')) empty.setAttribute('data-empty-enter', '');
+      restore?.(root);
       if (before) settleMotion(before, title);
-      if (saved) {
-        for (const el of root.querySelectorAll('details')) if (saved.opened.includes(el.dataset.group)) el.open = true;
-        for (const el of root.querySelectorAll('[data-keep-scroll]')) if (saved.inner.has(el.dataset.keepScroll)) el.scrollTop = saved.inner.get(el.dataset.keepScroll);
-      }
-      root.scrollTop = saved?.top ?? 0;
+      restoreScroll(root, saved);
       const again = focus && root.querySelector(focus);
       if (again && again !== doc.activeElement) { again.focus({preventScroll: true}); if (/^(text|url|search|password)$/.test(again.type) || again.tagName === 'TEXTAREA') try { again.setSelectionRange(again.value.length, again.value.length); } catch { /* not a text box */ } }
     },
@@ -156,7 +256,8 @@ export function createView(ctx, name) {
     async busy(el, task) {
       if (el.disabled) return;
       el.disabled = true;
-      try { return await task(); } finally { if (el.isConnected) el.disabled = false; }
+      el.setAttribute('aria-busy','true');
+      try { return await task(); } finally { el.disabled = false; el.removeAttribute('aria-busy'); }
     }
   };
   view.on('click', '[data-help]', el => ctx.help(el.dataset.help));

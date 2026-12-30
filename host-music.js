@@ -3,7 +3,8 @@
 // 说台词时调小 is on). What the user plays themselves is told to the phone chats (一起听) and shown on the island; the
 // story is never told what plays (it wrote the music into the story), only which songs played lately, so as not to
 // pick them again.
-import {parseBgm, bgmRule, musicPromptPlan, parseLyrics, lyricAt, matchScore, songKey, MUSIC_LIMITS} from './core/music.js';
+import {parseBgm, bgmRule, musicPromptPlan, parseLyrics, lyricAt, matchScore, songKey, MUSIC_LIMITS, heardTrack} from './core/music.js';
+import {isGoMusic} from './core/go-music.js';
 
 const RECENT_KEY = 'myphone.bgmRecent', PLAYED_KEY = 'myphone.bgmPlayed', DUCK = 0.3;
 const label = t => t ? (t.artist ? `${t.title} - ${t.artist}` : t.title) : '';
@@ -11,6 +12,8 @@ const hash = text => { let h = 0; for (const c of String(text)) h = (h * 31 + c.
 
 export function createMusicHost({context, settings, backend, notice = () => {}, doc = globalThis.document, AudioClass = globalThis.Audio, storage = globalThis.localStorage}) {
   const opts = () => settings()?.music || {};
+  const isGoTrack = t => t?.origin !== 'file' && isGoMusic(opts().sources?.find(s => s.id === t?.source));
+  const goStreamError = 'Go Music 已返回播放链接，但浏览器没能播放音频流。请检查 Go Music 服务和小手机之间的连接。';
   let audio = null, queue = [], index = -1, track = null, phase = 'idle', message = '', lyrics = [], ticket = 0, url = '', voiced = false, closed = false, lastEmit = 0;
   // which list plays (歌单, 正文点的歌, both): after a song the story picked, the music goes on with it; the order
   // songs were played in at random (上一首 goes back through it)
@@ -45,7 +48,7 @@ export function createMusicHost({context, settings, backend, notice = () => {}, 
       });
       audio.addEventListener('timeupdate', () => { const now = Date.now(); if (now - lastEmit > 900) emit(); });
       // While loading, start() hears of it (play() fails) and tries the other sources.
-      audio.addEventListener('error', () => { if (track && ['playing', 'paused'].includes(phase)) set('error', '这首歌放不出来（链接失效，或者是试听版）'); });
+      audio.addEventListener('error', () => { if (track && ['playing', 'paused'].includes(phase)) set('error', isGoTrack(track) ? goStreamError : '这首歌放不出来（链接失效，或者是试听版）'); });
       level();
     }
     return audio;
@@ -83,6 +86,7 @@ export function createMusicHost({context, settings, backend, notice = () => {}, 
       .sort((a, b) => b.n - a.n || (a.s.source === t.source) - (b.s.source === t.source)).map(x => x.s);
   }
   async function start(t) {
+    if (!t || typeof t !== 'object') throw Error('没有可以放的歌');
     const mine = ++ticket, el = element();
     if (!el) throw Error('这个浏览器不能放音乐');
     track = t; lyrics = parseLyrics(t.lyric || ''); set('loading', '正在找这首歌……');
@@ -91,9 +95,11 @@ export function createMusicHost({context, settings, backend, notice = () => {}, 
     const tried = new Set();
     let failure = null, spare = null;
     for (let round = 0; round < 6; round++) {
+      let hasLink = false;
       try {
         const got = await source(t);
         if (mine !== ticket || closed) { if (got.own) URL.revokeObjectURL(got.src); return; }
+        hasLink = true;
         if (url.startsWith('blob:')) URL.revokeObjectURL(url);
         url = got.src; el.src = url; level();
         await el.play();
@@ -103,7 +109,7 @@ export function createMusicHost({context, settings, backend, notice = () => {}, 
         if (mine !== ticket) return;
         if (error?.name === 'NotAllowedError') { set('paused', '浏览器要先点一下页面才能放声音，点播放就好'); return; }
         backend.reportDiagnostic?.('音乐播放尝试', {message: error.message, stack: error.stack, title: t.title, source: t.source}, 'warn');
-        failure ||= error;
+        failure ||= hasLink && isGoTrack(t) ? Error(goStreamError) : error;
         if (t.origin === 'file' || !t.source) break;
         if (t.source) tried.add(t.source + '|' + t.songId);
         spare ??= await others(t, tried);
@@ -122,11 +128,22 @@ export function createMusicHost({context, settings, backend, notice = () => {}, 
   /** Plays a list from one of its songs (the 歌单, search results); a single song is a list of one. which: the kind of
    *  list ('library', 'heard', 'mixed'), for the music to go on with after a song the story picks. */
   function playList(list, at = 0, which = '') {
-    queue = (Array.isArray(list) ? list : [list]).slice(0, MUSIC_LIMITS.songs).map(t => ({...t}));
+    const next = (Array.isArray(list) ? list : [list]).filter(t => t && typeof t === 'object').slice(0, MUSIC_LIMITS.songs).map(t => ({...t}));
+    if (!next.length) return Promise.reject(Error('没有可以放的歌'));
+    queue = next;
     index = Math.min(Math.max(0, at), queue.length - 1);
     shuffled = [index];
     if (which) from = which;
-    return start(queue[index]);
+    const picked = queue[index];
+    if (picked?.title && settings().music?.share !== false) {
+      backend.recordLifeEvent?.({
+        kind: 'music',
+        scope: 'public',
+        text: `在音乐里听《${String(picked.title).slice(0, 32)}》${picked.artist ? `（${String(picked.artist).slice(0, 18)}）` : ''}`,
+        dedupKey: `music:${picked.title}`,
+      });
+    }
+    return start(picked);
   }
   /** The songs of a kind of list as tracks: the 歌单 (all of it, or one the user made: 'playlist:…'), 正文点的歌, or
    *  both ('mixed', or 'playlist:…+heard'); each song once. */
@@ -143,7 +160,7 @@ export function createMusicHost({context, settings, backend, notice = () => {}, 
       const k = songKey(s);
       if (seen.has(k)) continue;
       seen.add(k);
-      out.push(s.kind === 'heard' ? {title: s.title, artist: s.artist, rowId: s.id, ...(s.lyric ? {lyric: s.lyric} : {}), ...(s.source && s.songId ? {origin: 'source', source: s.source, songId: s.songId} : {})} : s);
+      out.push(s.kind === 'heard' ? heardTrack(s) : s);
     }
     return out;
   }
@@ -215,12 +232,16 @@ export function createMusicHost({context, settings, backend, notice = () => {}, 
   }
   /** 视觉小说: the story reached a <bgm>; the song already playing goes on. */
   function stage(id, at) { const want = bgmOf(id)[at]; return want ? playBgm(want).catch(e => notice('背景音乐：' + e.message)) : undefined; }
-  /** The rule for the story request: the songs played lately, the background music playing now first (the list going
-   *  on after the story's song plays songs it did not pick). */
-  function promptPlan() {
+  /** Raw BGM rule text (used inline by promptPlan, or post-reply when bgmTagMode === 'separate' / manual bundle). */
+  function ruleText() {
     const user = context()?.name1 || '我', now = background(track) && ['playing', 'paused', 'loading'].includes(phase) ? label(track) : '';
     const told = now ? [now, ...recent.filter(x => x !== now)] : recent;
-    return musicPromptPlan(bgmRule(opts(), {prompts: settings()?.promptRules, recent: told, library, user}));
+    return bgmRule(opts(), {prompts: settings()?.promptRules, recent: told, library, user});
+  }
+  /** The rule for the story request: [] when BGM is off or deferred to post-reply separate request. */
+  function promptPlan() {
+    if (opts().bgmTagMode === 'separate') return [];
+    return musicPromptPlan(ruleText());
   }
 
   function status() {
@@ -230,7 +251,7 @@ export function createMusicHost({context, settings, backend, notice = () => {}, 
       lyric: at >= 0 ? lyrics[at].text : '', lyricIndex: at, lyrics: lyrics.map(l => ({at: l.at, text: l.text}))};
   }
   return {
-    playList, playFrom, next: () => next(1), prev: () => next(-1), toggle, stop, status, rendered, tap, stage, promptPlan, level,
+    playList, playFrom, next: () => next(1), prev: () => next(-1), toggle, stop, status, rendered, tap, stage, ruleText, promptPlan, level,
     /** 顺序播放, 随机播放 or 单曲循环 (kept in the settings). */
     setMode(mode) { backend.saveMusic?.({mode}); emit(); },
     play: t => playList([t], 0),

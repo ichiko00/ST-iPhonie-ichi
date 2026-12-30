@@ -1,11 +1,13 @@
+import {readStylePack} from './style-pack.js';
+import {storyDrawSource} from './draw.js';
 // The drawing settings of the backend (core/backend.js): ComfyUI workflows and their LoRAs, 绘图 settings, 画风
 // (with the NovelAI parameters each one keeps), 绘图预设, the prompt preview, the NovelAI subscription and what a
 // picture costs. Methods of TTSBackend, kept in a file of their own (installDrawSettings puts them on its prototype).
-import { DRAW_ENGINES, GPT_MAX_REFS, gptTakesRefs, normalizeGpt, gptBase, normalizeComfy, comfyUrl, checkWorkflow, workflowPlaceholders, COMFY_LIMITS, defaultWorkflow, COMFY_PARAM_KEYS, applyComfyWorkflow, comfyParams, comfySpecs, comfySavedList, comfySavedRead, comfyRecent, comfyUpload } from './image-engines.js';
+import { DRAW_ENGINES, GPT_MAX_REFS, gptTakesRefs, normalizeGpt, gptBase, resolveGptProtocol, normalizeComfy, comfyUrl, checkWorkflow, workflowPlaceholders, COMFY_LIMITS, defaultWorkflow, COMFY_PARAM_KEYS, applyComfyWorkflow, comfyParams, comfySpecs, comfySavedList, comfySavedRead, comfyRecent, comfyUpload } from './image-engines.js';
 import { readPictureWorkflow, parseWorkflow, uiToApi, uiNodeTypes, mapWorkflow, promptCandidates, promptWords, describeNodes, setNodeValues, switchNodesOff, findProblems, nodeTypes, modelKindOf } from './comfy-graph.js';
 import { activeLoraWorkflow, normalizeDisabledLoras, inspectLoras, editLoras, pickLoraSource } from './comfy-loras.js';
-import { relayUrl, guardParams, isFree, isV5, normalizeDrawParams, takesReference, REFERENCE_ANLAS } from './novelai.js';
-import { PRESET_REV as DRAW_PRESET_REV, drawPromptPlan, planRequest, validateDrawPreset, normalizeDraw, normalizeVibeSettings, normalizeChunks, tidyChunkGroups, normalizeLocks, normalizePositionGrid, normalizeMaskLook, styleParams } from './draw.js';
+import { relayUrl, guardParams, isFree, isV5, normalizeDrawParams, activeReferences, takesReference, MAX_REFERENCES, REFERENCE_ANLAS } from './novelai.js';
+import { PRESET_REV as DRAW_PRESET_REV, drawPromptPlan, planRequest, validateDrawPreset, normalizeDraw, normalizeVibeSettings, normalizeChunks, tidyChunkGroups, normalizeLocks, normalizePositionGrid, normalizeMaskLook, styleParams, assertStylePrompts, assertChunksLength, assertDrawPresetLength } from './draw.js';
 import { activeChatPreset } from './chat.js';
 import { VIBE_ANLAS } from './vibes.js';
 import { normalizeGrid } from './nai-grid.js';
@@ -77,10 +79,7 @@ class DrawSettings {
         row.workflow = editLoras(row.workflow, { updates: change.updates || [], enabled: change.enabled || {}, remove: change.remove, add });
         const off = new Set(row.disabledLoras || []);
         const managerIds = new Set(inspectLoras(row.workflow).nodes.filter(n => n.manager).map(n => n.id));
-        for (const [id, on] of Object.entries(change.enabled || {})) {
-            if (managerIds.has(id)) continue;
-            if (on) off.delete(id); else off.add(id);
-        }
+        for (const [id, on] of Object.entries(change.enabled || {})) { if (managerIds.has(id)) continue; if (on) off.delete(id); else off.add(id); }
         if (change.remove !== undefined) off.delete(String(change.remove));
         row.disabledLoras = normalizeDisabledLoras(row.workflow, [...off]);
         activeLoraWorkflow(row.workflow, row.disabledLoras);
@@ -231,13 +230,17 @@ class DrawSettings {
         if (!patch || typeof patch !== 'object' || Array.isArray(patch)) throw Error('绘图设置格式无效');
         const next = this.getState(), draw = next.draw;
         if ('queue' in patch) draw.queue = normalizeDraw({ queue: { ...draw.queue, ...clone(patch.queue) } }).queue;
-        if ('chunks' in patch) { draw.chunks = normalizeChunks(clone(patch.chunks)); tidyChunkGroups(draw); }
+        if ('chunks' in patch) { assertChunksLength(patch.chunks); draw.chunks = normalizeChunks(clone(patch.chunks)); tidyChunkGroups(draw); }
         if ('locks' in patch) draw.locks = normalizeLocks(patch.locks);
         if ('grid' in patch) draw.grid = normalizeGrid(clone(patch.grid));
         if ('positionGrid' in patch) draw.positionGrid = normalizePositionGrid(clone(patch.positionGrid));
         if ('maskLook' in patch) draw.maskLook = normalizeMaskLook({ ...draw.maskLook, ...clone(patch.maskLook) });
-        for (const key of ['enabled', 'auto', 'guard', 'fold', 'strip', 'stream', 'autoDownload']) if (key in patch) { if (typeof patch[key] !== 'boolean') throw Error('开关设置无效'); draw[key] = patch[key]; }
-        if ('mode' in patch) { if (!['separate', 'inline'].includes(patch.mode)) throw Error('配图方式无效'); draw.mode = patch.mode; }
+        for (const key of ['enabled', 'auto', 'guard', 'fold', 'strip', 'stream', 'autoDownload', 'selectionDraw', 'randomStyle', 'storyNaiRef', 'compatGallery']) if (key in patch) { if (typeof patch[key] !== 'boolean') throw Error('开关设置无效'); draw[key] = patch[key]; }
+        if ('storyPaidSource' in patch) {
+            if (patch.storyPaidSource !== '' && patch.storyPaidSource !== storyDrawSource(draw)) throw Error('绘图连接已变化，请重新确认');
+            draw.storyPaidSource = patch.storyPaidSource;
+        }
+        if ('mode' in patch) { if (!['separate', 'inline', 'manual'].includes(patch.mode)) throw Error('配图方式无效'); draw.mode = patch.mode; }
         if ('vibe' in patch) draw.vibe = normalizeVibeSettings({ ...draw.vibe, ...clone(patch.vibe || {}) });
         if ('relay' in patch) {
             const relay = patch.relay && typeof patch.relay === 'object' ? patch.relay : {};
@@ -251,6 +254,8 @@ class DrawSettings {
             if ('url' in g) g.url = gptBase(g.url);
             if ('model' in g && !/^[\w.:/-]{1,80}$/.test(String(g.model).trim())) throw Error('模型名称无效');
             draw.gpt = normalizeGpt({ ...draw.gpt, ...g });
+            const activeConn = draw.connections?.gpt?.presets?.find(p => p.id === draw.connections.gpt.active);
+            if (activeConn && 'protocol' in g) activeConn.protocol = draw.gpt.protocol;
         }
         if ('comfy' in patch) {
             const c = patch.comfy && typeof patch.comfy === 'object' ? clone(patch.comfy) : {};
@@ -288,9 +293,18 @@ class DrawSettings {
         this.save(next);
         return clone(this.settings.draw);
     }
+    importStylePack(data) {
+        const pack = readStylePack(data), next = this.getState();
+        const group = pack.grouped ? crypto.randomUUID() : '';
+        if (group) next.draw.styleGroups.push({id: group, name: pack.name, open: true});
+        for (const style of pack.styles) next.draw.styles.push({...style, id: crypto.randomUUID(), ...(group ? {group} : {})});
+        this.save(next);
+        return pack.styles.length;
+    }
     saveStyle(value) {
         if (!value || typeof value !== 'object' || !String(value.name || '').trim()) throw Error('请填写画风名称');
-        const next = this.getState(), style = { id: value.id || crypto.randomUUID(), name: String(value.name).trim(), artist: String(value.artist || ''), positive: String(value.positive || ''), negative: String(value.negative || '') };
+        const next = this.getState(), style = { id: value.id || crypto.randomUUID(), name: String(value.name).trim(), artist: value.artist == null ? '' : value.artist, positive: value.positive == null ? '' : value.positive, negative: value.negative == null ? '' : value.negative };
+        assertStylePrompts(style);
         const index = next.draw.styles.findIndex(s => s.id === style.id), was = next.draw.styles[index];
         // Its parameters: the ones given (a copy keeps the original's), else the ones it had.
         const params = value.params && typeof value.params === 'object' ? value.params : was?.params;
@@ -375,14 +389,32 @@ class DrawSettings {
         this.save(next);
         sweepRoleRefs(this, [old]);
     }
+    /** Fit the saved portrait once per model family for story generation. */
+    async storyReferenceImage(path, model) {
+        if (!ROLE_REF_FILE.test(path) || !this.syncFiles?.readPath) return null;
+        const v5 = isV5(model), key = JSON.stringify([path, v5]);
+        const cache = this.storyRefImages ??= new Map();
+        if (cache.has(key)) return cache.get(key);
+        const loading = (async () => {
+            const blob = await this.syncFiles.readPath(path);
+            if (!blob?.size) return null;
+            const {fitReference} = await import('../ui/draw-images.js');
+            return (await fitReference(window, blob, {v5})).image;
+        })().catch(() => null);
+        cache.set(key, loading);
+        if (cache.size > 4) cache.delete(cache.keys().next().value);
+        const image = await loading;
+        if (!image && cache.get(key) === loading) cache.delete(key);
+        return image;
+    }
     /**
      * The 角色参考图 of the people in a GPT picture (roleRefs, in the characters' order, from pictureInputs), read from the
      * tavern: {refs, characters} with each person pointing at their image. null when nobody in it has one, or this model,
      * this address (the tavern's /proxy/ carries no files) or this relay (no /images/edits) cannot take them.
      */
     async roleReferences(roleRefs = [], characters = []) {
-        const gpt = this.settings.draw.gpt;
-        if (!roleRefs.some(r => r?.path) || !gptTakesRefs(gpt.model) || proxyAddress(gpt.url || '') || this.gptNoEdits?.has((gpt.url || '') + '|' + gpt.model) || !this.syncFiles?.readPath) return null;
+        const gpt = this.settings.draw.gpt, proto = resolveGptProtocol(gpt);
+        if (!roleRefs.some(r => r?.path) || (proto === 'images' && (!gptTakesRefs(gpt.model) || proxyAddress(gpt.url || ''))) || this.gptNoEdits?.has((gpt.url || '') + '|' + gpt.model + '|' + proto) || !this.syncFiles?.readPath) return null;
         const refs = [], at = new Map(), people = characters.map(c => ({ ...c }));
         for (let i = 0; i < roleRefs.length; i++) {
             const r = roleRefs[i];
@@ -428,6 +460,7 @@ class DrawSettings {
     }
     saveDrawPreset(value) {
         if (!value || typeof value !== 'object' || Array.isArray(value)) throw Error('绘图预设格式无效');
+        assertDrawPresetLength(value);
         // What is saved is what the user wrote: no entries are added to it as to a preset from an older version.
         const next = this.getState(), preset = normalizeDraw({ presets: [{ ...clone(value), id: value.id || crypto.randomUUID(), rev: DRAW_PRESET_REV }] }).presets[0];
         validateDrawPreset(preset);
@@ -449,7 +482,7 @@ class DrawSettings {
         // 'separate' mode: the request made after a reply, with a stand-in for the reply.
         // The 名单 of the card open now (who speaks next is not known here: they are added when the request is made).
         const only = this.drawCast();
-        if (draw.mode === 'separate') {
+        if (draw.mode !== 'inline') {
             const lore = activeChatPreset(this.settings.chat).lore === false ? '' : '（这里是酒馆这次会触发的世界书条目，按手机「读哪些世界书」的选择）';
             return planRequest(this.settings, { message: '（这里是刚写好的正文，第一段）\n（第二段……每一段前面会标上 [P1]、[P2]）', preset: used, only, lore })
                 .map(m => `【${m.role}】\n${m.content}`).join('\n\n');
@@ -479,7 +512,7 @@ class DrawSettings {
         this.novelai.relay = this.settings.draw.relay.url;
         const draw = await this.novelai.probe();
         let subscription;
-        try { const s = await this.naiSubscription(true); subscription = { ok: true, tier: s.tier }; }
+        try { const s = await this.naiSubscription(true); subscription = s ? { ok: true, tier: s.tier } : { ok: false, status: 0, message: '检查期间连接已改变，请重新检查订阅' }; }
         catch (error) { subscription = { ok: false, status: error.status || 0, message: error.message }; }
         return { relay: !!this.settings.draw.relay.url, draw, subscription };
     }
@@ -499,7 +532,9 @@ class DrawSettings {
         // Vibes: encoding one (first use) and every vibe past four cost Anlas, so such a picture is not free.
         const sized = extra?.size?.width > 0 && extra?.size?.height > 0 ? { ...effective, width: extra.size.width, height: extra.size.height } : effective;
         const vibes = this.vibePlan(effective.model), vibeAnlas = (vibes.encode + vibes.extra) * VIBE_ANLAS, free = isFree(sized, subscription);
-        const refs = takesReference(effective.model) ? Math.max(0, Number(extra?.refs) || 0) : 0, referenceAnlas = refs * REFERENCE_ANLAS, base = !!extra?.base;
+        const refs = Array.isArray(extra?.refs) ? activeReferences(effective, extra.refs, extra.mask).length
+            : takesReference(effective.model, {mask: extra?.mask}) ? Math.min(MAX_REFERENCES, Math.max(0, Math.floor(Number(extra?.refs) || 0))) : 0;
+        const referenceAnlas = refs * REFERENCE_ANLAS, base = !!extra?.base;
         // With references or a mask no vibe is sent, so the vibes cost nothing then. 负面强度 other than 100% (参数网格) costs more.
         const vibeCost = refs || extra?.mask ? 0 : vibeAnlas, uncond = requested.uncondScale !== undefined && requested.uncondScale !== 1, paid = !!(vibeCost || referenceAnlas || uncond);
         return { params: effective, clamped: JSON.stringify(effective) !== JSON.stringify(requested), free: paid && free !== false ? false : free, guard: this.settings.draw.guard,
