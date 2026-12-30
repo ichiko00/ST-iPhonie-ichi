@@ -1,4 +1,4 @@
-MyPhone 1.1.60-myphone.1
+MyPhone 1.1.60-myphone.2
 
 更新说明和安装步骤见 README.md。好友申请和根据正文同步群成员请在对应界面手动刷新。
 

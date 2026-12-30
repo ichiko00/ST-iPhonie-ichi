@@ -68,7 +68,7 @@ let bedtimeHost = null, stopChatClock = null;
 import { createStoryHost } from './host-story.js';
 import { createJournalHost } from './host-journal.js';
 import { extractStoryTimeDetail, resolveStoryClock } from './core/story/facts/scene-frame.js';
-const RUNTIME_VERSION='1.1.60';
+const RUNTIME_VERSION='1.1.60-myphone.2';
 const base=new URL('.',import.meta.url),marker=globalThis.crypto?.randomUUID?.()||'unavailable';
 let stopDiagnostics=null,storyWork=null,viewportDecorator=null,longTaskMonitor=null,cancelIdleCover=null,lastContextCapture=null;
 function cleanupPerfAndXray(){viewportDecorator?.dispose?.();viewportDecorator=null;longTaskMonitor?.dispose?.();longTaskMonitor=null;cancelIdleCover?.();cancelIdleCover=null;lastContextCapture=null;}
@@ -804,7 +804,17 @@ function isTouchOrMobileHost() {
   || mobileUa
   || pwaMobile;
 }
+// A Windows touch screen (even with a mouse) can report 10 touch points. A narrow
+// desktop window is still a floating phone. iPadOS may identify itself as a Mac.
+function desktopPanelHost() {
+ const platform = globalThis.__TAURITAVERN_HOST__?.platform || '';
+ if (/^(windows|win32|macos|darwin|linux)$/i.test(platform)) return true;
+ const nav = globalThis.navigator, ua = nav?.userAgent || '';
+ if (/^(ios|android)$/i.test(platform) || appleTouch() || /Android|iPhone|iPad|iPod|Mobile|HarmonyOS/i.test(ua)) return false;
+ return /Windows NT|Win32|Win64|Macintosh|MacIntel|X11|CrOS|Linux (x86|i686)/i.test(ua+' '+(nav?.platform || ''));
+}
 const fullScreen = () => {
+ if (desktopPanelHost()) return false;
  const w = Math.round(innerWidth), effH = phoneViewportHeight();
  if (matchMedia('(pointer: coarse) and (max-width: 540px), (max-width: 360px)').matches) return true;
  if (matchMedia('(pointer: coarse) and (max-height: 540px), (max-height: 360px)').matches && effH <= 540) return true;
@@ -876,7 +886,8 @@ function floatingRoom(bounds) {
  return floatingKeyboard ? {...bounds, height:visibleHeight, fitHeight:fullHeight} : {left:0, top:0, width, height, fitHeight:editing ? fullHeight : height};
 }
 function placePanel() {
- if (!panel) return;
+ // A minimized TT WebView may report a zero-sized viewport until restored.
+ if (!panel || (panel.open && (innerWidth <= 16 || innerHeight <= 16))) return;
  const float = !fullScreen();
  panel.classList.toggle('floating', float);
  if (!float) panelExpanded = false;
@@ -896,9 +907,11 @@ function placePanel() {
  }
  const room = floatingRoom(bounds);
  const [most, share] = PANEL_SIZES[place.size] || PANEL_SIZES.m;
- const fitted = Math.round(Math.min(most, (room.fitHeight - 16) * share));
+ // Keep both edges reachable even at the largest size in a narrow desktop window.
+ const maxByWidth = Math.floor((room.width - 16) * DESIGN_H / DESIGN_W);
+ const fitted = Math.max(1, Math.min(maxByWidth, most, Math.round((room.fitHeight - 16) * share)));
  const scale = fitted / DESIGN_H, w = Math.round(DESIGN_W * scale);
- const h = Math.min(fitted, room.height - 16);
+ const h = Math.max(1, Math.min(fitted, room.height - 16));
  const x = Math.min(Math.max(room.left + 8, place.x ?? room.left + room.width - w - 24), Math.max(room.left + 8, room.left + room.width - w - 8));
  const y = Math.min(Math.max(room.top + 8, place.y ?? room.top + (room.height - h) / 2), Math.max(room.top + 8, room.top + room.height - h - 8));
  const set = (el, styles) => {
