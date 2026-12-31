@@ -1449,7 +1449,11 @@ export function createChatHost({enabled=()=>true,timeline=null,context, settings
     const deliveredSlots=new Map(), unlinked=[];
     const receiptCache=new Map();
     function indexCopies(list,origin) {
-      const targets=origin.matches && new Map(origin.matches);
+      const targets=origin.matches && new Map();
+      for(const [oldPart,newPart] of origin.matches||[]){
+        if(!targets.has(oldPart))targets.set(oldPart,[]);
+        targets.get(oldPart).push(newPart);
+      }
       for(const t of list)for(const msg of t.messages||[]){
         if(msg.story!==origin.story)continue;
         const matches=msg.storyVer===origin.ver || (origin.phoneKey && msg.storyPhone===origin.phoneKey);
@@ -1461,12 +1465,16 @@ export function createChatHost({enabled=()=>true,timeline=null,context, settings
           if(t.phoneReceipts?.length)unlinked.push({t,msg,targets});
           continue;
         }
+        const copy={thread:t.id,used:false};
         if(targets){
           const sep=slot.indexOf(':'), to=targets.get(Number(slot.slice(0,sep)));
-          if(to===undefined)continue;
-          slot=to+slot.slice(sep);
+          for(const part of to||[]){
+            const mapped=part+slot.slice(sep);
+            if(!deliveredSlots.has(mapped))deliveredSlots.set(mapped,copy);
+          }
+          continue;
         }
-        if(!deliveredSlots.has(slot))deliveredSlots.set(slot,t.id);
+        if(!deliveredSlots.has(slot))deliveredSlots.set(slot,copy);
       }
     }
     function legacyThread(item,slot,partIndex){
@@ -1476,7 +1484,7 @@ export function createChatHost({enabled=()=>true,timeline=null,context, settings
           const previous=receiptSlot(key);
           if(!targets)return previous===slot;
           const sep=previous.indexOf(':');
-          return sep>0 && targets.get(Number(previous.slice(0,sep)))===partIndex && partIndex+previous.slice(sep)===slot;
+          return sep>0 && targets.get(Number(previous.slice(0,sep)))?.includes(partIndex) && partIndex+previous.slice(sep)===slot;
         });
       });
       if(index>=0)return unlinked.splice(index,1)[0].t.id;
@@ -1550,7 +1558,9 @@ export function createChatHost({enabled=()=>true,timeline=null,context, settings
         const token = await sha256Hex(JSON.stringify(item)), occurrence = occurrences.get(token) || 0; occurrences.set(token, occurrence + 1);
         let receipt = prefix + partIndex + ':' + token + ':' + occurrence, requestText = item.text || `我是${item.from}`;
         const slot=receiptSlot(receipt);
-        const existingThread=deliveredSlots.get(slot)||legacyThread(item,slot,partIndex);
+        const copy=deliveredSlots.get(slot);
+        const existingThread=copy&&!copy.used?copy.thread:legacyThread(item,slot,partIndex);
+        if(copy)copy.used=true;
         if(existingThread){
           if(selected && item.from===selectedTarget)selected.thread=existingThread;
           continue;

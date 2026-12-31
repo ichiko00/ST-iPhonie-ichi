@@ -86,6 +86,19 @@ test('a later floor can quote an entire old exchange alongside a new image and n
   assert.deepEqual(f.errors,[]);
 });
 
+test('regrouping a received exchange across phone tags keeps the new photo only',async()=>{
+  const split=phone('第一条')+phone('第二条');
+  for(const [old,next] of [[split,split],[pair,split],[split,pair]]){
+    const f=fixture();
+    await f.send(old);
+    await f.send('下一楼');
+    await f.send(phone('[图片]路标')+next);
+    await f.host.restoreLatestPhoneText();
+    assert.deepEqual(f.thread('A').messages.map(m=>m.text),['第一条','第二条','路标']);
+    assert.deepEqual(f.events.map(e=>e.count),[2,1]);
+  }
+});
+
 test('finishing a partial block keeps the first messages and alerts only for its tail', async()=>{
   const f=fixture();
   await f.send(pair);

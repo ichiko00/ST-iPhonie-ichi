@@ -23,6 +23,26 @@ export function copiedParts(older, current) {
   if (whole && distinctive(older.flatMap(p => p.text.split('\n')))) {
     return older.map((_, i) => [i, i]);
   }
+  // A later reply may regroup the same consecutive lines into separate tags.
+  // Require the complete sequence, with the destination on every line.
+  if (older.length > 1 || current.length > 1) {
+    const flatten = parts => parts.flatMap(({group, text}, block) =>
+      text.split('\n').map(line => ({group, line, block})));
+    const a = flatten(older), b = flatten(current);
+    if (a.length > 1 && distinctive(a.map(x => x.line))) {
+      const start = b.findIndex((_, k) => k + a.length <= b.length &&
+        a.every((x, i) => x.group === b[k+i].group && x.line === b[k+i].line));
+      if (start >= 0) {
+        const pairs = [];
+        for (const [i, x] of a.entries()) {
+          const y = b[start+i];
+          if (pairs.at(-1)?.[0] !== x.block || pairs.at(-1)?.[1] !== y.block)
+            pairs.push([x.block, y.block]);
+        }
+        return pairs;
+      }
+    }
+  }
   const used = new Set();
   for (const [i, part] of older.entries()) {
     if (!distinctive(part.text.split('\n'))) continue;
