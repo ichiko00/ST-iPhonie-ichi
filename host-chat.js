@@ -2,6 +2,7 @@ import {addressedPhoneLines} from './core/chat.js';
 import {phoneSceneStamp,sceneStops} from './core/phone-scene.js';
 import {abortable} from './core/abortable.js';
 import {phoneLineSender, cleanPhoneLine} from './core/phone-tags.js';
+import {legacyReceiptMatches, normalizePhoneParts, receiptSlot} from './core/phone-delivery.js';
 // Phone chat, tavern side. Replies are generated separately from the story with the tavern's connected model
 // (generateRaw): the prompt carries the chat preset, each contact's persona or character card, the user's persona,
 // recent story messages and the chat history. Nothing is written into the story unless the user brings a chat
@@ -1277,7 +1278,7 @@ export function createChatHost({enabled=()=>true,timeline=null,context, settings
     requireChat(valid);
     const fromFloor = from?.index ?? (from && typeof from.story === 'string' && /\|\d+$/.test(from.story) ? Number(from.story.slice(from.story.lastIndexOf('|') + 1)) : -1);
     const fromTime = fromFloor >= 0 ? String(storyClock?.floorTime?.(fromFloor) || '') : currentStoryTime();
-    if (from) items = items.map(item => ({...item, story: from.story, storyVer: from.ver, ...(fromFloor >= 0 ? {storyFloor: fromFloor} : {}), ...(fromTime ? {storyTime: fromTime} : {}), ...(receipt && item.kind==='text' ? {storyReceipt:receipt} : {})}));
+    if (from) items = items.map(item => ({...item, story: from.story, storyVer: from.ver, ...(fromFloor >= 0 ? {storyFloor: fromFloor} : {}), ...(fromTime ? {storyTime: fromTime} : {}), ...(receipt ? {storyReceipt:receipt} : {}), ...(from.phoneKey ? {storyPhone:from.phoneKey} : {})}));
     const saved = await backend.chatMutate(threadId, () => settle(threadId, items, null, {valid, receipt, committed}));
     requireChat(valid);
     const fresh = (saved?.messages || []).filter(m => !before.has(m.id) && m.from !== 'me');
@@ -1424,7 +1425,7 @@ export function createChatHost({enabled=()=>true,timeline=null,context, settings
     if (!valid() || !s.chat.proactive?.on || !m || m.is_user || m.is_system) return 0;
     const rawParts = messagePhoneParts(ctx, m), story = source?.story || [ctx.getCurrentChatId?.() || ctx.chatId || '', index].join('|');
     // Formatting a line can leave the same message indented on a later pass.
-    const normalized = rawParts.map(p => ({...p,text:p.text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).join('\n')}));
+    const normalized = normalizePhoneParts(rawParts);
     const threadsForStory = await backend.storyThreads(story); requireChat(valid);
     if (!normalized.length) {
       if (restoreText) return 0;
@@ -1441,7 +1442,50 @@ export function createChatHost({enabled=()=>true,timeline=null,context, settings
       if (hasReceipts(oldPrefix)) { parts=rawParts; prefix=oldPrefix; }
     }
     requireChat(valid);
-    const ver = source?.ver || hash(parts.map(p => p.group + '|' + p.text).join('\n')), key = story + '|' + ver, from = {story, ver, index};
+    const phoneKey=source?.variants?.find(v=>v.ver===source.ver)?.phoneKey;
+    const ver = source?.ver || hash(parts.map(p => p.group + '|' + p.text).join('\n')), key = story + '|' + ver, from = {story, ver, index, phoneKey};
+    // Check actual visible copies, not just historical receipts: explicit recovery
+    // must still work if the user deleted a line. A prose edit changes the prefix.
+    const deliveredSlots=new Map(), unlinked=[];
+    const receiptCache=new Map();
+    function indexCopies(list,origin) {
+      const targets=origin.matches && new Map(origin.matches);
+      for(const t of list)for(const msg of t.messages||[]){
+        if(msg.story!==origin.story)continue;
+        const matches=msg.storyVer===origin.ver || (origin.phoneKey && msg.storyPhone===origin.phoneKey);
+        if(!matches && (targets || msg.storyPhone || !legacyReceiptMatches(t,msg,rawParts,receiptCache)))continue;
+        let slot=receiptSlot(msg.storyReceipt);
+        if(!slot){
+          // Older versions kept photo receipts on the thread only. Require
+          // both that receipt and a live matching item. Consume each copy once.
+          if(t.phoneReceipts?.length)unlinked.push({t,msg,targets});
+          continue;
+        }
+        if(targets){
+          const sep=slot.indexOf(':'), to=targets.get(Number(slot.slice(0,sep)));
+          if(to===undefined)continue;
+          slot=to+slot.slice(sep);
+        }
+        if(!deliveredSlots.has(slot))deliveredSlots.set(slot,t.id);
+      }
+    }
+    function legacyThread(item,slot,partIndex){
+      const index=unlinked.findIndex(({t,msg,targets})=>{
+        if(msg.from!==item.from || msg.kind!==item.kind || msg.text!==(item.text||''))return false;
+        return t.phoneReceipts.some(key=>{
+          const previous=receiptSlot(key);
+          if(!targets)return previous===slot;
+          const sep=previous.indexOf(':');
+          return sep>0 && targets.get(Number(previous.slice(0,sep)))===partIndex && partIndex+previous.slice(sep)===slot;
+        });
+      });
+      if(index>=0)return unlinked.splice(index,1)[0].t.id;
+    }
+    indexCopies(threadsForStory,from);
+    for(const copy of source?.recentCopies||[]){
+      indexCopies(await backend.storyThreads(copy.story),copy);
+      requireChat(valid);
+    }
     const legacy = sentBefore(key);
     const resumed = hasReceipts(prefix);
     if (!restoreText && !resumed && !phoneTurn()) {
@@ -1505,6 +1549,12 @@ export function createChatHost({enabled=()=>true,timeline=null,context, settings
             (backend.socialBlocked?.(item.from) || backend.socialWaiting?.(item.from))) continue;
         const token = await sha256Hex(JSON.stringify(item)), occurrence = occurrences.get(token) || 0; occurrences.set(token, occurrence + 1);
         let receipt = prefix + partIndex + ':' + token + ':' + occurrence, requestText = item.text || `我是${item.from}`;
+        const slot=receiptSlot(receipt);
+        const existingThread=deliveredSlots.get(slot)||legacyThread(item,slot,partIndex);
+        if(existingThread){
+          if(selected && item.from===selectedTarget)selected.thread=existingThread;
+          continue;
+        }
         let threadId = '';
         try {
           if(selected){
@@ -1521,7 +1571,7 @@ export function createChatHost({enabled=()=>true,timeline=null,context, settings
             const thread=await backend.chats.get(dest.id);
             requireChat(valid);
             if(!thread || thread.blocked || thread.friend)continue;
-            const recovered={...item,from:thread.members[0],story,storyVer:ver};
+            const recovered={...item,from:thread.members[0],story,storyVer:ver,storyPhone:phoneKey};
             if(thread.phoneReceipts?.includes(receipt)){
               if(item.kind==='text')await backend.chatMutate(thread.id,()=>backend.chats.restoreStoryText(thread.id,recovered,receipt,occurrence));
             } else if(legacy && item.kind==='text' && thread.messages.some(m=>m.story===story && m.storyVer===ver && m.from===recovered.from && m.text===item.text)){
@@ -1537,7 +1587,7 @@ export function createChatHost({enabled=()=>true,timeline=null,context, settings
             const target = current && chatWindows(threads, current).find(t => t.phoneReceipts?.includes(receipt));
             if (target) {
               if (item.kind === 'text') {
-                const saved=await backend.chatMutate(target.id,()=>backend.chats.restoreStoryText(target.id,{...item,story,storyVer:ver},receipt,occurrence));
+                const saved=await backend.chatMutate(target.id,()=>backend.chats.restoreStoryText(target.id,{...item,story,storyVer:ver,storyPhone:phoneKey},receipt,occurrence));
                 if (saved) restored++;
               }
             } else if (!threads.some(t => t.phoneReceipts?.includes(receipt))) {

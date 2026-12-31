@@ -1,4 +1,5 @@
 import {phoneTagSpans} from './phone-tags.js';
+import {legacyReceiptMatches,normalizePhoneParts} from './phone-delivery.js';
 // Stable floor identifiers live in tavern message metadata; portable message fields remain story/storyVer.
 export function storyHash(value){let a=2166136261,b=2246822507;for(const c of String(value??'')){a=Math.imul(a^c.charCodeAt(0),16777619);b=Math.imul(b^c.charCodeAt(0),3266489909);}return(a>>>0).toString(36)+'-'+(b>>>0).toString(36);}
 export function legacyPhoneHash(value){let h=0;for(const c of String(value))h=(h*31+c.codePointAt(0))|0;return(h>>>0).toString(36);}
@@ -49,8 +50,12 @@ export function storySnapshot(ctx,{makeId=uuid}={}){
   if(JSON.stringify(prior)!==JSON.stringify(record)){state.floors[id]=record;changed=true;}
   sources.push({story:`mp2:${state.chatUid}/${id}`,chatUid:state.chatUid,floorUid:id,owner,index,ver:hashes[0],raw:m.mes,signature,orderAt,
    variants:variants.map((text,i)=>{
-    const phone=phoneContent(text,ctx.powerUserSettings?.reasoning);
-    return {ver:hashes[i],legacyVer:legacyPhoneHash(phone),hasPhone:!!phone,phoneVer:phone?storyHash(phone):''};
+    const parts=phoneTagSpans(text,ctx.powerUserSettings?.reasoning).filter(p=>p.text);
+    const phone=parts.map(p=>p.group+'|'+p.text.trim()).join('\n');
+    const normalized=phone && normalizePhoneParts(parts,true);
+    const phoneKey=phone?storyHash(JSON.stringify(normalized)):'';
+    return {ver:hashes[i],legacyVer:legacyPhoneHash(phone),hasPhone:!!phone,phoneVer:phone?storyHash(phone):'',phoneKey,
+     ...(phone?{phoneSize:[normalized.length,normalized.at(-1).text.length]}:{})};
    })});
  }
  return{chatUid:state.chatUid,owner,sources,hidden,changed};
@@ -76,7 +81,21 @@ function placePhoneMessages(row,phoneFloors,now){
 }
 function samePhoneContents(before,after){
  if(!before?.hasPhone||!after?.hasPhone)return false;
+ if(before.phoneKey&&after.phoneKey)return before.phoneKey===after.phoneKey;
  return before.phoneVer&&after.phoneVer?before.phoneVer===after.phoneVer:before.legacyVer===after.legacyVer;
+}
+// Some renderers finish a block in two events. Reuse its messages only
+// if the old version is an exact prefix ending at a line or tag boundary.
+function extendedPhone(before,after,source) {
+ if(!before?.phoneKey || !after?.phoneKey || !Array.isArray(before.phoneSize))return false;
+ const [count,length]=before.phoneSize;
+ if(!(count>0&&length>0))return false;
+ const parts=normalizePhoneParts(phoneTagSpans(source.raw).filter(p=>p.text),true);
+ if(parts.length<count || storyHash(JSON.stringify(parts))!==after.phoneKey)return false;
+ const prefix=parts.slice(0,count),last=prefix.at(-1);
+ if(last.text.length===length ? parts.length===count : last.text[length]!=='\n')return false;
+ last.text=last.text.slice(0,length);
+ return storyHash(JSON.stringify(prefix))===before.phoneKey;
 }
 export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false,makeId=uuid}={}){
  const rows=structuredClone(input),archives=structuredClone(archiveInput),sources=snapshot.sources,bySource=new Map(sources.map(s=>[s.story,s])),prefix=`mp2:${snapshot.chatUid}/`,warnings=[];
@@ -95,6 +114,26 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
  const activeOrder=new Map(archives.map(d=>[d.story,d.source?.index??-1]));
  const docs=new Map(archives.filter(d=>d.story?.startsWith(prefix)).map(d=>[d.story,d]));
  const activePhone=new Map([...docs.values()].map(doc=>[doc.story,doc.source?.variants?.find(v=>v.ver===doc.activeVer)]));
+ // The portable record can be newer than (or independent of) this device's archive.
+ // Reattach a proven match before the obsolete-version pass can issue a deletion.
+ const receipts=new Map(),partsByStory=new Map();
+ for(const row of rows){
+  const reattach=m=>{
+   if(!m.story||!phoneMessage(m))return;
+   const source=bySource.get(m.story),active=source?.variants.find(v=>v.ver===source.ver);
+   if(!active?.phoneKey)return;
+   if(m.storyVer===source.ver){m.storyPhone=active.phoneKey;return;}
+   if(m.storyVer===docs.get(m.story)?.activeVer&&samePhoneContents(activePhone.get(m.story),active))return;
+   let matches=m.storyPhone===active.phoneKey;
+   if(!matches&&!m.storyPhone&&(m.storyReceipt||row.phoneReceipts?.length)){
+    if(!partsByStory.has(m.story))partsByStory.set(m.story,phoneTagSpans(source.raw).filter(p=>p.text));
+    matches=legacyReceiptMatches(row,m,partsByStory.get(m.story),receipts);
+   }
+   if(matches){m.storyVer=source.ver;m.storyPhone=active.phoneKey;}
+  };
+  for(const m of row.messages||[])reattach(m);
+  for(const list of row.alts?.versions||[])for(const m of list)reattach(m);
+ }
  for(const source of sources){let doc=docs.get(source.story);if(!doc){doc={id:source.story,story:source.story,kind:'storyArchive',chatUid:snapshot.chatUid,source:{},activeVer:null,versions:{}};archives.push(doc);docs.set(source.story,doc);}doc.source={owner:source.owner,index:source.index,floorUid:source.floorUid,signature:source.signature,orderAt:source.orderAt,variants:source.variants};}
  for(const row of rows)for(const m of row.messages||[])if(m.story?.startsWith(prefix)&&!retained.has(m.story)&&!docs.has(m.story)){const doc={id:m.story,story:m.story,kind:'storyArchive',chatUid:snapshot.chatUid,source:{index:-1},activeVer:m.storyVer,versions:{}};archives.push(doc);docs.set(m.story,doc);}
  // Capture the complete currently displayed source messages before any removal, including local edits.
@@ -105,10 +144,15 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
   const target=bySource.get(doc.story)?.ver||null;if(target&&!doc.versions[target])doc.versions[target]={delivered:false,messages:[],groups:[]};
   const previous=doc.versions[doc.activeVer],next=doc.versions[target];
   const nextPhone=bySource.get(doc.story)?.variants.find(v=>v.ver===target);
+  if(nextPhone?.phoneKey)next.phoneKey=nextPhone.phoneKey;
+  if(previous&&activePhone.get(doc.story)?.phoneKey)previous.phoneKey=activePhone.get(doc.story).phoneKey;
   // A prose edit can change the floor version without changing what it sent to the phone.
-  if(target&&target!==doc.activeVer&&previous?.delivered&&samePhoneContents(activePhone.get(doc.story),nextPhone)){
+  const changing=target&&target!==doc.activeVer&&previous?.delivered;
+  const identical=changing&&samePhoneContents(activePhone.get(doc.story),nextPhone);
+  const extended=changing&&!identical&&!next.delivered&&extendedPhone(activePhone.get(doc.story),nextPhone,bySource.get(doc.story));
+  if(identical||extended){
    const isPrevious=message=>message.story===doc.story&&message.storyVer===doc.activeVer&&phoneMessage(message);
-   const keep=message=>isPrevious(message)?{...message,storyVer:target}:message;
+   const keep=message=>isPrevious(message)?{...message,storyVer:target,...(nextPhone.phoneKey?{storyPhone:nextPhone.phoneKey}:{})}:message;
    for(const row of rows){
     row.messages=(row.messages||[]).map(keep);
     if(row.alts?.versions)row.alts.versions=row.alts.versions.map(list=>list.map(keep));
@@ -117,7 +161,16 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
     ...(next.messages||[]).filter(entry=>!phoneMessage(entry.message)),
     ...(previous.messages||[]).filter(entry=>phoneMessage(entry.message)).map(entry=>({...entry,message:keep(entry.message)})),
    ];
-   next.delivered=true;
+   next.delivered=!extended;
+   if(extended)next.pendingTail=true;
+  }else if(next?.phoneKey&&!next.delivered){
+   // A renderer can temporarily remove the tag, then put it back in a new
+   // prose revision. Restore the previous copy silently, including local edits.
+   const prior=Object.values(doc.versions).reverse().find(p=>p.delivered&&p.phoneKey===next.phoneKey);
+   if(prior){
+    next.messages=(prior.messages||[]).filter(e=>phoneMessage(e.message)).map(e=>({...e,message:{...e.message,storyVer:target,storyPhone:next.phoneKey}}));
+    next.delivered=true;
+   }
   }
   if(Object.keys(doc.versions).length>80)throw Error('一个正文楼层的归档版本超过80个，请先导出备份后整理；本次未删除消息');
  }
@@ -150,7 +203,12 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
   if(remap.size)for(const row of rows)for(const list of row.alts?.versions||[])for(const m of list)if(remap.has(m.id))m.id=remap.get(m.id);
  }
  const needsDelivery=[];
- for(const doc of docs.values()){if(retained.has(doc.story))continue;doc.activeVer=bySource.get(doc.story)?.ver||null;doc.updatedAt=Date.now();if(doc.activeVer&&!doc.versions[doc.activeVer].delivered&&bySource.get(doc.story).variants.some(v=>v.ver===doc.activeVer&&v.hasPhone))needsDelivery.push(doc.story);}
+ for(const doc of docs.values()){
+  if(retained.has(doc.story))continue;
+  doc.activeVer=bySource.get(doc.story)?.ver||null;doc.updatedAt=Date.now();
+  const active=doc.versions[doc.activeVer];
+  if(doc.activeVer&&(!active.delivered||active.pendingTail)&&bySource.get(doc.story).variants.some(v=>v.ver===doc.activeVer&&v.hasPhone))needsDelivery.push(doc.story);
+ }
  const phoneFloors=new Map(sources.filter(s=>s.orderAt>0&&s.variants.some(v=>v.ver===s.ver&&v.hasPhone)).map(s=>[s.story,s]));
  const now=Date.now();
  for(const row of rows)placePhoneMessages(row,phoneFloors,now);

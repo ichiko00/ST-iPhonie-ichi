@@ -1,4 +1,5 @@
 import {cleanHeart} from './heart.js';
+import {receiptSlot} from './phone-delivery.js';
 // Phone chat history, kept in this browser (IndexedDB) and scoped to the tavern account like the other local data.
 // Thread: {id, type:'dm'|'group', name, members:[name], unread, createdAt, updatedAt, messages:[Message]}
 // Message: {id, from:'me'|name, kind, text, at, quote?:{from,text}} plus, by kind:
@@ -336,7 +337,8 @@ function cleanMessage(m, id, at) {
   if (typeof m.story === 'string' && m.story) { out.story = clip(m.story, 300); out.storyVer = clip(m.storyVer, 40); }
   if (Number.isInteger(m.storyFloor) && m.storyFloor >= 0) out.storyFloor = m.storyFloor;
   if (typeof m.storyTime === 'string' && m.storyTime.trim()) out.storyTime = clip(m.storyTime.trim(), 48);
-  if (out.story && out.kind === 'text' && typeof m.storyReceipt === 'string' && m.storyReceipt.startsWith('phone:')) out.storyReceipt = clip(m.storyReceipt,600);
+  if (out.story && typeof m.storyReceipt === 'string' && m.storyReceipt.startsWith('phone:')) out.storyReceipt = clip(m.storyReceipt,600);
+  if (out.story && typeof m.storyPhone === 'string' && /^[a-z0-9-]{1,40}$/.test(m.storyPhone)) out.storyPhone = m.storyPhone;
   if (m.searchTrace && from !== 'me') {
     const trace = normalizeSearchTrace(m.searchTrace);
     if (trace) out.searchTrace = trace;
@@ -785,7 +787,7 @@ export class ChatStore {
     });
   }
   async markStoryDelivered(source){
-    return this.#tx('readwrite',(store,done,abort,after,_rec,archives)=>{const r=archives.get([this.#scope,source.story]);r.onsuccess=()=>{const doc=r.result;if(doc&&doc.activeVer===source.ver){doc.versions[source.ver].delivered=true;archives.put(doc);}done();};});
+    return this.#tx('readwrite',(store,done,abort,after,_rec,archives)=>{const r=archives.get([this.#scope,source.story]);r.onsuccess=()=>{const doc=r.result;if(doc&&doc.activeVer===source.ver){const pack=doc.versions[source.ver];pack.delivered=true;delete pack.pendingTail;archives.put(doc);}done();};});
   }
   async exportStoryArchives(){return this.#tx('readonly',(store,done,abort,after,_rec,archives)=>{const r=archives.index('scope').getAll(this.#scope);r.onsuccess=()=>done(r.result.map(({scope,...doc})=>doc));});}
   async importStoryArchives(values,{replace=false}={}){
@@ -809,9 +811,28 @@ export class ChatStore {
     await this.#change(id, row => {
       if (!received(row,receipt) || row.blocked || row.friend || !canGroupSpeak(row,message.from)) return;
       const copies = row.messages.filter(m => m.story===message.story && m.kind==='text' && m.from===message.from && m.text===message.text);
-      if (copies.some(m => m.storyReceipt===receipt) || copies.length>occurrence) return;
+      const slot=receiptSlot(receipt);
+      if (copies.some(m => m.storyReceipt===receipt || slot && receiptSlot(m.storyReceipt)===slot) ||
+          copies.filter(m=>!receiptSlot(m.storyReceipt)).length>occurrence) return;
       const now=this.#now();
-      row.messages.push(cleanMessage({...message,storyReceipt:receipt},this.#id(),now));
+      const restored=cleanMessage({...message,storyReceipt:receipt},this.#id(),now);
+      // Reinsert a missing line where it was read, even if other messages followed.
+      const prefix=receipt.split('|')[0]+'|';
+      const positions=new Map(row.phoneReceipts.map((key,i)=>[key,i]));
+      const position=positions.get(receipt);
+      let insert=-1;
+      for(const [i,m] of row.messages.entries()){
+        if(m.story!==message.story||!m.storyReceipt?.startsWith(prefix)||!positions.has(m.storyReceipt))continue;
+        if(positions.get(m.storyReceipt)>position){insert=i;break;}
+        insert=i+1;
+      }
+      if(insert<0)row.messages.push(restored);
+      else {
+        const prev=row.messages[insert-1],next=row.messages[insert];
+        if(next)restored.at=prev?prev.at+(next.at-prev.at)/2:next.at-1;
+        else if(prev)restored.at=Math.min(now,prev.at+1);
+        row.messages.splice(insert,0,restored);
+      }
       row.unread++; row.updatedAt=now; added=true;
     });
     return added;

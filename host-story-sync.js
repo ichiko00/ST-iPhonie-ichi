@@ -1,8 +1,25 @@
 import {storySnapshot,hydrateStoryMetadata} from './core/story-sync.js';
+import {copiedParts,normalizePhoneParts} from './core/phone-delivery.js';
+import {phoneTagSpans} from './core/phone-tags.js';
 export function createStorySync({context,backend,deliver,notice=()=>{},persist=async()=>{},busy=()=>false,enabled=()=>true}){
  let queue=Promise.resolve(),timer=null,closed=false,lastWarning='',pendingOptions=null;
  const snapshot=()=>storySnapshot(context());
- function source(index){const view=snapshot();return view?.sources.find(s=>s.index===Number(index))||null;}
+ function withRecent(view,ref){
+  const key=ref?.variants?.find(v=>v.ver===ref.ver)?.phoneKey;
+  if(!key)return ref;
+  const pos=view.sources.indexOf(ref);
+  const reasoning=context()?.powerUserSettings?.reasoning;
+  const parts=s=>normalizePhoneParts(phoneTagSpans(s.raw,reasoning).filter(p=>p.text),true);
+  const currentParts=parts(ref), recentCopies=[];
+  for(const s of view.sources.slice(Math.max(0,pos-4),pos).reverse()){
+   const phoneKey=s.variants.find(v=>v.ver===s.ver)?.phoneKey;
+   if(!phoneKey)continue;
+   const matches=copiedParts(parts(s),currentParts);
+   if(matches.length)recentCopies.push({story:s.story,ver:s.ver,phoneKey,matches});
+  }
+  return recentCopies.length?{...ref,recentCopies}:ref;
+ }
+ function source(index){const view=snapshot();return withRecent(view,view?.sources.find(s=>s.index===Number(index)))||null;}
  function current(ref){if(!ref)return true;const view=snapshot();return!!view?.sources.some(s=>s.story===ref.story&&s.ver===ref.ver);}
  async function run({allowEmpty=false,requested=null}={}){
   if(closed||!enabled()||busy())return{delivered:0,deferred:true};const ctx=context();if(!ctx?.chatMetadata?.myPhoneTimeline){const docs=await backend.chats.exportStoryArchives?.()||[];hydrateStoryMetadata(ctx,docs);}
@@ -26,7 +43,7 @@ export function createStorySync({context,backend,deliver,notice=()=>{},persist=a
      requested.message===context()?.chat?.[latest.index]&&latest.index===requested.floor&&
      result.needsDelivery.includes(latest.story)&&previousLatest?.story===latest.story&&previousLatest.ver===latest.ver&&
      !closed&&enabled()&&!busy()&&backend.settings?.chat?.proactive?.on!==false){
-    delivered=await deliver(latest.index,{source:latest})||0;
+    delivered=await deliver(latest.index,{source:withRecent(view,previousLatest)})||0;
     if(current(latest))await backend.chats.markStoryDelivered(latest);
     else schedule({allowEmpty});
   }

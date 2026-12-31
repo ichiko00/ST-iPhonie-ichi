@@ -1,3 +1,4 @@
+import {uniqueDeliveries, uniqueThread} from './phone-delivery.js';
 // 保存到酒馆: the phone's own data (see SYNC_PARTS) kept as files in the tavern user's folder, so another browser or device
 // of the same tavern account sees the same phone, and clearing a browser loses nothing.
 // Settings already live in the tavern; encrypted keys optionally sync in myphone-app-keys.json (core/key-vault.js);
@@ -114,11 +115,12 @@ export function prune(part, items, gone = {}, revived = {}) {
   // Here an id can come again (the same person's phone looked at again, today's 账本 after clearing it): what was made
   // after it was deleted is a new one, and only an older copy stays deleted.
   const remade = x => REMADE.has(part) && rowTime(x) > gone[String(x.id)];
-  return items.filter(x => !has(String(x.id)) || restored(x) || remade(x)).map(x =>
+  const rows = items.filter(x => !has(String(x.id)) || restored(x) || remade(x)).map(x =>
     part === 'chats' && Array.isArray(x.messages) && x.messages.some(m => has(`${x.id}/${m.id}`)) ? {...x, messages: x.messages.filter(m => !has(`${x.id}/${m.id}`) || restoredKey(`${x.id}/${m.id}`))}
     : part === 'moments' && Array.isArray(x.comments) && x.comments.some(c => has(`${x.id}/${c.id}`)) ? {...x, comments: x.comments.filter(c => !has(`${x.id}/${c.id}`) || restoredKey(`${x.id}/${c.id}`))}
     : part === 'forum' && Array.isArray(x.replies) && x.replies.some(r => has(`${x.id}/${r.id}`)) ? {...x, replies: x.replies.filter(r => !has(`${x.id}/${r.id}`) || restoredKey(`${x.id}/${r.id}`))}
     : x);
+  return part === 'chats' ? rows.map(uniqueThread) : rows;
 }
 const newer = (a, b, time) => (time(b) || 0) > (time(a) || 0) ? b : a;
 const union = (a = [], b = [], key = x => x.id) => { const map = new Map(); for (const x of [...a, ...b]) map.set(key(x), x); return [...map.values()]; };
@@ -172,9 +174,10 @@ export function mergePart(part, local, remote, gone = {}, revived = {}) {
     if (!here) { out.push(theirs); continue; }
     if (part === 'chats') {
       const base = newer(here, theirs, t => t.updatedAt);
-      const messages = mergeMessages(here.messages, theirs.messages);
+      const combined = mergeMessages(here.messages, theirs.messages);
       const incoming = row => (row.messages || []).filter(m => m.from !== 'me' && !['system', 'notice', 'recall'].includes(m.kind));
       const read = new Set([here, theirs].flatMap(row => [...(row.readMessages || []), ...incoming(row).slice(0, Math.max(0, incoming(row).length - (row.unread || 0))).map(m => m.id)]));
+      const messages = uniqueDeliveries(combined,read);
       out.push({...base, ...((here.phoneReceipts || theirs.phoneReceipts) ? {phoneReceipts: [...new Set([...(here.phoneReceipts || []), ...(theirs.phoneReceipts || [])])].slice(-500)} : {}), messages, readMessages: messages.filter(m => read.has(m.id)).map(m => m.id), unread: incoming({messages}).filter(m => !read.has(m.id)).length});
     } else if (part === 'moments') {
       const image = (theirs.imageUpdatedAt || 0) > (here.imageUpdatedAt || 0) ? theirs : (here.imageUpdatedAt || 0) > (theirs.imageUpdatedAt || 0) ? here : null;
