@@ -8,6 +8,64 @@ function setup(text=A){let n=0;const ctx={chatId:'chat1',chatMetadata:{},chat:[{
 const row=(messages=[],members=['A','B'])=>({id:'T',type:'group',name:'同学群',members,messages,unread:0});
 const msg=(id,source,at=2)=>({id,from:'A',kind:'text',text:id,at,story:source.story,storyVer:source.ver});
 function start(){const f=setup(),view=f.snap(),source=view.sources[0];const rows=[row([{id:'user',from:'me',kind:'text',text:'独立发言',at:1},msg('old',source),{id:'manual',from:'me',kind:'text',text:'我已回复过',at:3}])];return{...f,view,source,result:reconcileStoryRows(rows,[],view)};}
+test('hiding a delivered floor cannot write a deletion, replay or notify; deleting still can',async()=>{
+ const f=coordinatorFixture(),gone=[];
+ f.backend.noteGone=(part,keys)=>gone.push(...keys);
+ try{
+  await f.timeline.sync({floor:0});
+  const first=f.ctx.chat[0],original=structuredClone(f.rows()[0].messages);
+  first.is_system=true;
+  first.extra.bbs_hidden=true;
+  assert.equal(f.timeline.source(0),null);
+  await f.timeline.sync({floor:0,allowEmpty:true});
+  f.ctx.chat.push({name:'A',mes:'新正文',send_date:'later'});
+  await f.timeline.sync({floor:1});
+  assert.deepEqual(f.rows()[0].messages,original);
+  assert.deepEqual(gone,[]);
+  first.is_system=false;
+  await f.timeline.sync({floor:0});
+  assert.deepEqual(f.rows()[0].messages,original);
+  assert.deepEqual(f.notifications,[0]);
+  first.is_system=true;
+  await f.timeline.sync();
+  f.ctx.chat.shift();
+  await f.timeline.sync({allowEmpty:true});
+  assert.deepEqual(gone,['T/generated1']);
+  assert.equal(f.rows()[0].messages.length,0);
+ }finally{f.timeline.dispose();}
+});
+test('portable rows survive hidden floors without a local archive and with stripped identifiers',()=>{
+ const f=start(),m=f.ctx.chat[0];
+ m.is_system=true;
+ delete m.myPhoneFloorId;delete m.extra;
+ f.ctx.chat.unshift({name:'System',is_system:true,mes:A},{name:'B',mes:'new'});
+ const s=f.snap();
+ assert.deepEqual(s.hidden,[{story:f.source.story,index:2}]);
+ assert.equal(s.sources.length,1);
+ assert.equal(m.myPhoneFloorId,undefined);
+ const r=reconcileStoryRows(f.result.rows,[],s);
+ assert.deepEqual(r.removed,[]);assert.deepEqual(r.needsDelivery,[]);
+ assert.deepEqual(r.rows,f.result.rows);
+ // A previous removal is not an instruction to silently restore a hidden archive.
+ const removed=reconcileStoryRows(f.result.rows,f.result.archives,{...s,hidden:[]});
+ const stored=reconcileStoryRows(removed.rows,removed.archives,s);
+ assert.deepEqual(stored.rows,removed.rows);
+});
+test('hiding a group event preserves membership during another floor change',()=>{
+ const f=start(),doc=f.result.archives[0];
+ doc.versions[f.source.ver].groups=[{root:'T',before:['A','B'],after:['A','B','C'],added:['C'],removed:[],messageIds:['join']}];
+ f.result.rows[0].members.push('C');
+ f.result.rows[0].messages.push({...msg('join',f.source),kind:'system'});
+ f.ctx.chat[0].is_system=true;
+ f.ctx.chat.push({name:'A',mes:B,send_date:'later'});
+ const r=reconcileStoryRows(f.result.rows,f.result.archives,f.snap());
+ assert.deepEqual(r.rows,f.result.rows);
+ assert.deepEqual(r.needsDelivery,[f.snap().sources[0].story]);
+ f.ctx.chat.shift();
+ const deleted=reconcileStoryRows(r.rows,r.archives,f.snap());
+ assert.deepEqual(deleted.rows[0].members,['A','B']);
+ assert.ok(!deleted.rows[0].messages.some(m=>m.id==='join'));
+});
 test('stable floor ID survives insertion and deletion of earlier floors',()=>{const f=setup();f.ctx.chat.unshift({name:'B',send_date:'earlier',mes:'较早楼层'});const a=f.snap(),key=a.sources[1].story;f.ctx.chat.shift();assert.equal(f.snap().sources[0].story,key)});
 test('switching swipes keeps floor ID while changing version',()=>{const f=setup(),a=f.snap();f.ctx.chat[0].swipes.push(B);f.ctx.chat[0].mes=B;const b=f.snap();assert.equal(a.sources[0].story,b.sources[0].story);assert.notEqual(a.sources[0].ver,b.sources[0].ver)});
 test('metadata recovers floor identity if a swipe replaces message extra',()=>{const f=setup(),a=f.snap();delete f.ctx.chat[0].myPhoneFloorId;delete f.ctx.chat[0].extra;assert.equal(f.snap().sources[0].story,a.sources[0].story)});

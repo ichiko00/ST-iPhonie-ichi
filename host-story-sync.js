@@ -14,7 +14,8 @@ export function createStorySync({context,backend,deliver,notice=()=>{},persist=a
   const verified=snapshot();
   if(closed||!enabled()||verified?.chatUid!==view.chatUid)return{delivered:0};
   if(busy()){return{delivered:0,deferred:true};}
-  if(verified.sources.length!==view.sources.length || view.sources.some((ref,i)=>ref.story!==verified.sources[i].story || ref.ver!==verified.sources[i].ver || ref.index!==verified.sources[i].index)){schedule({allowEmpty});return{delivered:0,deferred:true};}
+  const differs=(a,b)=>a.length!==b.length||a.some((ref,i)=>ref.story!==b[i].story||ref.ver!==b[i].ver||ref.index!==b[i].index);
+  if(differs(view.sources,verified.sources)||differs(view.hidden,verified.hidden)){schedule({allowEmpty});return{delivered:0,deferred:true};}
   const result=await backend.chats.syncStory(view,{allowEmpty});
   for(const id of result.changed){const after=await backend.chats.get(id),gone=(before.get(id)?.messages||[]).filter(m=>!(after?.messages||[]).some(n=>n.id===m.id));if(gone.length){backend.noteGone?.('chats',gone.map(m=>`${id}/${m.id}`));await backend.memoryAfterDelete?.(id,before.get(id),after).catch(()=>{});}backend.emit('chat',{threadId:id,storySync:true});}
   const warning=result.warnings.join('；');if(warning&&warning!==lastWarning){notice(warning);lastWarning=warning;}

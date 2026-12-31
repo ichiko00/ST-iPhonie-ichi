@@ -10,13 +10,34 @@ export function storySnapshot(ctx,{makeId=uuid}={}){
  const owner=String(ctx?.getCurrentChatId?.()||ctx?.chatId||'');if(!owner||!Array.isArray(ctx?.chat))return null;
  const meta=ctx.chatMetadata||(ctx.chatMetadata={});let state=meta.myPhoneTimeline,changed=false;
  if(!state||state.format!==1||state.owner!==owner||!/^[-\w]{1,80}$/.test(state.chatUid||'')){state={format:1,owner,chatUid:makeId(),floors:{}};meta.myPhoneTimeline=state;changed=true;}
- state.floors ||= {};const used=new Set(),sources=[];
+ state.floors ||= {};const used=new Set(),sources=[],hidden=[];
+ // Hidden floors keep prior links. Never parse their text for delivery or assign system prompts new IDs.
+ let knownBySignature;
  for(let index=0;index<ctx.chat.length;index++){
-  const m=ctx.chat[index];if(!m||m.is_user||m.is_system||typeof m.mes!=='string')continue;
+  const m=ctx.chat[index];if(!m||m.is_user||typeof m.mes!=='string')continue;
   const stamp=String(m.send_date||''),signature=JSON.stringify([m.name||'',stamp]);
+  let id=m.myPhoneFloorId||m.extra?.myPhoneFloorId;
+  if(m.is_system){
+   if(!/^[-\w]{1,80}$/.test(id||'')){
+    // Some hosts strip extra fields on export. Require a unique match by speaker, time and body.
+    if(!knownBySignature){
+     knownBySignature=new Map();
+     for(const [key,f] of Object.entries(state.floors)){
+      if(!knownBySignature.has(f.signature))knownBySignature.set(f.signature,[]);
+      knownBySignature.get(f.signature).push(key);
+     }
+    }
+    const keys=knownBySignature.get(signature);
+    if(!keys)continue;
+    const hash=storyHash(m.mes),matches=keys.filter(key=>!used.has(key)&&state.floors[key].hashes?.includes(hash));
+    if(matches.length!==1)continue;
+    id=matches[0];
+   }
+   if(!used.has(id)){used.add(id);hidden.push({story:'mp2:'+state.chatUid+'/'+id,index});}
+   continue;
+  }
   const variants=[...new Set([m.mes,...(Array.isArray(m.swipes)?m.swipes.filter(x=>typeof x==='string'):[])])];
   const hashes=variants.map(storyHash);
-  let id=m.myPhoneFloorId||m.extra?.myPhoneFloorId;
   if(!/^[-\w]{1,80}$/.test(id||'')||used.has(id)){
    const matches=Object.entries(state.floors).filter(([key,f])=>!used.has(key)&&(stamp&&f.stamp?f.signature===signature:(f.hashes||[]).some(h=>hashes.includes(h))));
    id=matches.length===1?matches[0][0]:makeId();changed=true;
@@ -32,7 +53,7 @@ export function storySnapshot(ctx,{makeId=uuid}={}){
     return {ver:hashes[i],legacyVer:legacyPhoneHash(phone),hasPhone:!!phone,phoneVer:phone?storyHash(phone):''};
    })});
  }
- return{chatUid:state.chatUid,owner,sources,changed};
+ return{chatUid:state.chatUid,owner,sources,hidden,changed};
 }
 const same=(a,b)=>a.length===b.length&&a.every(n=>b.includes(n));
 const belongs=(row,ref)=>(row.windowOf||row.id)===ref.root&&(row.space||'')===(ref.space||'')&&(row.save||'')===(ref.save||'');
@@ -59,7 +80,8 @@ function samePhoneContents(before,after){
 }
 export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false,makeId=uuid}={}){
  const rows=structuredClone(input),archives=structuredClone(archiveInput),sources=snapshot.sources,bySource=new Map(sources.map(s=>[s.story,s])),prefix=`mp2:${snapshot.chatUid}/`,warnings=[];
- if(!sources.length&&!allowEmpty)return{rows,archives,changed:[],removed:[],needsDelivery:[],warnings:['正文暂未加载，未清理关联消息']};
+ const hidden=snapshot.hidden||[],retained=new Set(hidden.map(h=>h.story));
+ if(!sources.length&&!allowEmpty)return{rows,archives,changed:[],removed:[],needsDelivery:[],warnings:hidden.length?[]:['正文暂未加载，未清理关联消息']};
  let uncertain=0;
  // Migrate legacy chat|index links only if a phone-content version identifies exactly one current floor.
  for(const row of rows)for(const m of row.messages||[]){
@@ -74,9 +96,10 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
  const docs=new Map(archives.filter(d=>d.story?.startsWith(prefix)).map(d=>[d.story,d]));
  const activePhone=new Map([...docs.values()].map(doc=>[doc.story,doc.source?.variants?.find(v=>v.ver===doc.activeVer)]));
  for(const source of sources){let doc=docs.get(source.story);if(!doc){doc={id:source.story,story:source.story,kind:'storyArchive',chatUid:snapshot.chatUid,source:{},activeVer:null,versions:{}};archives.push(doc);docs.set(source.story,doc);}doc.source={owner:source.owner,index:source.index,floorUid:source.floorUid,signature:source.signature,orderAt:source.orderAt,variants:source.variants};}
- for(const row of rows)for(const m of row.messages||[])if(m.story?.startsWith(prefix)&&!docs.has(m.story)){const doc={id:m.story,story:m.story,kind:'storyArchive',chatUid:snapshot.chatUid,source:{index:-1},activeVer:m.storyVer,versions:{}};archives.push(doc);docs.set(m.story,doc);}
+ for(const row of rows)for(const m of row.messages||[])if(m.story?.startsWith(prefix)&&!retained.has(m.story)&&!docs.has(m.story)){const doc={id:m.story,story:m.story,kind:'storyArchive',chatUid:snapshot.chatUid,source:{index:-1},activeVer:m.storyVer,versions:{}};archives.push(doc);docs.set(m.story,doc);}
  // Capture the complete currently displayed source messages before any removal, including local edits.
  for(const doc of docs.values()){
+  if(retained.has(doc.story))continue;
   doc.versions ||= {};const versions=new Set([...(doc.activeVer?[doc.activeVer]:[]),...rows.flatMap(r=>(r.messages||[]).filter(m=>m.story===doc.story).map(m=>m.storyVer))]);
   for(const ver of versions){if(!ver)continue;const pack=doc.versions[ver]||{delivered:false,groups:[]};pack.messages=rows.flatMap(r=>(r.messages||[]).map((message,index)=>({threadId:r.id,message,index})).filter(x=>x.message.story===doc.story&&x.message.storyVer===ver));if(pack.messages.length)pack.delivered=true;doc.versions[ver]=pack;}
   const target=bySource.get(doc.story)?.ver||null;if(target&&!doc.versions[target])doc.versions[target]={delivered:false,messages:[],groups:[]};
@@ -98,11 +121,12 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
   }
   if(Object.keys(doc.versions).length>80)throw Error('一个正文楼层的归档版本超过80个，请先导出备份后整理；本次未删除消息');
  }
- const switched=[...docs.values()].some(doc=>doc.activeVer!==(bySource.get(doc.story)?.ver||null));
+ const switched=[...docs.values()].some(doc=>!retained.has(doc.story)&&doc.activeVer!==(bySource.get(doc.story)?.ver||null));
  const allowedGroups=new Set();
  if(switched){
   const activeEffects=[...docs.values()].sort((a,b)=>(activeOrder.get(a.story)??a.source.index??-1)-(activeOrder.get(b.story)??b.source.index??-1)).flatMap(doc=>(doc.versions[doc.activeVer]?.groups||[]));
-  const wantedEffects=sources.flatMap(s=>docs.get(s.story)?.versions[s.ver]?.groups||[]),keys=new Map();
+  const ordered=[...sources,...hidden].sort((a,b)=>a.index-b.index);
+  const wantedEffects=ordered.flatMap(s=>{const doc=docs.get(s.story);return doc?.versions?.[s.ver??doc.activeVer]?.groups||[];}),keys=new Map();
   for(const effect of [...activeEffects,...wantedEffects])keys.set(JSON.stringify([effect.root,effect.space||'',effect.save||'']),effect);
   for(const [key,ref]of keys){
    const previous=activeEffects.filter(e=>belongs({id:e.root,space:e.space,save:e.save},ref)),wanted=wantedEffects.filter(e=>belongs({id:e.root,space:e.space,save:e.save},ref)),windows=rows.filter(r=>r.type==='group'&&belongs(r,ref));
@@ -113,9 +137,9 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
    for(const r of windows)r.members=[...next];allowedGroups.add(key);
   }
  }
- const obsolete=m=>m.story?.startsWith(prefix)&&bySource.get(m.story)?.ver!==m.storyVer;
+ const obsolete=m=>m.story?.startsWith(prefix)&&!retained.has(m.story)&&bySource.get(m.story)?.ver!==m.storyVer;
  const removed=[];
- for(const row of rows){const before=row.messages||[];row.messages=before.filter(m=>!m.story?.startsWith(prefix)||bySource.get(m.story)?.ver===m.storyVer);removed.push(...before.filter(m=>!row.messages.includes(m)).map(message=>({threadId:row.id,message})));if(row.alts?.versions){row.alts.versions=row.alts.versions.map(v=>v.filter(m=>!obsolete(m)));if(row.alts.versions.filter(v=>v.length).length<2)delete row.alts;}row.unread=Math.max(0,(row.unread||0)-before.filter(m=>!row.messages.includes(m)&&m.from!=='me'&&!['system','notice'].includes(m.kind)).length);}
+ for(const row of rows){const before=row.messages||[];row.messages=before.filter(m=>!obsolete(m));removed.push(...before.filter(m=>!row.messages.includes(m)).map(message=>({threadId:row.id,message})));if(row.alts?.versions){row.alts.versions=row.alts.versions.map(v=>v.filter(m=>!obsolete(m)));if(row.alts.versions.filter(v=>v.length).length<2)delete row.alts;}row.unread=Math.max(0,(row.unread||0)-before.filter(m=>!row.messages.includes(m)&&m.from!=='me'&&!['system','notice'].includes(m.kind)).length);}
  for(const source of sources){const doc=docs.get(source.story),pack=doc.versions[source.ver];
   const forbidden=new Set((pack.groups||[]).filter(e=>switched&&!allowedGroups.has(JSON.stringify([e.root,e.space||'',e.save||'']))).flatMap(e=>e.messageIds||[]));
   const remap=new Map();
@@ -126,7 +150,7 @@ export function reconcileStoryRows(input,archiveInput,snapshot,{allowEmpty=false
   if(remap.size)for(const row of rows)for(const list of row.alts?.versions||[])for(const m of list)if(remap.has(m.id))m.id=remap.get(m.id);
  }
  const needsDelivery=[];
- for(const doc of docs.values()){doc.activeVer=bySource.get(doc.story)?.ver||null;doc.updatedAt=Date.now();if(doc.activeVer&&!doc.versions[doc.activeVer].delivered&&bySource.get(doc.story).variants.some(v=>v.ver===doc.activeVer&&v.hasPhone))needsDelivery.push(doc.story);}
+ for(const doc of docs.values()){if(retained.has(doc.story))continue;doc.activeVer=bySource.get(doc.story)?.ver||null;doc.updatedAt=Date.now();if(doc.activeVer&&!doc.versions[doc.activeVer].delivered&&bySource.get(doc.story).variants.some(v=>v.ver===doc.activeVer&&v.hasPhone))needsDelivery.push(doc.story);}
  const phoneFloors=new Map(sources.filter(s=>s.orderAt>0&&s.variants.some(v=>v.ver===s.ver&&v.hasPhone)).map(s=>[s.story,s]));
  const now=Date.now();
  for(const row of rows)placePhoneMessages(row,phoneFloors,now);
