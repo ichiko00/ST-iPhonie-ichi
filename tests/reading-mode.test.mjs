@@ -1,16 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {chatVoicePreferences,initializeChatReadTranslations,saveChatReadTranslations} from '../core/chat-voice-preferences.js';
+import {chatVoicePreferences,initializeChatReadTranslations,saveChatReadTranslations,saveChatStreamingPlayback} from '../core/chat-voice-preferences.js';
 import {createQuickSwitches,registerQuickSwitchButton,QUICK_SWITCH_BUTTON} from '../host-quick-switches.js';
 const source=readFileSync(new URL('../index.js',import.meta.url),'utf8');
 function storyPlayer(){
  const ctx={chat:[{mes:'正在读的正文',swipe_id:0},{mes:'下一篇',swipe_id:0}],chatId:'a'};
- const events=[];
+ const events=[],options=[],validations=[];
  const deps={
   context:()=>ctx,active:true,storyReply:m=>!!m&&!m.is_user,settings:{general:{}},
-  player:{stop:msg=>events.push(msg),start:(queue,valid,_,options)=>{events.push([queue[0],options.startIndex]);return Promise.resolve();}},
-  sameSpokenLines:(a,b)=>a===b,messageLines:m=>m.raw.split('<img>')[0],
+  player:{stop:msg=>events.push(msg),start:(queue,valid,_,opts)=>{events.push([queue[0],opts.startIndex]);options.push(opts);validations.push(valid);return Promise.resolve();}},
+  sameSpokenLines:(a,b)=>JSON.stringify(a)===JSON.stringify(b),messageLines:m=>m.raw.split('<img>')[0],
   windowQueue:snap=>snap.raw?[snap.raw,'小剧场']:[],primeSpokenQueue:()=>{},
   playbackKey:snap=>'progress'+snap.id,readingProgress:()=>1
  };
@@ -21,7 +21,7 @@ function storyPlayer(){
   extract('playWindowFull','playWindowLine')+
   'return {id:playbackFloor,change:storyPlaybackChanged,play:playWindowFull};'
  )(...Object.values(deps));
- return {...model,events,ctx};
+ return {...model,events,options,validations,ctx,settings:deps.settings};
 }
 test('story controls keep the current chapter on another swipe, deletion or non-spoken edit',()=>{
  const p=storyPlayer();
@@ -45,6 +45,32 @@ test('normal play resumes, explicit replay and next start at zero, empty chapter
  p.ctx.chat[1].mes='';p.play(1,true);assert.equal(p.id(),0);
  p.ctx.chat[1].mes='新楼';p.play(1,true);assert.equal(p.id(),1);
  assert.deepEqual(p.events,[['正在读的正文',1],['正在读的正文',0],['新楼',0]]);
+});
+
+test('automatic full reading starts at the beginning and buffers three clips even when manual prebuffer is off',()=>{
+ const p=storyPlayer();p.settings.general.wholePrebuffer=false;
+ p.play(0,true,{startupSegments:3});
+ assert.deepEqual(p.events,[['正在读的正文',0]]);
+ assert.equal(p.options[0].startupSegments,3);assert.equal(p.options[0].prebuffer,true);
+ assert.equal(p.options[0].ahead,true);assert.equal(p.options[0].retainOnFailure,true);
+ p.play(0);assert.equal(p.options[1].prebuffer,false);assert.equal(p.options[1].startupSegments,undefined);
+});
+
+test('automatic reading validates narration as well as voiced dialogue during preparation',()=>{
+ const p=storyPlayer();p.ctx.chat[0].mes='同样的角色台词<img>旧旁白';
+ p.play(0,true,{startupSegments:3});assert.equal(p.validations[0](),true);
+ p.ctx.chat[0].mes='同样的角色台词<img>更新后的旁白';assert.equal(p.validations[0](),false);
+});
+
+test('the QR gesture saves streaming preference and primes audio, without generating speech or reading old text',()=>{
+ const ctx={getCurrentChatId:()=> 'A',chatMetadata:{},saveMetadataDebounced(){}},events=[];
+ const code=source.slice(source.indexOf('function setStreamingPlayback('),source.indexOf('function paintVoiceOnly('));
+ const deps={context:()=>ctx,saveChatStreamingPlayback,streamingPlayback:{cancel:()=>events.push('cancel')},
+  preparing:{abort:()=>events.push('abort-preparation')},player:{sink:{unlock:()=>events.push('unlock')}},
+  speech:{prime:()=>events.push('prime')},publishChatVoicePreferences:()=>events.push('publish')};
+ const set=Function(...Object.keys(deps),code+';return setStreamingPlayback;')(...Object.values(deps));
+ set(true);assert.equal(chatVoicePreferences(ctx).streamingPlayback,true);assert.deepEqual(events,['abort-preparation','unlock','prime','publish']);
+ set(false);assert.equal(chatVoicePreferences(ctx).streamingPlayback,false);assert.deepEqual(events.slice(-2),['cancel','publish']);
 });
 const code=source.slice(source.indexOf('function switchVoiceMode('),source.indexOf('function playWindowFull('));
 const intro={role:'旁白',narration:true,text:'intro',readingIndex:0};
@@ -87,9 +113,9 @@ test('translation preference belongs to the chat and survives a save and a switc
  assert.equal(chatVoicePreferences(ctx).readTranslations,false);
  b.myPhoneVoiceOnly=true;
  active='A';ctx.chatMetadata=JSON.parse(JSON.stringify(a));
- assert.deepEqual(chatVoicePreferences(ctx,false),{available:true,voiceOnly:false,readTranslations:true});
+ assert.deepEqual(chatVoicePreferences(ctx,false),{available:true,voiceOnly:false,streamingPlayback:false,readTranslations:true});
  active='B';ctx.chatMetadata=JSON.parse(JSON.stringify(b));
- assert.deepEqual(chatVoicePreferences(ctx,true),{available:true,voiceOnly:true,readTranslations:false});
+ assert.deepEqual(chatVoicePreferences(ctx,true),{available:true,voiceOnly:true,streamingPlayback:false,readTranslations:false});
  assert.equal(writes,3);
  active='';
  assert.equal(chatVoicePreferences(ctx).available,false);
@@ -105,21 +131,37 @@ test('QR Assistant registers one MyPhone button and releases only its registrati
  assert.deepEqual(win.qrAssistantExtensionApi,[other]);
 });
 
-test('quick popup applies both switches to the shared preferences and refreshes after reopening',()=>{
- const controls=Object.fromEntries(['[data-preference="readTranslations"]','[data-preference="voiceOnly"]','[data-chat-status]','[data-close]'].map(key=>[key,new EventTarget()]));
+test('quick popup applies all switches to the shared preferences and refreshes after reopening',()=>{
+ const controls=Object.fromEntries(['[data-preference="readTranslations"]','[data-preference="voiceOnly"]','[data-preference="streamingPlayback"]','[data-chat-status]','[data-close]'].map(key=>[key,new EventTarget()]));
  const dialog=new EventTarget();
  Object.assign(dialog,{querySelector:key=>controls[key],setAttribute(){},showModal(){this.open=true;},close(){this.open=false;},remove(){}});
  const doc={createElement:()=>dialog,body:{append(){}}};
  let values={available:true,readTranslations:false,voiceOnly:false};
- const popup=createQuickSwitches({doc,preferences:()=>values,setReadTranslations:on=>values.readTranslations=on,setVoiceOnly:on=>values.voiceOnly=on,notice(){}});
+ const popup=createQuickSwitches({doc,preferences:()=>values,setReadTranslations:on=>values.readTranslations=on,setVoiceOnly:on=>values.voiceOnly=on,setStreamingPlayback:on=>values.streamingPlayback=on,notice(){}});
  popup.open();
- const translation=controls['[data-preference="readTranslations"]'],voice=controls['[data-preference="voiceOnly"]'];
+ const translation=controls['[data-preference="readTranslations"]'],voice=controls['[data-preference="voiceOnly"]'],streaming=controls['[data-preference="streamingPlayback"]'];
  assert.equal(translation.checked,false);
+ assert.equal(streaming.checked,false);assert.match(dialog.innerHTML,/流式播放/);
  translation.checked=voice.checked=true;
  translation.dispatchEvent(new Event('change'));
  voice.checked=true;voice.dispatchEvent(new Event('change'));
  assert.equal(values.readTranslations,true);assert.equal(values.voiceOnly,true);
+ streaming.checked=true;streaming.dispatchEvent(new Event('change'));assert.equal(values.streamingPlayback,true);
  popup.close();values={available:true,readTranslations:false,voiceOnly:false};popup.open();
  assert.equal(translation.checked,false);assert.equal(voice.checked,false);
+ assert.equal(streaming.checked,false);
+ values.available=false;popup.refresh();assert.equal(streaming.disabled,true);
  popup.dispose();
+});
+
+test('streaming playback defaults off and persists only in its own chat metadata',()=>{
+ let chat='A',writes=0;
+ const a={},b={},ctx={getCurrentChatId:()=>chat,chatMetadata:a,saveMetadataDebounced:()=>writes++};
+ assert.equal(chatVoicePreferences(ctx).streamingPlayback,false);assert.deepEqual(a,{});
+ assert.equal(saveChatStreamingPlayback(ctx,false),false);assert.equal(writes,0);
+ assert.equal(saveChatStreamingPlayback(ctx,true),true);assert.equal(saveChatStreamingPlayback(ctx,true),false);
+ chat='B';ctx.chatMetadata=b;assert.equal(chatVoicePreferences(ctx).streamingPlayback,false);
+ chat='A';ctx.chatMetadata=JSON.parse(JSON.stringify(a));assert.equal(chatVoicePreferences(ctx).streamingPlayback,true);
+ saveChatStreamingPlayback(ctx,false);assert.equal(chatVoicePreferences(ctx).streamingPlayback,false);assert.equal(writes,2);
+ chat='';assert.equal(chatVoicePreferences(ctx).streamingPlayback,false);assert.throws(()=>saveChatStreamingPlayback(ctx,true),/请先打开一个聊天/);
 });

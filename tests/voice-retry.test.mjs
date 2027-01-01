@@ -281,8 +281,8 @@ test('MiMo automatic recovery integrates with the real player without skipping o
  assert.ok(!f.states.some(s=>s.retryPending));
 });
 
-test('MiMo content recovery continues full narration once in normal, ahead and prebuffer modes',async()=>{
- for(const mode of [{},{ahead:true},{prebuffer:true}]){
+test('MiMo content recovery continues full narration once in normal, ahead, prebuffer and streaming modes',async()=>{
+ for(const mode of [{},{ahead:true},{prebuffer:true},{ahead:true,startupSegments:3}]){
   const f=readingFixture(),calls=[];f.player.providers=provider(async(url,init)=>{
    const text=JSON.parse(init.body).text;calls.push(text);
    if(text===lines[1].text&&calls.filter(t=>t===text).length===1)return contentRefusals[2]();

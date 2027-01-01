@@ -13,6 +13,80 @@ const lines=[{role:'A',text:'one'},{role:'A',text:'two'},{role:'A',text:'three'}
 
 const tick=()=>new Promise(r=>setTimeout(r,0));
 const output=f=>f.events.filter(e=>!e.startsWith('make:'));
+const bufferTick=()=>new Promise(resolve=>setTimeout(resolve,100));
+
+test('streaming full reading waits for three ready clips without duration probing, then rolls ahead',async()=>{
+ const f=fixture(),make=f.player.make,resolvers=new Map();let finish;
+ f.settings.general.cacheEnabled=false;
+ f.player.make=async(line,...args)=>{await new Promise(resolve=>resolvers.set(line.text,resolve));return make(line,...args);};
+ f.player.sink.play=async blob=>{f.events.push('play:'+await blob.text());await new Promise(resolve=>finish=resolve);};
+ const queue=[...lines,{role:'A',text:'four'},{role:'A',text:'five'}];
+ const job=f.player.start(queue,()=>true,null,{ahead:true,startupSegments:3,retainOnFailure:true});await tick();
+ assert.deepEqual([...resolvers.keys()],['one','two']);assert.equal(f.player.buffering,true);
+ resolvers.get('one')();await tick();resolvers.get('two')();await bufferTick();
+ assert.deepEqual(output(f),[]);assert.ok(resolvers.has('three'));assert.ok(resolvers.has('four'));
+ resolvers.get('three')();await bufferTick();assert.deepEqual(output(f),['play:one']);assert.equal(f.player.buffering,false);
+ assert.ok(!resolvers.has('five'));resolvers.get('four')();finish();await tick();
+ assert.deepEqual(output(f),['play:one','play:two']);assert.ok(resolvers.has('five'));
+ f.player.stop();finish();resolvers.get('five')();await job;
+ for(const line of queue)assert.ok(f.events.filter(e=>e==='make:'+line.text).length<=1);
+});
+
+test('short streaming replies buffer only the one or two available clips',async()=>{
+ for(const count of [1,2]){
+  const f=fixture();await f.player.start(lines.slice(0,count),()=>true,null,{startupSegments:3});
+  assert.deepEqual(output(f),lines.slice(0,count).map(line=>'play:'+line.text));assert.equal(f.player.phase,'idle');
+ }
+});
+
+test('streaming buffer waits before system narration and skips speech-only or unconfigured clips',async()=>{
+ const f=fixture(),make=f.player.make;let release;
+ f.player.make=async(...args)=>{await new Promise(resolve=>release=resolve);return make(...args);};
+ const job=f.player.start([{role:'narrator',narration:true,text:'intro'},lines[0]],()=>true,null,{startupSegments:3});await bufferTick();
+ assert.deepEqual(output(f),[]);release();await job;assert.deepEqual(output(f),['speech:intro','play:one']);
+ const g=fixture();await g.player.start([{role:'narrator',narration:true,text:'system only'}],()=>true,null,{startupSegments:3});
+ assert.deepEqual(output(g),['speech:system only']);
+ const h=fixture();await h.player.start([{role:'unconfigured',text:'unknown'},lines[0]],()=>true,null,{startupSegments:3});
+ assert.deepEqual(output(h),['play:one']);
+});
+
+test('stopping or invalidating streaming preparation exits promptly without late playback',async()=>{
+ for(const action of ['stop','invalidate']){
+  const f=fixture(),make=f.player.make,releases=[];let valid=true;
+  f.player.make=async(...args)=>{await new Promise(resolve=>releases.push(resolve));return make(...args);};
+  const job=f.player.start(lines,()=>valid,null,{startupSegments:3});await tick();
+  if(action==='stop')f.player.stop();else valid=false;
+  await job;assert.deepEqual(output(f),[]);assert.equal(f.player.buffering,false);assert.equal(f.player.phase,'idle');
+  releases.forEach(resolve=>resolve());await tick();assert.deepEqual(output(f),[]);assert.equal(releases.length,2);
+ }
+});
+
+test('streaming prebuffer preserves exhausted provider retries and resumes the failed segment using ready audio',async()=>{
+ const f=fixture(),make=f.player.make;let failures=0,repaired=false;
+ f.player.make=(line,...args)=>{
+  if(line.text==='two'&&!repaired){failures++;throw Object.assign(Error('MiMo 请求重试已用尽'),{retryHandled:true,contentBlocked:true});}
+  return make(line,...args);
+ };
+ await f.player.start(lines,()=>true,null,{ahead:true,startupSegments:3,retainOnFailure:true});
+ assert.deepEqual(output(f),['play:one']);assert.equal(f.player.phase,'paused');assert.equal(f.player.retryPending,true);
+ assert.equal(f.player.index,1);assert.equal(f.player.queue.length,3);assert.equal(failures,1);
+ repaired=true;await f.player.toggle();
+ assert.deepEqual(output(f),['play:one','play:two','play:three']);assert.equal(f.player.phase,'idle');
+ assert.equal(f.events.filter(event=>event==='make:three').length,1);
+});
+
+test('pausing the streaming startup buffer preserves the pause until explicitly resumed',async()=>{
+ const f=fixture(),make=f.player.make,releases=[];
+ f.player.make=async(...args)=>{await new Promise(resolve=>releases.push(resolve));return make(...args);};
+ const job=f.player.start(lines.slice(0,2),()=>true,null,{startupSegments:3});await tick();await f.player.toggle();
+ releases.forEach(resolve=>resolve());await bufferTick();assert.equal(f.player.phase,'paused');assert.deepEqual(output(f),[]);
+ await f.player.toggle();await job;assert.deepEqual(output(f),['play:one','play:two']);
+});
+
+test('streaming startup remains cancellable when audio duration probes never return',async()=>{
+ const f=fixture();f.player.sink.duration=()=>new Promise(()=>{});
+ await f.player.start(lines,()=>true,null,{startupSegments:3});assert.deepEqual(output(f),['play:one','play:two','play:three']);
+});
 test('first segment plays while later synthesis is still pending, with bounded concurrency and window',async()=>{
  const f=fixture(),make=f.player.make,resolvers=new Map();let active=0,max=0,releasePlay;
  f.settings.general.cacheEnabled=false;

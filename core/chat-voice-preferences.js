@@ -8,6 +8,7 @@ export function chatVoicePreferences(ctx, defaultReadTranslations = true) {
   return {
     available: !!meta,
     voiceOnly: meta?.myPhoneVoiceOnly === true,
+    streamingPlayback: meta?.myPhoneStreamingPlayback === true,
     readTranslations: typeof meta?.myPhoneReadTranslations === 'boolean'
       ? meta.myPhoneReadTranslations
       : defaultReadTranslations !== false,
@@ -28,6 +29,16 @@ export function saveChatReadTranslations(ctx, enabled) {
   const value = enabled === true;
   if (meta.myPhoneReadTranslations === value) return false;
   meta.myPhoneReadTranslations = value;
+  ctx.saveMetadataDebounced?.();
+  return true;
+}
+
+export function saveChatStreamingPlayback(ctx, enabled) {
+  const meta = metadataOf(ctx);
+  if (!meta) throw Error('请先打开一个聊天');
+  const value = enabled === true;
+  if ((meta.myPhoneStreamingPlayback === true) === value) return false;
+  meta.myPhoneStreamingPlayback = value;
   ctx.saveMetadataDebounced?.();
   return true;
 }

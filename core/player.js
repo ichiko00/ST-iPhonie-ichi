@@ -311,6 +311,7 @@ export class DialoguePlayer {
   this.stepwise = false; this.boundary = false;
   this.narrationDropped = false;
   this.retainOnFailure = false; this.retryPending = false;
+  this.buffering = false; this.bufferSeconds = 0;
   this.skipped = [];
   this.wake?.();
   this.wake = null;
@@ -318,7 +319,7 @@ export class DialoguePlayer {
   this.emit('idle', message);
  }
  /** ahead: while a line plays, the next one is already being made (a call: no pause between its sentences). */
- start(lines, valid = () => true, settingsOverride = null, {ahead = false, stepwise = false, prebuffer = false, retainOnFailure = false, onStart, onFailure, startAt=0, startIndex = startAt, offset = 0, session = null} = {}) {
+ start(lines, valid = () => true, settingsOverride = null, {ahead = false, stepwise = false, prebuffer = false, startupSegments = 0, retainOnFailure = false, onStart, onFailure, startAt=0, startIndex = startAt, offset = 0, session = null} = {}) {
   this.stop();
   this.settingsOverride = settingsOverride;
   this.lookahead = ahead;
@@ -326,8 +327,9 @@ export class DialoguePlayer {
   this.onFailure=onFailure;
   this.onLineStart=onStart;
   const config=settingsOverride||this.settings();
-  this.prebuffer=prebuffer||!!(ahead && lines.some(line=>this.isFishFreeLine(findRoute(config.routes,line.role),config)));
-  this.startupBuffer = prebuffer && !session;
+  this.startupSegments = Math.max(0, Math.min(4, Math.floor(Number(startupSegments) || 0)));
+  this.prebuffer=prebuffer||this.startupSegments>0||!!(ahead && lines.some(line=>this.isFishFreeLine(findRoute(config.routes,line.role),config)));
+  this.startupBuffer = (prebuffer || this.startupSegments > 0) && !session;
   this.buffering = false;this.playNow = false;
   this.stepwise = stepwise;
   if (!lines.length) return;
@@ -550,13 +552,14 @@ export class DialoguePlayer {
    entry.job = Promise.resolve().then(() => {
     if (!this.canContinue(epoch)) return null;
     return this.bufferedMake(line, route, s, signal, () => {}, () => this.canContinue(epoch));
-   }).then(value => ({value}), error => ({error})).finally(() => {
+   }).then(value => (entry.result = {value}), error => (entry.result = {error})).finally(() => {
     state.active--;
     if (this.current(epoch)) this.fillBuffer(epoch, signal);
    });
   }
  }
  async bufferStartup(epoch,signal) {
+  if (this.startupSegments > 0) return this.bufferSegmentsStartup(epoch, signal);
   this.fillBuffer(epoch,signal);
   const first=this.queue[this.index],entry=this.buffered.get(first);
   if(!entry)return;
@@ -578,6 +581,32 @@ export class DialoguePlayer {
    await new Promise(resolve=>setTimeout(resolve,80));
   }
   if(this.current(epoch))this.buffering=false;
+ }
+ // Automatic full reading waits for several clips even when their durations cannot be probed (e.g. on iOS).
+ async bufferSegmentsStartup(epoch, signal) {
+  this.buffering = true;
+  try {
+   while (this.canContinue(epoch) && !this.playNow) {
+    if (!await this.waitForResume(epoch)) return;
+    this.fillBuffer(epoch, signal);
+    const s = this.settingsOverride || this.settings();
+    const targets = this.queue.slice(this.index).filter(line => {
+     if (systemNarration(line, s)) return false;
+     const route = findRoute(s.routes, line.role);
+     return !!(route?.voice?.trim() || route?.engine === 'fish' && s.connections.fish.params.references.length || route?.engine === 'mini' && s.connections.mini.params.timbre_weights.length);
+    }).slice(0, this.startupSegments);
+    const ready = targets.filter(line => this.sessionAudio.has(this.lineId(line))).length;
+    this.bufferSeconds = targets.reduce((sum, line) => sum + (this.durations.get(this.lineId(line)) || 0), 0);
+    // Let run() report an exhausted retry at its actual position, retaining the full queue and prepared audio.
+    if (ready === targets.length || targets.some(line => { const result = this.buffered.get(line)?.result; return result && !result.value; })) return;
+    this.emit('generating', `流式播放缓冲 · 已备 ${ready}/${targets.length} 段`);
+    await new Promise(resolve => {
+     const done = () => { clearTimeout(timer); signal.removeEventListener('abort', done); resolve(); };
+     const timer = setTimeout(done, 80);
+     signal.addEventListener('abort', done, {once: true});
+    });
+   }
+  } finally { if (this.current(epoch)) this.buffering = false; }
  }
  async run(epoch) {
   const signal = this.controller.signal;
