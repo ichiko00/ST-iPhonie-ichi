@@ -256,32 +256,66 @@ export function browserSpeech(win = globalThis) {
   if (!synth || !Utterance) return null;
   const list = () => { try { return synth.getVoices() || []; } catch { return []; } };
   const chinese = v => /^(zh|cmn)/i.test(v.lang || '');
-  let primed = false;
+  let primed = false, active = null;
+  const later = (fn, ms) => (win.setTimeout || globalThis.setTimeout)(fn, ms);
+  const clear = id => (win.clearTimeout || globalThis.clearTimeout)(id);
+  // Keep the utterance alive, and settle it ourselves: cancel() is not guaranteed to
+  // send end/error on every WebView. An end raised by cancel must not skip a paragraph.
+  const stop = () => {
+    active?.finish(stopped());
+    try { synth.cancel(); } catch {}
+  };
   return {
     voices: () => list().map(v => ({id: v.voiceURI || v.name, name: v.name, lang: v.lang || '', local: v.localService !== false})),
     /** Says the text; resolves when it is said, rejects as stopped when the signal aborts. */
     speak(text, {voice = '', rate = 1, volume = 1, lang = ''} = {}, signal = new AbortController().signal) {
       signal.throwIfAborted();
       return new Promise((resolve, reject) => {
-        try { synth.cancel(); } catch {}
+        if (active) stop();
         const u = new Utterance(String(text)), all = list();
         const v = all.find(x => (x.voiceURI || x.name) === voice) || (!voice && all.find(chinese)) || null;
         if (v) { u.voice = v; u.lang = v.lang; } else u.lang = lang || 'zh-CN';
         u.rate = rate; u.volume = Math.max(0, Math.min(1, volume));
-        let done = false;
-        const finish = error => { if (done) return; done = true; signal.removeEventListener('abort', abort); if (error) reject(error); else resolve(); };
-        const abort = () => { try { synth.cancel(); } catch {} finish(stopped()); };
+        let done = false, timer;
+        const entry = {utterance:u, finish:null, arm:null, pause:() => clear(timer)};
+        const finish = error => {
+          if (done) return; done = true; clear(timer);
+          signal.removeEventListener('abort', abort);
+          u.onend = u.onerror = u.onstart = u.onboundary = null;
+          if (active === entry) active = null;
+          if (error) reject(error); else resolve();
+        };
+        const abort = () => { if (active === entry) stop(); else finish(stopped()); };
+        // A missing start/end must leave a recoverable position, never an eternal
+        // playing state or a successful completion. Allow slow voices ample time.
+        const arm = ms => {
+          clear(timer);
+          timer = later(() => {
+            if (done || active !== entry) return;
+            finish(Object.assign(Error('系统朗读没有继续，请点继续重读本段'), {code:'SPEECH_STALLED'}));
+            try { synth.cancel(); } catch {}
+          }, ms);
+        };
+        const speakingTimeout = Math.max(30000, String(text).length * 1000 / Math.max(.5, rate));
+        entry.finish = finish; entry.arm = () => arm(speakingTimeout); active = entry;
+        u.onstart = entry.arm;
+        u.onboundary = entry.arm;
         u.onend = () => finish();
         u.onerror = e => finish(['interrupted', 'canceled'].includes(e?.error) ? stopped() : Error('系统朗读出错' + (e?.error ? '：' + e.error : '')));
         signal.addEventListener('abort', abort, {once: true});
-        synth.speak(u);
+        try {
+          // cancel() does not reset the synthesizer's paused state.
+          if (synth.paused) synth.resume();
+          arm(15000);
+          synth.speak(u);
+        } catch (error) { finish(error); }
       });
     },
     /** Inside a tap: a silent word, so a phone lets the speech that comes later (after the lines before it) be heard. */
     prime() { if (primed) return; primed = true; try { const u = new Utterance(' '); u.volume = 0; synth.speak(u); } catch {} },
-    pause() { try { synth.pause(); } catch {} },
-    resume() { try { synth.resume(); } catch {} },
-    stop() { try { synth.cancel(); } catch {} },
+    pause() { active?.pause(); try { synth.pause(); } catch {} },
+    resume() { active?.arm?.(); try { synth.resume(); } catch {} },
+    stop,
   };
 }
 

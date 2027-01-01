@@ -108,7 +108,7 @@ export function createVoiceIsland({doc = document, enabled, latest, now, play, p
       if ((row.dataset.state || '') !== state) { if (state) row.dataset.state = state; else delete row.dataset.state; }
     }
     follow();
-    // 整篇朗读: while the 旁白 reads, no line is the one playing, but the reply is.
+    // Full reading rows include narration and translations, using the queue index.
     const mineAll = s && s.id === r.id && BUSY.includes(s.phase), pausedAll = s && s.id === r.id && s.phase === 'paused';
     const said = s?.id===r.id&&[...BUSY,'paused'].includes(s.phase)?s.line||r.lines[s.index]:null;
     text('[data-vi-speaker]',said?lineLabel(said):'整条朗读');
@@ -116,7 +116,7 @@ export function createVoiceIsland({doc = document, enabled, latest, now, play, p
     const t=s?.id===r.id?s.transport:null,slider=el.querySelector('[data-vi-progress]');
     slider.disabled=!t?.duration||t.system||!['playing','paused'].includes(s?.phase);slider.max=String(t?.totalSeconds||t?.duration||1);if(doc.activeElement!==slider)slider.value=String(Math.min(t?.totalSeconds?t.elapsed:t?.position||0,Number(slider.max)));slider.setAttribute('aria-label',t?.totalSeconds?'整条播放进度':'当前段落播放进度');
     text('[data-vi-time]',t?.system?'系统朗读 · 可点选段落':`${clock(t?.totalSeconds?t.elapsed:t?.position)} / ${t?.totalSeconds?clock(t.totalSeconds):t?.duration?clock(t.duration):'--:--'} · ${t?.totalSeconds?'整条':'本段'}`);
-    text('[data-vi-buffer]',t?.buffering?`开播缓冲 · 已备 ${Math.floor(t.bufferSeconds)} 秒`:t?(t.ready>=t.total?'音频已就绪':s.phase==='generating'?'正在准备音频':'边听边缓存'):'');el.querySelector('[data-vi=now]').hidden=!t?.buffering;
+    text('[data-vi-buffer]',pausedAll?(s.message||'已暂停'):t?.buffering?`开播缓冲 · 已备 ${Math.floor(t.bufferSeconds)} 秒`:t?(t.ready>=t.total?'音频已就绪':s.phase==='generating'?'正在准备音频':'边听边缓存'):'');el.querySelector('[data-vi=now]').hidden=!t?.buffering;
     for(const button of el.querySelectorAll('.vi-skip')){button.disabled=!t?.duration||t.system||!['playing','paused'].includes(s?.phase);button.title=t?.system?'系统朗读不支持精确跳秒':'在已准备的音频范围内跳转';}
     edge.title = mineAll ? '正文朗读中 · 点击展开' : pausedAll ? '正文朗读已暂停 · 点击展开' : '展开正文朗读播放器';
     edge.setAttribute('aria-label', edge.title);

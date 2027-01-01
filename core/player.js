@@ -309,6 +309,7 @@ export class DialoguePlayer {
   this.settingsOverride = null;
   this.resumePhase = null;
   this.stepwise = false; this.boundary = false;
+  this.narrationDropped = false;
   this.skipped = [];
   this.wake?.();
   this.wake = null;
@@ -351,12 +352,12 @@ export class DialoguePlayer {
    buffering:!!this.buffering,bufferSeconds:this.bufferSeconds||0,ready:lines.filter(l=>this.sessionAudio.has(this.lineId(l))).length,total:lines.length};
  }
  setRate(rate) { this.rate=Math.max(.75,Math.min(2,Number(rate)||1));this.sink.setRate?.(this.rate*(this.localRate||1));this.change(this.snapshot()); }
- jump(index,offset=0) {
+ jump(index,offset=0,{resume=false}={}) {
   if(!this.history?.[index] || !this.valid()) return;
   const lines=this.history,valid=this.valid,settings=this.settingsOverride,session={audio:this.sessionAudio,durations:this.durations};
   const paused=this.phase==='paused';
   const job=this.start(lines,valid,settings,{ahead:true,prebuffer:this.prebuffer,stepwise:this.stepwise,startIndex:index,offset,session});
-  if(paused)this.toggle();return job;
+  if(paused&&!resume)this.toggle();return job;
  }
  seekTo(seconds) {
   const t=this.transport();let index=t.index,offset=Math.max(0,Number(seconds)||0);
@@ -594,9 +595,13 @@ export class DialoguePlayer {
       this.emit('playing', '正在朗读 · ' + line.role);
       try { await this.speech.speak(line.text, { voice:line.translationRead&&s.narration.systemVoice&&!this.speech.voices?.().some(v=>v.id===s.narration.systemVoice&&/^(zh|cmn)/i.test(v.lang))?'':s.narration.systemVoice, rate:s.narration.rate*this.rate,volume:this.volume,lang:line.translationRead?'zh-CN':'' }, signal); said = true; }
       catch (error) {
-       if (error?.name !== 'AbortError' || !this.current(epoch)) throw error;
-       // Paused (see toggle): this piece again on resuming. 整篇朗读 turned off under it (dropNarration): on with the lines.
-       if (this.phase !== 'paused') { said = true; continue; }
+       if (!this.current(epoch) || (error?.name !== 'AbortError' && error?.code !== 'SPEECH_STALLED')) throw error;
+       // Only an explicit removal counts as skipped. iOS interruption is not completion.
+       if (this.narrationDropped && !line.translationRead) { said = true; continue; }
+       if (this.phase !== 'paused') {
+        this.resumePhase = 'generating';
+        this.emit('paused', '系统朗读被打断，点继续重读本段');
+       }
        if (!await this.waitForResume(epoch)) return;
       }
      }
@@ -749,8 +754,10 @@ export class DialoguePlayer {
  /** 整篇朗读 turned off part way through a reply: the lines go on, the story between them does not. */
  dropNarration() {
   if (!this.queue.some(line => line.narration)) return;
+  this.narrationDropped = true;
   const current = this.queue[this.index];
   this.queue = [...this.queue.slice(0, this.index + 1), ...this.queue.slice(this.index + 1).filter(line => !line.narration||line.translationRead)];
+  this.history = this.queue;
   if (current?.narration && !current.translationRead && this.engine === 'system' && this.phase === 'playing') this.speech?.stop();
  }
  async unlockAndRun() {
