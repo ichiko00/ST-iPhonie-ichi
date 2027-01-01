@@ -68,7 +68,7 @@ let bedtimeHost = null, stopChatClock = null;
 import { createStoryHost } from './host-story.js';
 import { createJournalHost } from './host-journal.js';
 import { extractStoryTimeDetail, resolveStoryClock } from './core/story/facts/scene-frame.js';
-const RUNTIME_VERSION='1.1.60-myphone.6';
+const RUNTIME_VERSION='1.1.60-myphone.7';
 const base=new URL('.',import.meta.url),marker=globalThis.crypto?.randomUUID?.()||'unavailable';
 let stopDiagnostics=null,storyWork=null,viewportDecorator=null,longTaskMonitor=null,cancelIdleCover=null,lastContextCapture=null;
 function cleanupPerfAndXray(){viewportDecorator?.dispose?.();viewportDecorator=null;longTaskMonitor?.dispose?.();longTaskMonitor=null;cancelIdleCover?.();cancelIdleCover=null;lastContextCapture=null;}
@@ -335,7 +335,7 @@ function switchVoiceMode(id,stepwise){
  for(const line of queue){const old=previous.find(l=>same(l,line));if(!old)continue;const oldId=player.lineId(old),key=player.lineId(line);if(player.sessionAudio.has(oldId))session.audio.set(key,player.sessionAudio.get(oldId));if(player.durations.has(oldId))session.durations.set(key,player.durations.get(oldId));}
  if(index>=queue.length){player.stop('当前内容已读完');voiceIsland?.refresh();return;}
  selectedMessage=playbackMessage=snap;readingKey=playbackKey(snap,queue);primeSpokenQueue(queue);
- const job=player.start(queue,()=>voiceUnchanged(snap),null,{ahead:true,prebuffer:settings.general.wholePrebuffer!==false,stepwise,startIndex:index,offset,session});
+ const job=player.start(queue,()=>voiceUnchanged(snap),null,{ahead:true,prebuffer:settings.general.wholePrebuffer!==false,retainOnFailure:true,stepwise,startIndex:index,offset,session});
  if(manualPause)player.toggle();voiceIsland?.refresh();return job;
 }
 function playWindowFull(id,fromStart=false){
@@ -346,7 +346,7 @@ function playWindowFull(id,fromStart=false){
  voiceWindowStep=false;selectedMessage=playbackMessage=snap;
  readingKey=playbackKey(snap,queue);
  const resume=fromStart?0:Math.min(readingProgress(readingKey),queue.length-1);primeSpokenQueue(queue);
- return player.start(queue,()=>voiceUnchanged(snap),null,{ahead:true,prebuffer:settings.general.wholePrebuffer!==false,startIndex:resume});
+ return player.start(queue,()=>voiceUnchanged(snap),null,{ahead:true,prebuffer:settings.general.wholePrebuffer!==false,retainOnFailure:true,startIndex:resume});
 }
 function playWindowLine(id,index,{stepwise=false}={}){
  if(!Number.isInteger(index)||index<0)return;
@@ -360,7 +360,7 @@ function playWindowLine(id,index,{stepwise=false}={}){
  const queue=windowQueue(snap,stepwise);if(!queue[index])return;
  playbackMessage=selectedMessage=snap;voiceWindowStep=stepwise;
  readingKey=playbackKey(snap,queue);primeSpokenQueue(queue);
- return player.start(queue,()=>voiceUnchanged(snap),null,{ahead:true,prebuffer:settings.general.wholePrebuffer!==false,startIndex:index,stepwise});
+ return player.start(queue,()=>voiceUnchanged(snap),null,{ahead:true,prebuffer:settings.general.wholePrebuffer!==false,retainOnFailure:true,startIndex:index,stepwise});
 }
 function openVoiceWindow(id){if(!voiceOn())throw Error('请先打开正文语音');const snap=currentMessage(id);if(!snap||!messageLines(snap).length)throw Error('这层楼还没有配音台词');voiceWindowMessage=snap;voiceWindowTail=context()?.chat?.at(-1);if(!settings.general.voiceIsland)backend.updateGeneral({voiceIsland:true});voiceIsland?.open();}
 
@@ -564,7 +564,7 @@ async function playMessage(id, index) {
   healed.delete(id); redrawMessage(id,snap.message); scheduleRender(); notice('这句台词和消息内容对不上了，已经重新画好，请再点一次'); return;
  }
  selectedMessage = playbackMessage = snap;
- if (!whole) return player.start([lines[index]], () => unchanged(snap));
+ if (!whole) return player.start([lines[index]], () => unchanged(snap), null, {retainOnFailure:true});
  const stopped = interruptedAt(id);
  interruptedReply = null;
  const narration = settings.narration;
@@ -578,10 +578,10 @@ async function playMessage(id, index) {
   if (startAt >= queue.length) { player.stop('播放完成'); return; }
  }
  if (queue.some(line => line.narration) && narration?.voice !== 'role') speech?.prime();
- return player.start(queue, () => unchanged(snap), null, {ahead:true, startAt,
+ return player.start(queue, () => unchanged(snap), null, {ahead:true, retainOnFailure:true, startAt,
   onFailure:(failedAt, keptQueue)=>{ interruptedReply = {snap, index:failedAt, queue:keptQueue}; }});
 }
-function playStepMessage(id){const snap=currentMessage(id);if(!snap)return;const same=playbackMessage&&unchanged(playbackMessage)&&playbackMessage.id===id;if(same&&player.stepwise&&['playing','generating','paused'].includes(player.phase))return player.toggle();const current=same?player.queue[player.index]?.uiIndex:0,lines=messageLines(snap).map((line,uiIndex)=>({...line,uiIndex}));selectedMessage=playbackMessage=snap;return player.start(lines.slice(Number.isInteger(current)?current:0),()=>unchanged(snap),null,{ahead:true,stepwise:true});}
+function playStepMessage(id){const snap=currentMessage(id);if(!snap)return;const same=playbackMessage&&unchanged(playbackMessage)&&playbackMessage.id===id;if(same&&player.stepwise&&['playing','generating','paused'].includes(player.phase))return player.toggle();const current=same?player.queue[player.index]?.uiIndex:0,lines=messageLines(snap).map((line,uiIndex)=>({...line,uiIndex}));selectedMessage=playbackMessage=snap;return player.start(lines.slice(Number.isInteger(current)?current:0),()=>unchanged(snap),null,{ahead:true,stepwise:true,retainOnFailure:true});}
 // 视觉小说: one line of a message, only when it has a voice (the stage never stops to ask for one).
 const lineVoiced=line=>{if(!line)return false;const r=seen().routes.find(x=>x.name===line.role),c=settings.connections;return !!(r&&(r.voice?.trim()||(r.engine==='fish'&&c.fish?.params?.references?.length)||(r.engine==='mini'&&c.mini?.params?.timbre_weights?.length)));};
 // playbackMessage stays empty: the stage plays the story's sounds itself (the voice would play them again).
@@ -590,7 +590,7 @@ function playLine(id,index){const snap=currentMessage(id);if(!snap)return;const 
 function narrateLine(text){if(settings.narration?.voice==='role'?!lineVoiced({role:NARRATOR}):!speech)return;if(settings.narration?.voice!=='role')speech.prime();playbackMessage=null;player.start([{role:NARRATOR,narration:true,emotion:'calm',text,translation:text}],()=>active);}
 function playSelected(){const snap=selectedDialogue();if(snap)return playMessage(snap.id);notice('当前聊天还没有可朗读的台词');}
 let lastStatusFloorId = null;
-function status(value){if(readingKey&&playbackMessage){const line=player?.queue[player.index];if(['playing','paused','generating','waiting'].includes(value.phase)&&Number.isInteger(line?.readingIndex??line?.uiIndex))readingProgress(readingKey,line.readingIndex??line.uiIndex);if(value.phase==='idle'&&/^播放完成/.test(value.message||'')){readingProgress(readingKey,null);readingKey=null;}}const inVn=!!vnHost?.showing;vnHost?.status(value.phase);try{soundHost?.voice(value,playbackMessage,playbackMessage?parsed(playbackMessage.raw).lines:[]);}catch{}try{musicHost?.voice(value.phase);}catch{}if(!inVn)floating?.update(value);const label=document.querySelector('#myphone-extension-entry .myphone-status');if(label)label.textContent=value.message;const toggle=document.querySelector('#myphone-toggle');if(toggle){toggle.textContent=value.phase==='paused'?'继续':'暂停';toggle.disabled=!['playing','generating','paused'].includes(value.phase);}const stop=document.querySelector('#myphone-stop');if(stop)stop.disabled=['idle','error'].includes(value.phase);frame?.contentWindow?.myPhoneUpdate?.(value);if(value.phase==='error'&&!panel?.open)notice(value.message);const ids=new Set();if(Number.isInteger(playbackMessage?.id))ids.add(playbackMessage.id);if(Number.isInteger(lastStatusFloorId))ids.add(lastStatusFloorId);lastStatusFloorId=Number.isInteger(playbackMessage?.id)?playbackMessage.id:null;if(ids.size)scheduleRender(ids);else if(Number.isInteger(selectedMessage?.id)&&['idle','error'].includes(value.phase))scheduleRender([selectedMessage.id]);}
+function status(value){if(readingKey&&playbackMessage){const line=player?.queue[player.index];if(['playing','paused','generating','waiting'].includes(value.phase)&&Number.isInteger(line?.readingIndex??line?.uiIndex))readingProgress(readingKey,line.readingIndex??line.uiIndex);if(value.phase==='idle'&&/^播放完成/.test(value.message||'')){readingProgress(readingKey,null);readingKey=null;}}const inVn=!!vnHost?.showing;vnHost?.status(value.phase);try{soundHost?.voice(value,playbackMessage,playbackMessage?parsed(playbackMessage.raw).lines:[]);}catch{}try{musicHost?.voice(value.phase);}catch{}if(!inVn)floating?.update(value);const label=document.querySelector('#myphone-extension-entry .myphone-status');if(label)label.textContent=value.message;const toggle=document.querySelector('#myphone-toggle');if(toggle){toggle.textContent=value.retryPending?'重试本段':value.phase==='paused'?'继续':'暂停';toggle.disabled=!['playing','generating','paused'].includes(value.phase);}const stop=document.querySelector('#myphone-stop');if(stop)stop.disabled=['idle','error'].includes(value.phase);frame?.contentWindow?.myPhoneUpdate?.(value);if(value.phase==='error'&&!panel?.open)notice(value.message);const ids=new Set();if(Number.isInteger(playbackMessage?.id))ids.add(playbackMessage.id);if(Number.isInteger(lastStatusFloorId))ids.add(lastStatusFloorId);lastStatusFloorId=Number.isInteger(playbackMessage?.id)?playbackMessage.id:null;if(ids.size)scheduleRender(ids);else if(Number.isInteger(selectedMessage?.id)&&['idle','error'].includes(value.phase))scheduleRender([selectedMessage.id]);}
 // A reply whose voice lines were not turned into waves when it was first drawn (seen once after a generation) is redrawn once.
 const healed=new Map(),framed=new Set(),markRoles=new Map(),streaming=()=>{const p=context()?.streamingProcessor;return !!p&&!p.isFinished;};
 // Throttled, not debounced: other extensions that keep changing #chat cannot postpone the waves forever.
@@ -1381,7 +1381,7 @@ async function enableInternal(){if(active || window.frameElement?.hasAttribute('
  backend.subscribe(e=>{if(e?.type==='partition')spaceChanged();});backend.subscribe(e=>{if(e?.type==='chat'&&e.friend)chats?.friendsReady?.().then(()=>{if(active)inject();}).catch(()=>{});if(voiceOnly()||e?.type!=='chat'||!msgIsland)return;if(e.incoming)msgIsland.show(e.threadId);else if(e.typing!==undefined)msgIsland.typing(e.threadId,e.typing);else msgIsland.changed(e.threadId);});socialHost=createSocialHost({context,settings:seen,backend});storyCalls=createStoryCalls({context,settings:seen,backend,enabled:()=>!voiceOnly(),callHost,timeline:storySync,notice});groupHost=createGroupHost({context,backend,enabled:()=>!voiceOnly(),timeline:storySync,notice});chats=createChatHost({enabled:()=>!voiceOnly(),timeline:storySync,context,settings:seen,backend,notice,memory:memoryHost,journal:{chatContextFor:(names,opts)=>journalHost?.chatContextFor?.(names,opts)||''},storyClock,onPosts:posts=>momentsHost?.drawNew(posts),onCall:(name,reason)=>{try{callHost.ring(name,{reason});}catch{}}});stopChatClock=chats.startClock();momentsHost=createMomentsHost({enabled:()=>!voiceOnly(),context,settings:seen,backend,notice,memory:memoryHost,onStoryChange:()=>{if(active)inject();}});wardrobeHost=createWardrobeHost({context,settings:seen,backend,notice,onChange:list=>{chats?.outfitChanged(list).catch(()=>{});}});generatorHost=createGeneratorHost({context,settings:seen,backend,notice,memory:memoryHost});appsHost=createAppsHost({context,settings:seen,backend,memory:memoryHost,notice});musicHost=createMusicHost({context,settings:seen,backend,notice});biliPlayerHost=createHostBiliPlayer({context,settings:seen,backend,notice,openPhone:app=>{pendingApp=app||'browser';openPanel();frame?.contentWindow?.myPhoneOpenApp?.();}});musicIsland=createMusicIsland({status:()=>musicHost.status(),phoneOpen:()=>!!panel?.open,callShown:()=>!!callIsland?.shown,open:()=>{pendingApp='music';openPanel();frame?.contentWindow?.myPhoneOpenApp?.();},prev:()=>musicHost.prev(),toggle:()=>musicHost.toggle(),next:()=>musicHost.next()});backend.subscribe(e=>{if(e?.type==='music'||e?.type==='call'){musicIsland?.refresh();voiceIsland?.refresh();}});voiceIsland=createVoiceIsland({
  enabled:()=>settings.general.voiceIsland===true&&voiceOn(),latest:voiceWindowLines,
  now:()=>({id:playbackMessage?.id,index:player.index,line:player.queue[player.index],
-  phase:player.phase,message:player.message,stepwise:!!player.stepwise,boundary:!!player.boundary,transport:player.transport()}),
+  phase:player.phase,message:player.message,retryPending:!!player.retryPending,stepwise:!!player.stepwise,boundary:!!player.boundary,transport:player.transport()}),
  play:playWindowLine,playAll:playWindowFull,playStep:id=>playWindowLine(id,0,{stepwise:true}),
  setMode:switchVoiceMode,toggle:()=>player.toggle(),seek:seconds=>player.seekBy(seconds),seekTo:seconds=>player.seekTo(seconds),
  startNow:()=>{player.playNow=true;},phoneOpen:()=>!!panel?.open,callShown:()=>!!callIsland?.shown

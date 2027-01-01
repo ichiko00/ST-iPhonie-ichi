@@ -91,7 +91,7 @@ function g711(bytes,alaw){const out=new Uint8Array(bytes.length*2),v=new DataVie
 export function audioBlob(bytes,request){let format=request.format.split('_')[0];if(request.format==='pcmu_raw'||format==='ulaw'||format==='alaw'){bytes=g711(bytes,format==='alaw');format='pcm';}if(format==='pcm'){bytes=wavePCM(bytes,request.sampleRate,request.channels);format='wav';}if(!bytes.length)throw Error('语音接口没有返回音频');return new Blob([bytes],{type:({mp3:'audio/mpeg',wav:'audio/wav',pcmu:'audio/wav',opus:'audio/ogg',flac:'audio/flac'})[format]||'application/octet-stream'});}
 const limit=64*1024*1024;
 export async function limitedBytes(response){const reader=response.body?.getReader();if(!reader){const bytes=new Uint8Array(await response.arrayBuffer());if(bytes.length>limit)throw Error('单段音频过大，请缩短台词');return bytes;}const chunks=[];let size=0;try{while(true){const {done,value}=await reader.read();if(done)break;size+=value.length;if(size>limit)throw Error('单段音频过大，请缩短台词');chunks.push(value);}}catch(e){await reader.cancel().catch(()=>{});throw e;}const out=new Uint8Array(size);let at=0;for(const c of chunks){out.set(c,at);at+=c.length;}return out;}
-async function fetchWithPolicy(fetcher,url,init,signal){const requestSignal=signal?AbortSignal.any([signal,AbortSignal.timeout(120000)]):AbortSignal.timeout(20000);try{return await fetcher(url,{...init,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:requestSignal});}catch(e){if(signal?.aborted)throw new DOMException('已停止','AbortError');if(e.name==='TimeoutError'||requestSignal.reason?.name==='TimeoutError')throw Error('请求超时，请稍后手动重试');throw Error('无法连接语音服务，请检查网络或浏览器跨域限制');}}
+async function fetchWithPolicy(fetcher,url,init,signal){const requestSignal=signal?AbortSignal.any([signal,AbortSignal.timeout(120000)]):AbortSignal.timeout(20000);try{return await fetcher(url,{...init,credentials:'omit',redirect:'error',referrerPolicy:'no-referrer',signal:requestSignal});}catch(e){if(signal?.aborted)throw new DOMException('已停止','AbortError');if(e.name==='TimeoutError'||requestSignal.reason?.name==='TimeoutError')throw Object.assign(Error('请求超时，请稍后手动重试'),{code:'TTS_TIMEOUT'});throw Object.assign(Error('无法连接语音服务，请检查网络或浏览器跨域限制'),{code:'TTS_NETWORK'});}}
 function checkMini(json){const code=json.base_resp?.status_code;if(code!==undefined&&code!==0)throw Error('MiniMax 返回错误 '+code+'；请检查账户、模型与音色设置');}
 export async function decodeMini(response,request,fetcher,signal){
  const raw=new TextDecoder().decode(await limitedBytes(response));let chunks=[],last;
@@ -100,10 +100,20 @@ export async function decodeMini(response,request,fetcher,signal){
  const bytes=new Uint8Array(chunks.reduce((n,c)=>n+c.length,0));let at=0;for(const c of chunks){bytes.set(c,at);at+=c.length;}return audioBlob(bytes,request);
 }
 /** MiMo answers like OpenAI chat completions: the audio is base64 in choices[0].message.audio.data. */
-export async function decodeMimo(response,request){let json;try{json=JSON.parse(new TextDecoder().decode(await limitedBytes(response)));}catch{throw Error('小米 MiMo 返回了无效响应');}
- if(json.error)throw Error('小米 MiMo：'+(json.error.message||'请求失败'));const message=json.choices?.[0]?.message,data=message?.audio?.data;
- if(typeof data!=='string'||!data)throw Error('小米 MiMo 没有返回音频'+(typeof message?.content==='string'&&message.content?'：'+message.content.slice(0,100):''));
- let bytes;try{bytes=Uint8Array.from(atob(data),c=>c.charCodeAt(0));}catch{throw Error('小米 MiMo 返回的音频数据无效');}return audioBlob(bytes,request);}
+const mimoBlocked=error=>/content.?filter|content.?policy|moderation|safety|sensitive|敏感|内容.{0,6}(限制|拒绝|违规)|审核未通过/i.test([error?.code,error?.type,error?.message].join(' '));
+const hideSecrets=(text,secrets=[])=>secrets.filter(k=>typeof k==='string'&&k.length>=4).reduce((t,k)=>t.split(k).join('***'),String(text)).replace(/[A-Za-z0-9_-]{24,}/g,t=>/\d/.test(t)&&/[A-Za-z]/.test(t)?'***':t);
+export async function decodeMimo(response,request){
+ const bytes=await limitedBytes(response);let json;
+ try{json=JSON.parse(new TextDecoder().decode(bytes));}catch{throw Object.assign(Error('小米 MiMo 返回了不完整或无效响应'),{code:'MIMO_INVALID_RESPONSE'});}
+ if(json?.error){const detail=json.error,code=String(detail.code||detail.type||'');throw Object.assign(Error('小米 MiMo：'+(detail.message||'请求失败')),{code,type:detail.type,status:Number(detail.status||detail.code)||undefined});}
+ const choice=json?.choices?.[0],message=choice?.message,data=message?.audio?.data;
+ if(choice?.finish_reason==='content_filter'||message?.refusal)throw Object.assign(Error('小米 MiMo 拒绝了本段内容，已保留朗读位置'),{code:'content_filter'});
+ if(choice?.finish_reason==='length')throw Object.assign(Error('小米 MiMo 音频响应未完整结束，请缩短本段或调整语音设置'),{code:'MIMO_TRUNCATED'});
+ if(typeof data!=='string'||!data)throw Object.assign(Error('小米 MiMo 没有返回音频'+(typeof message?.content==='string'&&message.content?'：'+message.content.slice(0,100):'')),{code:message?.content?'MIMO_NO_AUDIO':'MIMO_EMPTY_AUDIO'});
+ let audio;try{audio=Uint8Array.from(atob(data),c=>c.charCodeAt(0));}catch{throw Object.assign(Error('小米 MiMo 返回的音频数据无效'),{code:'MIMO_INVALID_RESPONSE'});}
+ if(!audio.length)throw Object.assign(Error('小米 MiMo 没有返回音频'),{code:'MIMO_EMPTY_AUDIO'});
+ return audioBlob(audio,request);
+}
 // What a failed request means, from the error code the service sends back (ElevenLabs: detail.code / detail.status).
 const REASONS={
  detected_unusual_activity:'免费账户被判定为异常使用（最常见的原因是开着 VPN 或代理），ElevenLabs 停用了这个账户的免费 API。换一个网络环境再试，或者升级到付费档。',
@@ -141,12 +151,12 @@ const viaRelay=(engine,url)=>engine==='fish'&&typeof url==='string'&&!url.starts
 export async function httpError(engine,response,what='',secrets=[],relay=false){
  let detail={};
  try{const text=(await response.text()).slice(0,4000);try{const json=JSON.parse(text);const d=json.detail??json.error??json;detail=typeof d==='string'?{message:d}:Array.isArray(d)?{message:d.map(x=>x.msg||x.message).filter(Boolean).join('；')}:d||{};if(!detail.message&&json.message)detail.message=json.message;}catch{detail={message:text.trim()};}}catch{}
- const code=[detail.code,detail.status,detail.type].find(x=>typeof x==='string'&&REASONS[x])||(typeof detail.code==='string'?detail.code:typeof detail.status==='string'?detail.status:'');
+ const code=[detail.code,detail.status,detail.type].find(x=>typeof x==='string'&&REASONS[x])||(typeof detail.code==='string'?detail.code:typeof detail.status==='string'?detail.status:typeof detail.type==='string'?detail.type:'');
  // 「Providing X is not supported with the 'M' model」names the field: say that plainly.
  const refused=typeof detail.message==='string'&&detail.message.match(/Providing (\S+) is not supported with the '([^']+)' model/);
  if(/CORS proxy is disabled/i.test(detail.message||''))return Error(engine==='doubao'?DOUBAO_PROXY_NOTE:'酒馆的跨域代理未开启：把 config.yaml 的 enableCorsProxy 改成 true 后重启酒馆');
  const reason=refused?`${refused[2]} 不接受 ${refused[1]} 这一项设置`:REASONS[code]||FALLBACK[response.status]||'请求失败';
- const hide=text=>secrets.filter(k=>typeof k==='string'&&k.length>=4).reduce((t,k)=>t.split(k).join('***'),String(text)).replace(/[A-Za-z0-9_-]{24,}/g,t=>/\d/.test(t)&&/[A-Za-z]/.test(t)?'***':t);
+ const hide=text=>hideSecrets(text,secrets);
  const said=hide([code,typeof detail.message==='string'?detail.message.slice(0,200):'',detail.param?'参数 '+detail.param:''].filter(Boolean).join('：'));
  // Through a relay its own words are the reason ("no key left in the shared pool"): a general explanation of the
  // status would point at the wrong thing.
@@ -206,6 +216,7 @@ export class Providers{
    const blob=await this.fishMcp.speak(request,signal);this.onSpend?.('fish');return blob;
   }
   if(request.engine==='custom')return this.speakCustom(request,signal);
+  if(request.engine==='mimo')return this.speakMimo(request,signal);
   if(request.engine==='eleven' && request.transport==='eleven-dialogue-ws'){
    const blob=await elevenTurboSpeech(request,this.currentKey('eleven'),signal);
    try{this.onSpend?.('eleven');}catch{}
@@ -214,16 +225,6 @@ export class Providers{
   const model=request.body?.model_id,body={...request.body};
   for(const field of this.refused.get(model)||[])delete body[field];
   let response=await this.post(request,body,signal);
-  // A refused or unavailable MiMo request can recover without stopping the reading queue.
-  if(request.engine==='mimo'&&[429,500,502,503,504].includes(response.status)){
-   const header=response.headers.get('Retry-After');
-   const retryAfter=header===null?1200:/^\d+$/.test(header)?1000*Number(header):Date.parse(header)-Date.now();
-   if(!Number.isFinite(retryAfter)||retryAfter<=15000){
-    await response.body?.cancel?.().catch(()=>{});
-    await pause(Number.isFinite(retryAfter)?Math.max(0,retryAfter):1200,signal);
-    response=await this.post(request,body,signal);
-   }
-  }
   // Several keys: a key that is refused (401/403), out of credit (402) or rate-limited (429) gives way to the next one.
   const count=MULTI_KEY.has(request.engine)?this.keyPool(request.engine)?.count||0:0;let tried=1,exhausted=false;
   while(!response.ok&&count>1&&KEY_SWITCH.has(response.status)){if(!this.nextKey(request.engine)){exhausted=true;break;}await response.body?.cancel?.().catch(()=>{});tried++;response=await this.post(request,body,signal);}
@@ -244,8 +245,41 @@ export class Providers{
   // A tavern without a proxy (an app tavern) answers /proxy/ with its own page.
   if(request.engine==='doubao'&&proxyAddress(request.url)&&/text\/html/i.test(response.headers.get('Content-Type')||'')){await response.body?.cancel?.().catch(()=>{});throw Error(DOUBAO_PROXY_PAGE);}
   if(request.engine==='doubao'){try{return audioBlob(doubaoAudio(await limitedBytes(response)),request);}catch(error){for(const key of (this.keys.get('doubao')||'').split('\n').filter(Boolean))error.message=error.message.split(key).join('***');throw error;}}
-  if(request.engine==='mimo')return decodeMimo(response,request);
   if(request.engine==='mini')return decodeMini(response,request,this.fetcher,signal);if(response.headers.get('Content-Type')?.includes('json'))throw Error(names[request.engine]+' 未返回音频');const bytes=await limitedBytes(response);return audioBlob(await unpacked(bytes)||bytes,request);}
+ /** Retry only transient MiMo failures, with one shared budget for network, HTTP and response-body errors.
+  * The same speech payload is sent again; content refusals never rotate keys or enter this retry loop. */
+ async speakMimo(request,signal){
+  const waits=[1200,3000].map((ms,i)=>this.mimoRetryWaits?.[i]??ms);let retried=0;
+  const transient=error=>[408,429,500,502,503,504].includes(error.status)||['TTS_NETWORK','TTS_TIMEOUT','MIMO_INVALID_RESPONSE','MIMO_EMPTY_AUDIO','server_error','internal_server_error','service_unavailable','system_busy','rate_limit_exceeded','concurrent_limit_exceeded','too_many_concurrent_requests'].includes(error.code)||['TypeError','NetworkError','TimeoutError','AbortError'].includes(error.name);
+  for(;;){
+   if(signal?.aborted)throw new DOMException('已停止','AbortError');
+   let response;
+   try{
+    response=await this.post(request,request.body,signal);
+    if(!response.ok)throw await httpError('mimo',response,'',(this.keys.get('mimo')||'').split('\n'));
+    const blob=await decodeMimo(response,request);
+    if(signal?.aborted)throw new DOMException('已停止','AbortError');
+    try{this.onSpend?.('mimo');}catch{}
+    return blob;
+   }catch(error){
+    if(signal?.aborted)throw new DOMException('已停止','AbortError');
+    error.message=hideSecrets(error.message,(this.keys.get('mimo')||'').split('\n'));
+    if(mimoBlocked(error)){error.contentBlocked=true;throw error;}
+    // Preserve the user's multi-key configuration for authentication / credit / rate-limit errors.
+    if(response&&!response.ok&&KEY_SWITCH.has(response.status)&&(this.keyPool('mimo')?.count||0)>1){
+     if(this.nextKey('mimo'))continue;
+     error.message+='（已尝试可用密钥）';throw error;
+    }
+    const permanent=/quota|credit|balance|billing|payment|authentication|invalid.?key|permission|额度用完|额度耗尽|余额不足|欠费/i.test([error.code,error.message].join(' '));
+    if(permanent||!transient(error)||retried>=waits.length){if(retried)error.message+=`（已自动重试 ${retried} 次）`;throw error;}
+    const header=response?.headers.get('Retry-After');
+    const retryAfter=header==null?NaN:/^\d+(?:\.\d+)?$/.test(header)?1000*Number(header):Date.parse(header)-Date.now();
+    // Do not retry sooner than the service asked, or hold the player for a long server cooldown.
+    if(Number.isFinite(retryAfter)&&retryAfter>15000)throw error;
+    await pause(Math.max(waits[retried++],Number.isFinite(retryAfter)?retryAfter:0),signal);
+   }
+  }
+ }
  /**
   * 自己的接口: the request as the templates say, the key (optional) put in now. A service that does not let web pages
   * ask it (no CORS) is asked again through the tavern's own proxy (this.proxy, set by the backend), and there at once

@@ -123,8 +123,8 @@ export function createVoiceIsland({doc = document, enabled, latest, now, play, p
     if(s?.id===r.id&&[...BUSY,'paused'].includes(s.phase))selectedStep=!!s.stepwise;
     el.querySelector('[data-vi=mode-all]').setAttribute('aria-pressed',String(!selectedStep));
     el.querySelector('[data-vi=mode-step]').setAttribute('aria-pressed',String(selectedStep));
-    const all = el.querySelector('[data-vi=all]'), on = mineAll ? 'pause' : pausedAll ? 'resume' : 'all';
-    if (all.dataset.on !== on) { all.dataset.on = on; all.innerHTML = on === 'pause' ? `${PAUSE}<span>暂停</span>` : on === 'resume' ? `${PLAY}<span>继续</span>` : `${PLAY}<span>整条</span>`; }
+    const all = el.querySelector('[data-vi=all]'), on = mineAll ? 'pause' : pausedAll ? s.retryPending ? 'retry' : 'resume' : 'all';
+    if (all.dataset.on !== on) { all.dataset.on = on; all.innerHTML = on === 'pause' ? `${PAUSE}<span>暂停</span>` : on === 'retry' ? `${PLAY}<span>重试本段</span>` : on === 'resume' ? `${PLAY}<span>继续</span>` : `${PLAY}<span>整条</span>`; }
     el.setAttribute('aria-label', `朗读播放器：${r.name || ''}`);
   }
   function setExpanded(on) {

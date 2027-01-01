@@ -263,7 +263,7 @@ export class DialoguePlayer {
   this.requestKey = null;
  }
  snapshot() {
-  return { phase: this.phase, message: this.message, stepwise: !!this.stepwise, boundary: !!this.boundary, index: this.index, total: this.queue.length,
+  return { phase: this.phase, message: this.message, stepwise: !!this.stepwise, boundary: !!this.boundary, retryPending: !!this.retryPending, index: this.index, total: this.queue.length,
    engine: this.engine, speaker: this.speaker, line: copyLine(this.line), source: this.source,
    requestKey: this.requestKey, volume: this.getVolume() };
  }
@@ -310,6 +310,7 @@ export class DialoguePlayer {
   this.resumePhase = null;
   this.stepwise = false; this.boundary = false;
   this.narrationDropped = false;
+  this.retainOnFailure = false; this.retryPending = false;
   this.skipped = [];
   this.wake?.();
   this.wake = null;
@@ -317,10 +318,11 @@ export class DialoguePlayer {
   this.emit('idle', message);
  }
  /** ahead: while a line plays, the next one is already being made (a call: no pause between its sentences). */
- start(lines, valid = () => true, settingsOverride = null, {ahead = false, stepwise = false, prebuffer = false, onStart, onFailure, startAt=0, startIndex = startAt, offset = 0, session = null} = {}) {
+ start(lines, valid = () => true, settingsOverride = null, {ahead = false, stepwise = false, prebuffer = false, retainOnFailure = false, onStart, onFailure, startAt=0, startIndex = startAt, offset = 0, session = null} = {}) {
   this.stop();
   this.settingsOverride = settingsOverride;
   this.lookahead = ahead;
+  this.retainOnFailure = retainOnFailure;
   this.onFailure=onFailure;
   this.onLineStart=onStart;
   const config=settingsOverride||this.settings();
@@ -356,7 +358,7 @@ export class DialoguePlayer {
   if(!this.history?.[index] || !this.valid()) return;
   const lines=this.history,valid=this.valid,settings=this.settingsOverride,session={audio:this.sessionAudio,durations:this.durations};
   const paused=this.phase==='paused';
-  const job=this.start(lines,valid,settings,{ahead:true,prebuffer:this.prebuffer,stepwise:this.stepwise,startIndex:index,offset,session});
+  const job=this.start(lines,valid,settings,{ahead:true,prebuffer:this.prebuffer,stepwise:this.stepwise,retainOnFailure:this.retainOnFailure,onStart:this.onLineStart,onFailure:this.onFailure,startIndex:index,offset,session});
   if(paused&&!resume)this.toggle();return job;
  }
  seekTo(seconds) {
@@ -417,7 +419,7 @@ export class DialoguePlayer {
  async say(engine, connection, route, line, request, signal, depth = 0) {
   try { return await this.providers.synthesize(request, signal); }
   catch (error) {
-   const parts = depth < 4 && tooLong(error) ? halves(line.text) : null;
+   const parts = depth < 4 && !error.contentBlocked && tooLong(error) ? halves(line.text) : null;
    if (!parts) throw error;
    const audio = [];
    for (const text of parts) { const part = { ...line, text }; audio.push(await this.say(engine, connection, route, part, this.buildVoiceRequest(engine, connection, route, part), signal, depth + 1)); }
@@ -684,6 +686,17 @@ export class DialoguePlayer {
  }
  fail(epoch, signal, error) {
   if (!this.current(epoch) || signal.aborted) return;
+  if(!this.valid()){this.stop('消息已变化，请重新播放');return;}
+  // A reading failure is not completion: keep its full indices, progress and prepared audio.
+  // Abort the old generation window so retrying cannot reuse a rejected or abandoned job.
+  if(this.retainOnFailure&&this.queue[this.index]){
+   this.retryPending=true;
+   this.controller?.abort();this.buffered?.clear();this.ahead=null;
+   this.sink.stop();this.speech?.stop();this.pending=null;this.buffering=false;
+   this.wake?.();this.wake=null;
+   this.emit('paused',(error.message||'播放失败')+(error.contentBlocked?' · 服务限制了本段内容，可点重试本段':' · 已保留位置，点重试本段'));
+   return;
+  }
   if(this.valid()) this.onFailure?.(this.index,this.queue);
   this.onFailure=null;
   this.controller?.abort();
@@ -733,6 +746,10 @@ export class DialoguePlayer {
   }
  }
  toggle() {
+  if(this.phase==='paused'&&this.retryPending){
+   if(!this.valid()){this.stop('消息已变化，请重新播放');return;}
+   return this.jump(this.index,0,{resume:true});
+  }
   if (['playing', 'generating'].includes(this.phase)) {
    this.resumePhase = this.phase;
    const epoch = this.epoch;

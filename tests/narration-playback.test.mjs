@@ -132,8 +132,8 @@ test('full playback resumes the full queue and respects the existing prebuffer p
   const play=Function(...Object.keys(deps),'let voiceWindowStep,selectedMessage,playbackMessage,readingKey;'+code+';return playWindowFull;')(...Object.values(deps));
   play(7);play(7,true);
   assert.deepEqual(starts.map(args=>args[3]),[
-   {ahead:true,prebuffer:preference!==false,startIndex:2},
-   {ahead:true,prebuffer:preference!==false,startIndex:0},
+   {ahead:true,prebuffer:preference!==false,retainOnFailure:true,startIndex:2},
+   {ahead:true,prebuffer:preference!==false,retainOnFailure:true,startIndex:0},
   ]);
   assert.ok(starts.every(args=>args[0]===queue&&args[1]()));assert.deepEqual(primed,[queue,queue]);
  }
