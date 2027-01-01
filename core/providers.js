@@ -246,8 +246,8 @@ export class Providers{
   if(request.engine==='doubao'&&proxyAddress(request.url)&&/text\/html/i.test(response.headers.get('Content-Type')||'')){await response.body?.cancel?.().catch(()=>{});throw Error(DOUBAO_PROXY_PAGE);}
   if(request.engine==='doubao'){try{return audioBlob(doubaoAudio(await limitedBytes(response)),request);}catch(error){for(const key of (this.keys.get('doubao')||'').split('\n').filter(Boolean))error.message=error.message.split(key).join('***');throw error;}}
   if(request.engine==='mini')return decodeMini(response,request,this.fetcher,signal);if(response.headers.get('Content-Type')?.includes('json'))throw Error(names[request.engine]+' 未返回音频');const bytes=await limitedBytes(response);return audioBlob(await unpacked(bytes)||bytes,request);}
- /** Retry only transient MiMo failures, with one shared budget for network, HTTP and response-body errors.
-  * The same speech payload is sent again; content refusals never rotate keys or enter this retry loop. */
+ /** Retry MiMo interruptions and content refusals with one shared, bounded retry budget.
+  * Send the same speech payload again; a content refusal does not rotate keys or accept partial audio. */
  async speakMimo(request,signal){
   const waits=[1200,3000].map((ms,i)=>this.mimoRetryWaits?.[i]??ms);let retried=0;
   const transient=error=>[408,429,500,502,503,504].includes(error.status)||['TTS_NETWORK','TTS_TIMEOUT','MIMO_INVALID_RESPONSE','MIMO_EMPTY_AUDIO','server_error','internal_server_error','service_unavailable','system_busy','rate_limit_exceeded','concurrent_limit_exceeded','too_many_concurrent_requests'].includes(error.code)||['TypeError','NetworkError','TimeoutError','AbortError'].includes(error.name);
@@ -263,15 +263,17 @@ export class Providers{
     return blob;
    }catch(error){
     if(signal?.aborted)throw new DOMException('已停止','AbortError');
+    // Lookahead playback must not start a second automatic retry cycle after this policy finishes.
+    error.retryHandled=true;
     error.message=hideSecrets(error.message,(this.keys.get('mimo')||'').split('\n'));
-    if(mimoBlocked(error)){error.contentBlocked=true;throw error;}
+    if(mimoBlocked(error))error.contentBlocked=true;
     // Preserve the user's multi-key configuration for authentication / credit / rate-limit errors.
-    if(response&&!response.ok&&KEY_SWITCH.has(response.status)&&(this.keyPool('mimo')?.count||0)>1){
+    if(!error.contentBlocked&&response&&!response.ok&&KEY_SWITCH.has(response.status)&&(this.keyPool('mimo')?.count||0)>1){
      if(this.nextKey('mimo'))continue;
      error.message+='（已尝试可用密钥）';throw error;
     }
     const permanent=/quota|credit|balance|billing|payment|authentication|invalid.?key|permission|额度用完|额度耗尽|余额不足|欠费/i.test([error.code,error.message].join(' '));
-    if(permanent||!transient(error)||retried>=waits.length){if(retried)error.message+=`（已自动重试 ${retried} 次）`;throw error;}
+    if(permanent||(!error.contentBlocked&&!transient(error))||retried>=waits.length){if(retried)error.message+=`（已自动重试 ${retried} 次）`;throw error;}
     const header=response?.headers.get('Retry-After');
     const retryAfter=header==null?NaN:/^\d+(?:\.\d+)?$/.test(header)?1000*Number(header):Date.parse(header)-Date.now();
     // Do not retry sooner than the service asked, or hold the player for a long server cooldown.

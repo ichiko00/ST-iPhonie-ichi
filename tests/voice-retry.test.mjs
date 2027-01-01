@@ -9,6 +9,14 @@ const request={engine:'mimo',url:'https://speech.example.test/v1/chat/completion
 const success=()=>Response.json({choices:[{finish_reason:'stop',message:{audio:{data:'AQI='}}}]});
 const tick=()=>new Promise(resolve=>setTimeout(resolve,0));
 function provider(send){const p=new Providers(send);p.keys.set('mimo','test-key');p.mimoRetryWaits=[0,0];return p;}
+const contentRefusals=[
+ ()=>Response.json({error:{type:'content_filter',message:'refused'}},{status:403}),
+ ()=>Response.json({error:{code:'content_policy_violation',message:'refused'}}),
+ ()=>Response.json({choices:[{finish_reason:'content_filter',message:{audio:{data:'AQI='}}}]}),
+ ()=>Response.json({choices:[{message:{refusal:'not allowed',audio:{data:'AQI='}}}]}),
+ ()=>Response.json({choices:[{message:{content:'含敏感字段，拒绝生成'}}]}),
+ ()=>Response.json({error:{message:'内容审核未通过'}},{status:400}),
+];
 
 test('MiMo retries a disconnected request with the identical speech payload and records success once',async()=>{
  const calls=[];let spent=0;
@@ -91,18 +99,63 @@ test('MiMo authentication, quota, invalid parameters and missing keys do not aut
  await assert.rejects(p.synthesize(request),/API Key/);assert.equal(calls,0);
 });
 
-test('MiMo content refusals do not retry or switch keys, including HTTP 200 partial audio',async()=>{
- const refusals=[
-  ()=>Response.json({error:{type:'content_filter',message:'refused'}},{status:403}),
-  ()=>Response.json({error:{code:'content_policy_violation',message:'refused'}}),
-  ()=>Response.json({choices:[{finish_reason:'content_filter',message:{audio:{data:'AQI='}}}]}),
-  ()=>Response.json({choices:[{message:{refusal:'not allowed',audio:{data:'AQI='}}}]}),
-  ()=>Response.json({choices:[{message:{content:'含敏感字段，拒绝生成'}}]}),
- ];
- for(const refusal of refusals){
+test('MiMo content refusals stop after two retries without switching keys or accepting partial audio',async()=>{
+ for(const refusal of contentRefusals){
   let calls=0,spent=0;const p=provider(async()=>{calls++;return refusal();});p.keys.set('mimo','first-key\nsecond-key');p.onSpend=()=>spent++;
-  await assert.rejects(p.synthesize(request),error=>error.contentBlocked===true);
-  assert.equal(calls,1);assert.equal(spent,0);assert.equal(p.currentKey('mimo'),'first-key');
+  await assert.rejects(p.synthesize(request),error=>error.contentBlocked===true&&/重试 2 次/.test(error.message));
+  assert.equal(calls,3);assert.equal(spent,0);assert.equal(p.currentKey('mimo'),'first-key');
+  assert.equal(p.keyPool('mimo').refused,0);
+ }
+});
+
+test('MiMo automatically retries each content refusal with the identical speech request and key',async()=>{
+ for(const refusal of contentRefusals){
+  const calls=[];let spent=0;const p=provider(async(url,init)=>{
+   calls.push({url,body:init.body,key:init.headers.Authorization});return calls.length===1?refusal():success();
+  });
+  p.keys.set('mimo','first-key\nsecond-key');p.onSpend=()=>spent++;
+  assert.equal((await p.synthesize(request)).size,2);assert.equal(spent,1);
+  assert.deepEqual(calls,Array(2).fill({url:request.url,body:JSON.stringify(request.body),key:'Bearer first-key'}));
+  assert.equal(p.keyPool('mimo').refused,0);
+ }
+});
+
+test('MiMo content retries use increasing delays and stop at the shared retry limit',async t=>{
+ const delays=[];t.mock.method(globalThis,'setTimeout',(fn,ms)=>{delays.push(ms);queueMicrotask(fn);return 0;});
+ let calls=0;const p=provider(async()=>{calls++;return contentRefusals[0]();});delete p.mimoRetryWaits;
+ await assert.rejects(p.synthesize(request),error=>error.contentBlocked&&/重试 2 次/.test(error.message));
+ assert.equal(calls,3);assert.deepEqual(delays,[1200,3000]);
+});
+
+test('MiMo network and content failures cannot restart each others retry budget',async()=>{
+ for(const failures of [['network','content','content'],['content','network','content']]){
+  let calls=0;const p=provider(async()=>{
+   const failure=failures[calls++];if(failure==='network')throw TypeError('offline');
+   return failure==='content'?contentRefusals[0]():success();
+  });
+  await assert.rejects(p.synthesize(request),error=>error.contentBlocked&&/重试 2 次/.test(error.message));assert.equal(calls,3);
+ }
+});
+
+test('MiMo content retries respect Retry-After and leave a long cooldown for manual retry',async t=>{
+ const delays=[];t.mock.method(globalThis,'setTimeout',(fn,ms)=>{delays.push(ms);queueMicrotask(fn);return 0;});
+ let calls=0;const refusal=seconds=>Response.json({error:{code:'content_filter',message:'refused'}},{status:403,headers:{'Retry-After':String(seconds)}});
+ const p=provider(async()=>++calls===1?refusal(5):success());
+ await p.synthesize(request);assert.equal(calls,2);assert.deepEqual(delays,[5000]);
+ calls=0;p.fetcher=async()=>{calls++;return refusal(60);};
+ await assert.rejects(p.synthesize(request),error=>error.contentBlocked);assert.equal(calls,1);assert.deepEqual(delays,[5000]);
+});
+
+test('stopping during a content retry delay cancels further speech requests',async()=>{
+ let calls=0,spent=0;const p=provider(async()=>{calls++;return contentRefusals[0]();});p.mimoRetryWaits=[10000,10000];p.onSpend=()=>spent++;
+ const controller=new AbortController(),job=p.synthesize(request,controller.signal).catch(error=>error);
+ await tick();controller.abort();assert.equal((await job).name,'AbortError');assert.equal(calls,1);assert.equal(spent,0);
+});
+
+test('a permanent account error after a content retry stops further automatic attempts',async()=>{
+ for(const [status,code] of [[401,'invalid_api_key'],[429,'insufficient_quota'],[400,'invalid_parameter']]){
+  let calls=0;const p=provider(async()=>++calls===1?contentRefusals[0]():Response.json({error:{code}},{status}));
+  await assert.rejects(p.synthesize(request),error=>error.code===code);assert.equal(calls,2);
  }
 });
 
@@ -226,6 +279,83 @@ test('MiMo automatic recovery integrates with the real player without skipping o
  await f.start({prebuffer:true});assert.deepEqual(f.events,lines.map(l=>l.text));assert.equal(f.player.phase,'idle');
  assert.equal(calls.filter(t=>t===lines[1].text).length,2);assert.equal(f.player.played.size,3);
  assert.ok(!f.states.some(s=>s.retryPending));
+});
+
+test('MiMo content recovery continues full narration once in normal, ahead and prebuffer modes',async()=>{
+ for(const mode of [{},{ahead:true},{prebuffer:true}]){
+  const f=readingFixture(),calls=[];f.player.providers=provider(async(url,init)=>{
+   const text=JSON.parse(init.body).text;calls.push(text);
+   if(text===lines[1].text&&calls.filter(t=>t===text).length===1)return contentRefusals[2]();
+   return Response.json({choices:[{finish_reason:'stop',message:{audio:{data:Buffer.from(text).toString('base64')}}}]});
+  });
+  await f.start(mode);assert.deepEqual(f.events,lines.map(l=>l.text));assert.equal(f.player.phase,'idle');
+  assert.deepEqual(lines.map(l=>calls.filter(t=>t===l.text).length),[1,2,1]);assert.equal(f.player.played.size,3);
+  assert.ok(!f.states.some(s=>s.retryPending||s.phase==='error'));
+ }
+});
+
+test('exhausted content retries retain the failed paragraph and reuse later preloaded audio on manual retry',async()=>{
+ const f=readingFixture(),calls=[];let refused=true;
+ f.player.providers=provider(async(url,init)=>{
+  const text=JSON.parse(init.body).text;calls.push(text);
+  if(refused&&text===lines[1].text)return contentRefusals[2]();
+  return Response.json({choices:[{message:{audio:{data:Buffer.from(text).toString('base64')}}}]});
+ });
+ f.player.sink.play=async blob=>{
+  f.events.push(await blob.text());
+  for(let i=0;i<30&&!f.player.sessionAudio.has(f.player.lineId(f.player.history[2]));i++)await tick();
+ };
+ await f.start({prebuffer:true});assert.equal(f.player.phase,'paused');assert.equal(f.player.index,1);
+ assert.equal(f.player.retryPending,true);assert.equal(f.player.queue.length,3);assert.equal(f.player.played.size,1);
+ assert.deepEqual(f.events,[lines[0].text]);assert.deepEqual(lines.map(l=>calls.filter(t=>t===l.text).length),[1,3,1]);
+ assert.ok(!f.player.sessionAudio.has(f.player.lineId(f.player.history[1])));
+ assert.ok(f.player.sessionAudio.has(f.player.lineId(f.player.history[2])));
+ refused=false;await f.player.toggle();assert.deepEqual(f.events,lines.map(l=>l.text));assert.equal(f.player.phase,'idle');
+ assert.deepEqual(lines.map(l=>calls.filter(t=>t===l.text).length),[1,4,1]);
+});
+
+test('an exhausted lookahead MiMo retry budget is not restarted when that paragraph becomes current',async()=>{
+ for(const failures of [['content','content','content'],['content','content','network'],['network','content','network'],['network','network','network']]){
+  const f=readingFixture(),calls=[];f.player.providers=provider(async(url,init)=>{
+   const text=JSON.parse(init.body).text;calls.push(text);
+   if(text===lines[1].text){
+    const failure=failures[Math.min(calls.filter(t=>t===text).length-1,failures.length-1)];
+    if(failure==='network')throw TypeError('offline');
+    return contentRefusals[0]();
+   }
+   return Response.json({choices:[{message:{audio:{data:Buffer.from(text).toString('base64')}}}]});
+  });
+  await f.start({ahead:true});assert.equal(f.player.phase,'paused');assert.equal(f.player.index,1);
+  assert.equal(f.player.retryPending,true);assert.deepEqual(f.events,[lines[0].text]);
+  assert.deepEqual(lines.map(l=>calls.filter(t=>t===l.text).length),[1,3,0],failures.join(', '));assert.equal(f.player.played.size,1);
+ }
+});
+
+test('stopping full narration cancels both current and preloaded MiMo content retry waits',async()=>{
+ const f=readingFixture(),calls=[];f.player.providers=provider(async(url,init)=>{
+  calls.push(JSON.parse(init.body).text);return contentRefusals[0]();
+ });f.player.providers.mimoRetryWaits=[10000,10000];
+ const job=f.start({prebuffer:true});for(let i=0;i<30&&calls.length<2;i++)await tick();
+ assert.equal(calls.length,2);f.player.stop();await job;await tick();
+ assert.equal(calls.length,2);assert.equal(f.player.phase,'idle');assert.equal(f.player.queue.length,0);
+ assert.equal(f.player.sessionAudio.size,0);assert.deepEqual(f.events,[]);
+});
+
+test('automatic content recovery preserves manual pauses between narration paragraphs',async()=>{
+ const f=readingFixture(),calls=[];let starts=0;
+ f.player.providers=provider(async(url,init)=>{
+  const text=JSON.parse(init.body).text;calls.push(text);
+  if(text===lines[1].text&&calls.filter(t=>t===text).length===1)return contentRefusals[0]();
+  return Response.json({choices:[{message:{audio:{data:Buffer.from(text).toString('base64')}}}]});
+ });
+ f.player.sink.play=async(blob,signal,options)=>{f.events.push(await blob.text());options.onStart?.();};
+ const job=f.start({prebuffer:true,stepwise:true,onStart:()=>starts++});
+ for(let i=0;i<30&&!f.player.boundary;i++)await tick();
+ assert.equal(f.player.boundary,true);assert.deepEqual(f.events,[lines[0].text]);
+ await f.player.toggle();for(let i=0;i<30&&(!f.player.boundary||f.events.length<2);i++)await tick();
+ assert.equal(f.player.boundary,true);assert.deepEqual(f.events,lines.slice(0,2).map(l=>l.text));
+ await f.player.toggle();await job;assert.equal(starts,3);assert.deepEqual(f.events,lines.map(l=>l.text));
+ assert.deepEqual(lines.map(l=>calls.filter(t=>t===l.text).length),[1,2,1]);
 });
 
 test('live paragraph and mode entry points retain recoverable failures; island exposes the retry state',()=>{

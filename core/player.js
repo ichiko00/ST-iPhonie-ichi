@@ -630,7 +630,7 @@ export class DialoguePlayer {
      return;
     }
     this.pending = null;
-    // Made while the line before played (ahead): ready now. A failed one is tried again here, where its error shows.
+    // Made while the line before played (ahead): preserve any retry policy already handled by its provider.
     let early;
     const buffered = this.buffered?.get(line);
     if (buffered) {
@@ -639,7 +639,10 @@ export class DialoguePlayer {
      if (!this.canContinue(epoch)) return;
      if (result.error) throw result.error;
      early = result.value;
-    } else early = this.ahead?.index === this.index ? await this.ahead.made.catch(() => null) : null;
+    } else early = this.ahead?.index === this.index ? await this.ahead.made.catch(error => {
+     if (error?.contentBlocked || error?.retryHandled) throw error;
+     return null;
+    }) : null;
     this.ahead = null;
     if (!this.canContinue(epoch)) return;
     // Re-read after waiting: saving a role replaces the settings object.
